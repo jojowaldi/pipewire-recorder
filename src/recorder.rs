@@ -123,6 +123,12 @@ impl RecordingSession {
             && expected_us + (grace_ms as i64) * 1000 >= self.meta.length_us as i64
     }
 
+    pub fn truncate_to_track_length(&mut self) {
+        let frames = self.meta.duration_ms() * self.sample_rate as u64 / 1000;
+        self.pcm_samples
+            .truncate((frames * self.channels.max(1) as u64) as usize);
+    }
+
     pub fn captured_ms(&self) -> u64 {
         let ch = self.channels.max(1) as u64;
         let rate = self.sample_rate.max(1) as u64;
@@ -1386,7 +1392,7 @@ async fn handle_snapshot(
 }
 
 async fn maybe_finalize_session(
-    session: RecordingSession,
+    mut session: RecordingSession,
     config: &Config,
     index: &Arc<Mutex<RecordedIndex>>,
     index_path: &Path,
@@ -1421,6 +1427,9 @@ async fn maybe_finalize_session(
         );
         return;
     }
+
+    // a jump back right before the end keeps the take going; never save more than one play
+    session.truncate_to_track_length();
 
     let output_path = render_track_path(config, &session.meta);
     let captured_ms = session.captured_ms();
@@ -1547,6 +1556,13 @@ mod tests {
         assert!(session.is_track_end(179_000_000, 3_000));
         assert!(!session.is_track_end(90_000_000, 3_000));
         assert!(!session.is_track_end(179_000_000, 0));
+    }
+
+    #[test]
+    fn take_never_exceeds_track_length() {
+        let mut session = make_session_with_duration(test_meta(180_000), 240_000, 0);
+        session.truncate_to_track_length();
+        assert_eq!(session.captured_ms(), 180_000);
     }
 
     #[test]
