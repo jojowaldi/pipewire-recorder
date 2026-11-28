@@ -17,7 +17,7 @@ use crate::ipc::{
 };
 use crate::mpris::{
     PlaybackStatus, PlayerSnapshot, TrackMetadata, find_active_player_bus, list_mpris_players,
-    query_player_snapshot, resolve_name_owner, set_mpris_volume,
+    pause_player, query_player_snapshot, resolve_name_owner, set_mpris_volume,
 };
 use crate::pipewire::{
     PipeWireNode, PipeWireSink, PwLoopbackProcess, PwRecorderProcess, PwStreamEvent,
@@ -435,6 +435,7 @@ async fn run_daemon_inner(
         tokio::select! {
             _ = &mut shutdown => {
                 info!("Received shutdown signal; stopping recorder");
+                pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
                 if let Some((pw, _)) = active_pw.take() {
                     pw.stop().await;
                 }
@@ -469,6 +470,7 @@ async fn run_daemon_inner(
                 match ipc_cmd {
                     IpcCommand::Shutdown => {
                         info!("Received IPC shutdown command; stopping recorder");
+                        pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
                         if let Some((pw, _)) = active_pw.take() {
                             pw.stop().await;
                         }
@@ -554,6 +556,7 @@ async fn run_daemon_inner(
                                 current_pw_node = Some(node);
                             }
                         } else {
+                            pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
                             if let Some((node_id, _)) = routed_stream.take()
                                 && let Err(err) = clear_stream_route(node_id).await
                             {
@@ -588,6 +591,7 @@ async fn run_daemon_inner(
                             )
                             .await;
                         }
+                        pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
                         if let Some((node_id, _)) = routed_stream.take() {
                             let _ = clear_stream_route(node_id).await;
                         }
@@ -1089,6 +1093,17 @@ async fn run_daemon_inner(
     }
 
     Ok(())
+}
+
+/// Playback leaves the capture sink right after this. The stream is held at 100% for recording,
+/// so pause first instead of letting it jump to the default output at full volume.
+async fn pause_if_routed(conn: &Connection, bus: Option<&str>, routed: bool) {
+    if routed
+        && let Some(bus) = bus
+        && let Err(err) = pause_player(conn, bus).await
+    {
+        debug!(error = %err, "Failed pausing player before leaving the capture sink");
+    }
 }
 
 async fn ensure_virtual_sink_running(
