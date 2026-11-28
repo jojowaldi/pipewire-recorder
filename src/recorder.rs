@@ -689,6 +689,33 @@ async fn run_daemon_inner(
                         }
                         info!(enabled, "Updated enrichment setting via IPC");
                     }
+                    IpcCommand::SetEnrichmentProviders {
+                        musicbrainz,
+                        lrclib,
+                        deezer_itunes,
+                    } => {
+                        let enr = &mut config.enrichment;
+                        enr.musicbrainz = musicbrainz.unwrap_or(enr.musicbrainz);
+                        enr.lrclib = lrclib.unwrap_or(enr.lrclib);
+                        enr.deezer_itunes = deezer_itunes.unwrap_or(enr.deezer_itunes);
+                        if let Err(err) = Config::persist_enrichment_providers(
+                            &config_path,
+                            musicbrainz,
+                            lrclib,
+                            deezer_itunes,
+                        ) {
+                            warn!(error = %err, "Failed persisting enrichment providers to config");
+                            if let Some(ref em) = emitter {
+                                em.emit_error(t!("error.save_config", err = format!("{err:#}")));
+                            }
+                        }
+                        info!(
+                            musicbrainz = enr.musicbrainz,
+                            lrclib = enr.lrclib,
+                            deezer_itunes = enr.deezer_itunes,
+                            "Updated enrichment providers via IPC"
+                        );
+                    }
                     IpcCommand::SetOutputFormat {
                         format,
                         bitrate_kbps,

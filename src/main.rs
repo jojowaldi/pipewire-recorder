@@ -81,6 +81,36 @@ struct Cli {
     )]
     enrichment: Option<bool>,
 
+    /// One-shot override for MusicBrainz + Cover Art Archive lookups (`--musicbrainz=false`)
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    musicbrainz: Option<bool>,
+
+    /// One-shot override for LRCLIB lyrics lookups (`--lrclib=false`)
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    lrclib: Option<bool>,
+
+    /// One-shot override for the Deezer/iTunes fallback lookups (`--deezer-itunes`)
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    deezer_itunes: Option<bool>,
+
     /// Override audio output format for this invocation (flac, mp3, opus, ogg, m4a, wav)
     #[arg(long, global = true, value_enum)]
     output_format: Option<OutputFormat>,
@@ -259,6 +289,15 @@ async fn main() -> Result<()> {
     }
     if let Some(enr) = cli.enrichment {
         cfg.enrichment.enabled = enr;
+    }
+    if let Some(mb) = cli.musicbrainz {
+        cfg.enrichment.musicbrainz = mb;
+    }
+    if let Some(lrc) = cli.lrclib {
+        cfg.enrichment.lrclib = lrc;
+    }
+    if let Some(dz) = cli.deezer_itunes {
+        cfg.enrichment.deezer_itunes = dz;
     }
     if let Some(fmt) = cli.output_format {
         cfg.audio.format = fmt;
@@ -689,6 +728,18 @@ mod tests {
         let enr_false = Cli::try_parse_from(["pipewire-recorder", "--enrichment=false", "run"])
             .expect("--enrichment=false run");
         assert_eq!(enr_false.enrichment, Some(false));
+
+        let providers = Cli::try_parse_from([
+            "pipewire-recorder",
+            "--musicbrainz=false",
+            "--lrclib=true",
+            "--deezer-itunes",
+            "run",
+        ])
+        .expect("provider overrides");
+        assert_eq!(providers.musicbrainz, Some(false));
+        assert_eq!(providers.lrclib, Some(true));
+        assert_eq!(providers.deezer_itunes, Some(true));
         assert!(matches!(enr_false.command, Some(Commands::Run { .. })));
 
         let vs_run = Cli::try_parse_from(["pipewire-recorder", "--virtual-sink", "run"])

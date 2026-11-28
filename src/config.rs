@@ -455,6 +455,21 @@ impl Config {
         })
     }
 
+    /// Persist only the given enrichment provider toggles to disk; `None` keeps the on-disk value.
+    pub fn persist_enrichment_providers(
+        path: &Path,
+        musicbrainz: Option<bool>,
+        lrclib: Option<bool>,
+        deezer_itunes: Option<bool>,
+    ) -> Result<()> {
+        Self::update_on_disk(path, |disk_cfg| {
+            let enr = &mut disk_cfg.enrichment;
+            enr.musicbrainz = musicbrainz.unwrap_or(enr.musicbrainz);
+            enr.lrclib = lrclib.unwrap_or(enr.lrclib);
+            enr.deezer_itunes = deezer_itunes.unwrap_or(enr.deezer_itunes);
+        })
+    }
+
     pub fn resolved_output_dir(&self) -> PathBuf {
         expand_path(&self.output_dir)
     }
@@ -714,5 +729,23 @@ mod tests {
         let after_off = Config::load_from_path(&path).unwrap();
         assert!(!after_off.enrichment.enabled);
         assert_eq!(after_off.output_dir, "/kept/music");
+    }
+
+    #[test]
+    fn persist_enrichment_providers_changes_only_given_toggles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let on_disk = Config {
+            output_dir: "/kept/music".to_string(),
+            ..Default::default()
+        };
+        on_disk.save(&path).unwrap();
+
+        Config::persist_enrichment_providers(&path, None, Some(false), Some(true)).unwrap();
+        let after = Config::load_from_path(&path).unwrap();
+        assert!(after.enrichment.musicbrainz);
+        assert!(!after.enrichment.lrclib);
+        assert!(after.enrichment.deezer_itunes);
+        assert_eq!(after.output_dir, "/kept/music");
     }
 }

@@ -239,6 +239,9 @@ pipewire-recorder verify-index         # Prune entries whose FLAC files no longe
 | `--track-end-grace-ms <MS>` | Override `completeness.track_end_grace_ms` (0 = off) |
 | `--output-format <FMT>` | One-shot override for `audio.format` (`flac`, `mp3`, `opus`, `ogg`, `m4a`, `wav`) |
 | `--enrichment[=true\|false]` | One-shot override for `enrichment.enabled` |
+| `--musicbrainz[=true\|false]` | One-shot override for `enrichment.musicbrainz` (MusicBrainz + Cover Art Archive) |
+| `--lrclib[=true\|false]` | One-shot override for `enrichment.lrclib` (lyrics) |
+| `--deezer-itunes[=true\|false]` | One-shot override for `enrichment.deezer_itunes` (Deezer, then iTunes, as fallback for missing date, genre, ISRC, BPM, track totals and cover art) |
 | `--language <LANG>` | Language for skip reasons and errors (`en`, `de`); defaults to `LC_ALL`, `LC_MESSAGES` or `LANG` |
 
 ---
@@ -263,6 +266,7 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 - `{"cmd":"set_enforce_unity_volume","enabled":true|false}` — Toggle 100% unity volume enforcement at runtime.
 - `{"cmd":"set_output_format","format":"opus","bitrate_kbps":192}` — Switch and persist audio output format (`flac`, `mp3`, `opus`, `ogg`, `m4a`, `wav`) and optional bitrate.
 - `{"cmd":"set_enrichment","enabled":true|false}` — Toggle and persist external metadata enrichment (`enrichment.enabled`).
+- `{"cmd":"set_enrichment_providers","musicbrainz":true,"lrclib":true,"deezer_itunes":false}` — Toggle and persist individual enrichment providers; left-out fields stay unchanged.
 - `{"cmd":"set_target","mpris_player":"spotify","pipewire_target":"spotify"}` — Switch target player and PipeWire stream live.
 - `{"cmd":"get_recent","limit":20}` — Request recent recorded entries from the index.
 - `{"cmd":"list_streams"}` — Request active MPRIS players and PipeWire output streams.
