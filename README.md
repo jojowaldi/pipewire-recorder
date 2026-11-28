@@ -212,6 +212,9 @@ pipewire-recorder enrichment status    # Show external metadata enrichment state
 pipewire-recorder enrichment on        # Persistently enable external metadata enrichment in config
 pipewire-recorder enrichment off       # Persistently disable external metadata enrichment in config
 pipewire-recorder enrichment toggle    # Toggle external metadata enrichment in config
+pipewire-recorder enrich --dry-run     # Preview retroactive enrichment for indexed FLAC recordings
+pipewire-recorder enrich --replay-gain # Add ReplayGain tags offline to already recorded FLAC files
+pipewire-recorder enrich --path ~/Music --lyrics --cover --limit 25  # Re-tag a directory losslessly
 pipewire-recorder list-streams         # List active MPRIS players & PipeWire output streams
 pipewire-recorder init-config          # Write a default config file (--format yaml|json)
 pipewire-recorder status               # Show loaded config, matched streams & index stats
