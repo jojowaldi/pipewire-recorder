@@ -27,6 +27,7 @@
     "format": "flac",
     "flac_compression_level": 5,
     "bitrate_kbps": 320,
+    "add_replay_gain": true,
     "trim_silence": false,
     "silence_threshold_db": -60.0,
     "max_trim_ms": 1500,

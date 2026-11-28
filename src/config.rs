@@ -68,6 +68,8 @@ audio:
   flac_compression_level: 5
   # Target bitrate in kbps for lossy formats (mp3, opus, ogg, m4a)
   bitrate_kbps: 320
+  # Write REPLAYGAIN_TRACK_GAIN / REPLAYGAIN_TRACK_PEAK tags via metaflac (PCM audio remains 1:1 bit-exact).
+  add_replay_gain: true
   # Defaults to false so captured PCM frames are stored 1:1 unmodified (bit-exact).
   trim_silence: false
   silence_threshold_db: -60.0
@@ -187,6 +189,7 @@ pub struct AudioConfig {
     pub format: OutputFormat,
     pub flac_compression_level: u8,
     pub bitrate_kbps: u32,
+    pub add_replay_gain: bool,
     pub trim_silence: bool,
     pub silence_threshold_db: f32,
     pub max_trim_ms: u64,
@@ -249,6 +252,7 @@ impl Default for AudioConfig {
             format: OutputFormat::Flac,
             flac_compression_level: 5,
             bitrate_kbps: 320,
+            add_replay_gain: true,
             trim_silence: false,
             silence_threshold_db: -60.0,
             max_trim_ms: 1500,
@@ -433,6 +437,7 @@ mod tests {
         assert_eq!(cfg.audio.format, OutputFormat::Flac);
         assert_eq!(cfg.audio.bitrate_kbps, 320);
         assert!(!cfg.audio.trim_silence);
+        assert!(cfg.audio.add_replay_gain);
         assert!(cfg.stream.enforce_unity_volume);
         assert!(!cfg.stream.virtual_sink.enabled);
         assert!(cfg.stream.virtual_sink.auto_route);

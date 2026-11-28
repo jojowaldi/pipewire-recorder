@@ -353,6 +353,7 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
             fmt, cfg.audio.bitrate_kbps
         ),
     }
+    println!("ReplayGain tags     : {}", cfg.audio.add_replay_gain);
     println!("Trim silence        : {}", cfg.audio.trim_silence);
     println!("Enforce 100% volume : {}", cfg.stream.enforce_unity_volume);
     if cfg.stream.virtual_sink.enabled {

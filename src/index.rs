@@ -228,6 +228,7 @@ mod tests {
             content_created: Some("1973-03-01".to_string()),
             art_url: None,
             length_us: 413_000_000,
+            ..Default::default()
         }
     }
 
