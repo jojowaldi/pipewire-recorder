@@ -575,27 +575,32 @@ async fn run_daemon_inner(
                         format,
                         bitrate_kbps,
                     } => {
-                        config.audio.format = format;
-                        if let Some(br) = bitrate_kbps {
-                            config.audio.bitrate_kbps = br.clamp(32, 1024);
-                        }
-                        if let Err(err) = config.save(&config_path) {
-                            warn!(error = %err, "Failed persisting output format to config");
-                            if let Some(ref em) = emitter {
-                                em.emit_error(format!("failed saving config: {err}"));
-                            }
-                        }
                         if let Err(err) = crate::tagger::check_format_requirements(format) {
                             warn!(error = %err, "Missing encoder dependency for selected format");
                             if let Some(ref em) = emitter {
                                 em.emit_error(err.to_string());
                             }
+                        } else {
+                            config.audio.format = format;
+                            if let Some(br) = bitrate_kbps {
+                                config.audio.bitrate_kbps = format.clamp_bitrate(br);
+                            }
+                            if let Err(err) = Config::persist_audio_format(
+                                &config_path,
+                                Some(format),
+                                bitrate_kbps,
+                            ) {
+                                warn!(error = %err, "Failed persisting output format to config");
+                                if let Some(ref em) = emitter {
+                                    em.emit_error(format!("failed saving config: {err}"));
+                                }
+                            }
+                            info!(
+                                format = %config.audio.format,
+                                bitrate_kbps = config.audio.bitrate_kbps,
+                                "Updated output format via IPC"
+                            );
                         }
-                        info!(
-                            format = %config.audio.format,
-                            bitrate_kbps = config.audio.bitrate_kbps,
-                            "Updated output format via IPC"
-                        );
                     }
                     IpcCommand::SetTarget {
                         mpris_player,
@@ -1509,7 +1514,7 @@ async fn maybe_finalize_session(
                 error!(
                     title = %session.meta.title,
                     error = %err,
-                    "Failed encoding/tagging FLAC"
+                    "Failed encoding/tagging audio"
                 );
                 if let Some(ref em) = emitter {
                     em.emit_error(format!("Failed saving \"{}\": {err}", session.meta.title));

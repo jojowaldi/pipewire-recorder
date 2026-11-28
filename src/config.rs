@@ -81,7 +81,7 @@ pub enum ConfigFormat {
     Json,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum OutputFormat {
     #[default]
@@ -107,6 +107,23 @@ impl OutputFormat {
 
     pub fn as_str(self) -> &'static str {
         self.extension()
+    }
+
+    pub fn is_known_extension(ext: &str) -> bool {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "flac" | "mp3" | "opus" | "ogg" | "m4a" | "wav"
+        )
+    }
+
+    pub fn clamp_bitrate(self, kbps: u32) -> u32 {
+        match self {
+            Self::Mp3 => kbps.clamp(32, 320),
+            Self::Opus => kbps.clamp(32, 510),
+            Self::Ogg => kbps.clamp(48, 500),
+            Self::M4a => kbps.clamp(32, 512),
+            Self::Flac | Self::Wav => kbps.clamp(32, 1024),
+        }
     }
 }
 
@@ -354,6 +371,27 @@ impl Config {
         Ok(())
     }
 
+    /// Persist only audio format/bitrate to disk without overwriting other fields from in-memory overrides.
+    pub fn persist_audio_format(
+        path: &Path,
+        new_format: Option<OutputFormat>,
+        new_bitrate: Option<u32>,
+    ) -> Result<AudioConfig> {
+        let mut disk_cfg = if path.exists() {
+            Self::load_from_path(path)?
+        } else {
+            Self::default()
+        };
+        if let Some(fmt) = new_format {
+            disk_cfg.audio.format = fmt;
+        }
+        if let Some(br) = new_bitrate {
+            disk_cfg.audio.bitrate_kbps = disk_cfg.audio.format.clamp_bitrate(br);
+        }
+        disk_cfg.save(path)?;
+        Ok(disk_cfg.audio)
+    }
+
     pub fn resolved_output_dir(&self) -> PathBuf {
         expand_path(&self.output_dir)
     }
@@ -518,5 +556,29 @@ mod tests {
         let reloaded_json = Config::load_from_path(&json_path).unwrap();
         assert_eq!(reloaded_json.audio.format, OutputFormat::Mp3);
         assert_eq!(reloaded_json.audio.bitrate_kbps, 256);
+    }
+
+    #[test]
+    fn persist_audio_format_preserves_other_disk_settings_and_clamps_bitrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let on_disk = Config {
+            output_dir: "/kept/output".to_string(),
+            ..Default::default()
+        };
+        on_disk.save(&path).unwrap();
+
+        let saved = Config::persist_audio_format(&path, Some(OutputFormat::Ogg), Some(32)).unwrap();
+        assert_eq!(saved.format, OutputFormat::Ogg);
+        assert_eq!(saved.bitrate_kbps, 48);
+
+        let reloaded = Config::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.output_dir, "/kept/output");
+        assert_eq!(reloaded.audio.format, OutputFormat::Ogg);
+        assert_eq!(reloaded.audio.bitrate_kbps, 48);
+
+        assert_eq!(OutputFormat::Opus.clamp_bitrate(1024), 510);
+        assert_eq!(OutputFormat::Ogg.clamp_bitrate(600), 500);
+        assert_eq!(OutputFormat::Mp3.clamp_bitrate(512), 320);
     }
 }

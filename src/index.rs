@@ -196,17 +196,17 @@ pub fn render_track_path(config: &Config, meta: &TrackMetadata) -> PathBuf {
         path.push(clean_seg);
     }
 
-    match path.extension().and_then(|e| e.to_str()) {
-        None => {
-            path.set_extension(ext);
-        }
-        Some(existing)
-            if existing.eq_ignore_ascii_case("flac")
-                && config.audio.format != crate::config::OutputFormat::Flac =>
-        {
-            path.set_extension(ext);
-        }
-        _ => {}
+    let has_known_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(crate::config::OutputFormat::is_known_extension);
+    if has_known_ext {
+        path.set_extension(ext);
+    } else {
+        let mut os = path.into_os_string();
+        os.push(".");
+        os.push(ext);
+        path = PathBuf::from(os);
     }
 
     path
@@ -314,6 +314,24 @@ mod tests {
         assert_eq!(
             render_track_path(&cfg, &meta),
             PathBuf::from("/music/out/Pink Floyd/Time_ Pink_Floyd_.wav")
+        );
+
+        // Non-flac hardcoded extension switches cleanly too
+        cfg.path_template = "{artist}/{title}.mp3".to_string();
+        cfg.audio.format = crate::config::OutputFormat::Opus;
+        assert_eq!(
+            render_track_path(&cfg, &meta),
+            PathBuf::from("/music/out/Pink Floyd/Time_ Pink_Floyd_.opus")
+        );
+
+        // Dotted title with extensionless template appends extension instead of truncating or skipping
+        let mut dotted = sample_meta();
+        dotted.title = "Mr. Brightside".to_string();
+        cfg.path_template = "{artist}/{title}".to_string();
+        cfg.audio.format = crate::config::OutputFormat::Wav;
+        assert_eq!(
+            render_track_path(&cfg, &dotted),
+            PathBuf::from("/music/out/Pink Floyd/Mr. Brightside.wav")
         );
     }
 }

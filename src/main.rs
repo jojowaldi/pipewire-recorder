@@ -53,7 +53,7 @@ struct Cli {
 
     /// Override audio output format for this invocation (flac, mp3, opus, ogg, m4a, wav)
     #[arg(long, global = true, value_enum)]
-    format: Option<CliOutputFormat>,
+    output_format: Option<OutputFormat>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -63,29 +63,6 @@ struct Cli {
 enum CliConfigFormat {
     Yaml,
     Json,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliOutputFormat {
-    Flac,
-    Mp3,
-    Opus,
-    Ogg,
-    M4a,
-    Wav,
-}
-
-impl From<CliOutputFormat> for OutputFormat {
-    fn from(value: CliOutputFormat) -> Self {
-        match value {
-            CliOutputFormat::Flac => Self::Flac,
-            CliOutputFormat::Mp3 => Self::Mp3,
-            CliOutputFormat::Opus => Self::Opus,
-            CliOutputFormat::Ogg => Self::Ogg,
-            CliOutputFormat::M4a => Self::M4a,
-            CliOutputFormat::Wav => Self::Wav,
-        }
-    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -103,8 +80,8 @@ enum Commands {
     Format {
         /// New output format to persist in the active config file (omit to print current setting)
         #[arg(value_enum)]
-        format: Option<CliOutputFormat>,
-        /// Optional target bitrate in kbps for lossy formats (32-1024), persisted in config
+        format: Option<OutputFormat>,
+        /// Optional target bitrate in kbps for lossy formats (clamped to codec limits), persisted in config
         #[arg(long)]
         bitrate: Option<u32>,
     },
@@ -199,8 +176,8 @@ async fn main() -> Result<()> {
     if let Some(unity) = cli.enforce_unity_volume {
         cfg.stream.enforce_unity_volume = unity;
     }
-    if let Some(fmt) = cli.format {
-        cfg.audio.format = fmt.into();
+    if let Some(fmt) = cli.output_format {
+        cfg.audio.format = fmt;
     }
 
     match cli.command.unwrap_or(Commands::Run {
@@ -215,9 +192,7 @@ async fn main() -> Result<()> {
             check_format_requirements(cfg.audio.format)?;
             recorder::run_daemon(cfg, cfg_path).await
         }
-        Commands::Format { format, bitrate } => {
-            cmd_format(&mut cfg, &cfg_path, format.map(Into::into), bitrate)
-        }
+        Commands::Format { format, bitrate } => cmd_format(&cfg, &cfg_path, format, bitrate),
         Commands::ListStreams | Commands::InitConfig { .. } => unreachable!(),
         Commands::Status => cmd_status(&cfg, &cfg_path).await,
         Commands::List => cmd_list(&cfg),
@@ -226,7 +201,7 @@ async fn main() -> Result<()> {
 }
 
 fn cmd_format(
-    cfg: &mut Config,
+    cfg: &Config,
     cfg_path: &Path,
     new_format: Option<OutputFormat>,
     new_bitrate: Option<u32>,
@@ -248,21 +223,14 @@ fn cmd_format(
         return Ok(());
     }
 
-    if let Some(fmt) = new_format {
-        cfg.audio.format = fmt;
-    }
-    if let Some(br) = new_bitrate {
-        cfg.audio.bitrate_kbps = br.clamp(32, 1024);
-    }
-
-    cfg.save(cfg_path)?;
+    let saved = Config::persist_audio_format(cfg_path, new_format, new_bitrate)?;
     println!(
         "Saved output format '{}' (bitrate: {} kbps) to {}",
-        cfg.audio.format,
-        cfg.audio.bitrate_kbps,
+        saved.format,
+        saved.bitrate_kbps,
         cfg_path.display()
     );
-    if let Err(err) = check_format_requirements(cfg.audio.format) {
+    if let Err(err) = check_format_requirements(saved.format) {
         eprintln!("Warning: {err}");
     }
     Ok(())
@@ -485,4 +453,40 @@ fn cmd_verify_index(cfg: &Config) -> Result<()> {
         index_path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_and_format_flags_parse_cleanly() {
+        Cli::command().debug_assert();
+
+        let init = Cli::try_parse_from(["pipewire-recorder", "init-config", "--format", "json"])
+            .expect("init-config --format json");
+        assert!(matches!(
+            init.command,
+            Some(Commands::InitConfig {
+                format: CliConfigFormat::Json,
+                ..
+            })
+        ));
+        assert!(init.output_format.is_none());
+
+        let run = Cli::try_parse_from(["pipewire-recorder", "--output-format", "opus", "run"])
+            .expect("--output-format opus run");
+        assert_eq!(run.output_format, Some(OutputFormat::Opus));
+
+        let fmt = Cli::try_parse_from(["pipewire-recorder", "format", "mp3", "--bitrate", "192"])
+            .expect("format mp3 --bitrate 192");
+        assert!(matches!(
+            fmt.command,
+            Some(Commands::Format {
+                format: Some(OutputFormat::Mp3),
+                bitrate: Some(192),
+            })
+        ));
+    }
 }
