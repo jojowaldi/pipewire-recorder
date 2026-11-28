@@ -68,6 +68,16 @@ audio:
   silence_threshold_db: -60.0
   max_trim_ms: 1500
   idle_timeout_secs: 15
+
+# Optional external metadata enrichment (disabled by default; toggle with `pipewire-recorder enrichment on|off|toggle`)
+enrichment:
+  enabled: false
+  musicbrainz: true
+  lrclib: true
+  deezer_itunes: false
+  prefer_high_res_cover: true
+  write_lrc_sidecar: false
+  timeout_secs: 10
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +95,7 @@ pub struct Config {
     pub stream: StreamConfig,
     pub completeness: CompletenessConfig,
     pub audio: AudioConfig,
+    pub enrichment: EnrichmentConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -134,6 +145,32 @@ pub struct AudioConfig {
     pub idle_timeout_secs: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EnrichmentConfig {
+    pub enabled: bool,
+    pub musicbrainz: bool,
+    pub lrclib: bool,
+    pub deezer_itunes: bool,
+    pub prefer_high_res_cover: bool,
+    pub write_lrc_sidecar: bool,
+    pub timeout_secs: u64,
+}
+
+impl Default for EnrichmentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            musicbrainz: true,
+            lrclib: true,
+            deezer_itunes: false,
+            prefer_high_res_cover: true,
+            write_lrc_sidecar: false,
+            timeout_secs: 10,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -143,6 +180,7 @@ impl Default for Config {
             stream: StreamConfig::default(),
             completeness: CompletenessConfig::default(),
             audio: AudioConfig::default(),
+            enrichment: EnrichmentConfig::default(),
         }
     }
 }
@@ -282,6 +320,34 @@ impl Config {
         Ok(())
     }
 
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create config directory {}", parent.display())
+            })?;
+        }
+
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+
+        let mut content = match ext.as_deref() {
+            Some("json") => serde_json::to_string_pretty(self)?,
+            _ => serde_yaml::to_string(self)?,
+        };
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+
+        let tmp_path = path.with_extension(format!("{}.tmp", ext.as_deref().unwrap_or("yaml")));
+        std::fs::write(&tmp_path, content)
+            .with_context(|| format!("failed to write temp config {}", tmp_path.display()))?;
+        std::fs::rename(&tmp_path, path)
+            .with_context(|| format!("failed to commit config file {}", path.display()))?;
+        Ok(())
+    }
+
     pub fn resolved_output_dir(&self) -> PathBuf {
         expand_path(&self.output_dir)
     }
@@ -322,6 +388,10 @@ mod tests {
         let cfg = Config::default();
         assert!(!cfg.audio.trim_silence);
         assert!(cfg.stream.enforce_unity_volume);
+        assert!(!cfg.enrichment.enabled);
+        assert!(cfg.enrichment.musicbrainz);
+        assert!(cfg.enrichment.lrclib);
+        assert!(!cfg.enrichment.deezer_itunes);
         assert!(!cfg.stream.virtual_sink.enabled);
         assert!(cfg.stream.virtual_sink.auto_route);
         assert_eq!(
@@ -375,6 +445,10 @@ mod tests {
         assert_eq!(cfg.stream.pipewire_target, "spotify");
         assert!(!cfg.audio.trim_silence);
         assert!(cfg.stream.enforce_unity_volume);
+        assert!(!cfg.enrichment.enabled);
+        assert!(cfg.enrichment.musicbrainz);
+        assert!(cfg.enrichment.lrclib);
+        assert!(!cfg.enrichment.deezer_itunes);
     }
 
     #[test]
@@ -422,5 +496,26 @@ mod tests {
             expand_path_with_home("/var/music", Some(home)),
             PathBuf::from("/var/music")
         );
+    }
+
+    #[test]
+    fn saves_and_reloads_enrichment_toggle_in_yaml_and_json() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let yaml_path = dir.path().join("config.yaml");
+        let mut cfg = Config::default();
+        assert!(!cfg.enrichment.enabled);
+        cfg.enrichment.enabled = true;
+        cfg.enrichment.deezer_itunes = true;
+        cfg.save(&yaml_path).unwrap();
+        let reloaded_yaml = Config::load_from_path(&yaml_path).unwrap();
+        assert!(reloaded_yaml.enrichment.enabled);
+        assert!(reloaded_yaml.enrichment.deezer_itunes);
+
+        let json_path = dir.path().join("config.json");
+        cfg.enrichment.enabled = false;
+        cfg.save(&json_path).unwrap();
+        let reloaded_json = Config::load_from_path(&json_path).unwrap();
+        assert!(!reloaded_json.enrichment.enabled);
     }
 }

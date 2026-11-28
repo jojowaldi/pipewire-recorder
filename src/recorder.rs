@@ -10,6 +10,7 @@ use zbus::message::Type;
 use zbus::{Connection, MatchRule, MessageStream};
 
 use crate::config::Config;
+use crate::enrichment::{EnrichmentClient, TrackLookupQuery, write_lrc_sidecar};
 use crate::index::{RecordedIndex, render_track_path};
 use crate::ipc::{
     IpcCommand, IpcEmitter, IpcEvent, IpcMprisPlayerInfo, IpcNodeState, IpcPlaybackStatus,
@@ -271,6 +272,7 @@ async fn emit_snapshot_if_changed(
         mpris_player: config.stream.mpris_player.clone(),
         pipewire_target: config.stream.pipewire_target.clone(),
         enforce_unity_volume: config.stream.enforce_unity_volume,
+        enrichment_enabled: config.enrichment.enabled,
         player: last_player.map(IpcPlayerState::from),
         pw_node: current_pw_node.map(IpcNodeState::from),
         virtual_sink: IpcVirtualSinkState {
@@ -304,6 +306,7 @@ async fn run_daemon_inner(
     let initial_index = RecordedIndex::load(&index_path)?;
     let index = Arc::new(Mutex::new(initial_index));
     let art_cache = Arc::new(Mutex::new(CoverArtCache::default()));
+    let enrichment_client = Arc::new(EnrichmentClient::new());
 
     info!(
         config = %config_path.display(),
@@ -313,6 +316,7 @@ async fn run_daemon_inner(
         trim_silence = config.audio.trim_silence,
         enforce_unity_volume = config.stream.enforce_unity_volume,
         virtual_sink_enabled = config.stream.virtual_sink.enabled,
+        enrichment_enabled = config.enrichment.enabled,
         recording_enabled,
         "Started pipewire-recorder daemon"
     );
@@ -378,6 +382,7 @@ async fn run_daemon_inner(
                 &index,
                 &index_path,
                 &art_cache,
+                &enrichment_client,
                 emitter.as_ref(),
                 snap,
                 &mut active_session,
@@ -445,6 +450,7 @@ async fn run_daemon_inner(
                         &index,
                         &index_path,
                         &art_cache,
+                        &enrichment_client,
                         emitter.clone(),
                     )
                     .await;
@@ -479,6 +485,7 @@ async fn run_daemon_inner(
                                 &index,
                                 &index_path,
                                 &art_cache,
+                                &enrichment_client,
                                 emitter.clone(),
                             )
                             .await;
@@ -520,6 +527,7 @@ async fn run_daemon_inner(
                                         &index,
                                         &index_path,
                                         &art_cache,
+                                        &enrichment_client,
                                         emitter.as_ref(),
                                         snap,
                                         &mut active_session,
@@ -569,6 +577,16 @@ async fn run_daemon_inner(
                         config.stream.enforce_unity_volume = enabled;
                         info!(enabled, "Updated enforce_unity_volume setting via IPC");
                     }
+                    IpcCommand::SetEnrichment { enabled } => {
+                        config.enrichment.enabled = enabled;
+                        if let Err(err) = config.save(&config_path) {
+                            warn!(error = %err, "Failed persisting enrichment toggle to config");
+                            if let Some(ref em) = emitter {
+                                em.emit_error(format!("failed saving config: {err}"));
+                            }
+                        }
+                        info!(enabled, "Updated enrichment setting via IPC");
+                    }
                     IpcCommand::SetTarget {
                         mpris_player,
                         pipewire_target,
@@ -584,6 +602,7 @@ async fn run_daemon_inner(
                                 &index,
                                 &index_path,
                                 &art_cache,
+                                &enrichment_client,
                                 emitter.clone(),
                             )
                             .await;
@@ -616,6 +635,7 @@ async fn run_daemon_inner(
                                 &index,
                                 &index_path,
                                 &art_cache,
+                                &enrichment_client,
                                 emitter.as_ref(),
                                 snap,
                                 &mut active_session,
@@ -793,6 +813,7 @@ async fn run_daemon_inner(
                                 &index,
                                 &index_path,
                                 &art_cache,
+                                &enrichment_client,
                                 emitter.as_ref(),
                                 snap,
                                 &mut active_session,
@@ -841,6 +862,7 @@ async fn run_daemon_inner(
                                         &index,
                                         &index_path,
                                         &art_cache,
+                                        &enrichment_client,
                                         emitter.as_ref(),
                                         snap,
                                         &mut active_session,
@@ -859,6 +881,7 @@ async fn run_daemon_inner(
                                         &index,
                                         &index_path,
                                         &art_cache,
+                                        &enrichment_client,
                                         emitter.clone(),
                                     ).await;
                                 }
@@ -903,6 +926,7 @@ async fn run_daemon_inner(
                                 &index,
                                 &index_path,
                                 &art_cache,
+                                &enrichment_client,
                                 emitter.as_ref(),
                                 snap,
                                 &mut active_session,
@@ -1210,6 +1234,7 @@ async fn handle_snapshot(
     index: &Arc<Mutex<RecordedIndex>>,
     index_path: &Path,
     art_cache: &Arc<Mutex<CoverArtCache>>,
+    enrichment_client: &Arc<EnrichmentClient>,
     emitter: Option<&IpcEmitter>,
     snap: PlayerSnapshot,
     active_session: &mut Option<RecordingSession>,
@@ -1252,6 +1277,7 @@ async fn handle_snapshot(
                         index,
                         index_path,
                         art_cache,
+                        enrichment_client,
                         emitter.cloned(),
                     )
                     .await;
@@ -1346,6 +1372,7 @@ async fn handle_snapshot(
                             index,
                             index_path,
                             art_cache,
+                            enrichment_client,
                             emitter.cloned(),
                         )
                         .await;
@@ -1380,6 +1407,7 @@ async fn maybe_finalize_session(
     index: &Arc<Mutex<RecordedIndex>>,
     index_path: &Path,
     art_cache: &Arc<Mutex<CoverArtCache>>,
+    enrichment_client: &Arc<EnrichmentClient>,
     emitter: Option<IpcEmitter>,
 ) {
     if session.skip_buffering && session.invalidated.is_none() {
@@ -1417,9 +1445,17 @@ async fn maybe_finalize_session(
     let idx = Arc::clone(index);
     let idx_path = index_path.to_path_buf();
     let cache = Arc::clone(art_cache);
+    let enricher = Arc::clone(enrichment_client);
 
     tokio::spawn(async move {
-        let cover_bytes = if let Some(ref art_url) = session.meta.art_url {
+        let enriched = if cfg.enrichment.enabled {
+            let query = TrackLookupQuery::from(&session.meta);
+            Some(enricher.enrich_query(&query, &cfg.enrichment).await)
+        } else {
+            None
+        };
+
+        let mut cover_bytes = if let Some(ref art_url) = session.meta.art_url {
             let mut guard = cache.lock().await;
             match fetch_cover_art(art_url, &mut guard).await {
                 Ok(bytes) => bytes,
@@ -1431,6 +1467,22 @@ async fn maybe_finalize_session(
         } else {
             None
         };
+
+        if let Some(ref en) = enriched
+            && let Some(ref enriched_cover_url) = en.cover_url
+            && (cover_bytes.is_none() || cfg.enrichment.prefer_high_res_cover)
+        {
+            let mut guard = cache.lock().await;
+            if let Ok(Some(enriched_bytes)) = fetch_cover_art(enriched_cover_url, &mut guard).await
+            {
+                let should_use = cover_bytes
+                    .as_ref()
+                    .is_none_or(|orig| enriched_bytes.len() > orig.len());
+                if should_use {
+                    cover_bytes = Some(enriched_bytes);
+                }
+            }
+        }
 
         let samples_slice: &[i16] = if cfg.audio.trim_silence {
             trim_silence_frames(
@@ -1450,10 +1502,22 @@ async fn maybe_finalize_session(
             &cfg,
             &output_path,
             cover_bytes.as_deref(),
+            enriched.as_ref(),
         )
         .await
         {
             Ok(()) => {
+                if cfg.enrichment.write_lrc_sidecar
+                    && let Some(ref en) = enriched
+                    && let Some(ref synced) = en.synced_lyrics
+                    && let Err(err) = write_lrc_sidecar(&output_path, synced).await
+                {
+                    warn!(
+                        path = %output_path.display(),
+                        error = %err,
+                        "Failed writing .lrc sidecar file"
+                    );
+                }
                 let (saved_entry, index_count) = {
                     let mut guard = idx.lock().await;
                     guard.record_entry(&session.meta, output_path.clone(), captured_ms);

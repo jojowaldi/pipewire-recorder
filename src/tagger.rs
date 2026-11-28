@@ -8,6 +8,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::config::Config;
+use crate::enrichment::EnrichedMetadata;
 use crate::mpris::TrackMetadata;
 
 pub struct CoverArtCache {
@@ -135,12 +136,21 @@ fn sanitize_tag_value(val: &str) -> String {
     val.replace(['\r', '\n', '\0'], " ").trim().to_string()
 }
 
+fn sanitize_multiline_tag_value(val: &str) -> String {
+    val.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\0', "")
+        .trim()
+        .to_string()
+}
+
 pub async fn encode_and_tag_flac(
     pcm_samples: &[i16],
     meta: &TrackMetadata,
     config: &Config,
     output_path: &Path,
     cover_bytes: Option<&[u8]>,
+    enriched: Option<&EnrichedMetadata>,
 ) -> Result<()> {
     let parent = output_path
         .parent()
@@ -167,6 +177,7 @@ pub async fn encode_and_tag_flac(
         parent,
         &unique,
         cover_bytes,
+        enriched,
     )
     .await;
 
@@ -188,6 +199,7 @@ pub async fn encode_and_tag_flac(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_temp_flac_and_tags(
     pcm_samples: &[i16],
     meta: &TrackMetadata,
@@ -196,6 +208,7 @@ async fn write_temp_flac_and_tags(
     parent: &Path,
     unique: &str,
     cover_bytes: Option<&[u8]>,
+    enriched: Option<&EnrichedMetadata>,
 ) -> Result<()> {
     let compression = config.audio.flac_compression_level.min(8);
     let compression_flag = format!("-{compression}");
@@ -268,16 +281,110 @@ async fn write_temp_flac_and_tags(
             tag_args.push(format!("--set-tag=ALBUMARTIST={clean}"));
         }
     }
-    if let Some(track_num) = meta.track_number.filter(|&n| n > 0) {
+    let track_num = meta
+        .track_number
+        .filter(|&n| n > 0)
+        .or_else(|| enriched.and_then(|e| e.track_number).filter(|&n| n > 0));
+    if let Some(track_num) = track_num {
         tag_args.push(format!("--set-tag=TRACKNUMBER={track_num}"));
     }
-    if let Some(disc_num) = meta.disc_number.filter(|&n| n > 0) {
+    let disc_num = meta
+        .disc_number
+        .filter(|&n| n > 0)
+        .or_else(|| enriched.and_then(|e| e.disc_number).filter(|&n| n > 0));
+    if let Some(disc_num) = disc_num {
         tag_args.push(format!("--set-tag=DISCNUMBER={disc_num}"));
     }
-    if let Some(ref created) = meta.content_created {
-        let clean = sanitize_tag_value(created);
-        if !clean.is_empty() {
-            tag_args.push(format!("--set-tag=DATE={clean}"));
+    let date = meta
+        .content_created
+        .as_deref()
+        .map(sanitize_tag_value)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            enriched
+                .and_then(|e| e.date.as_deref())
+                .map(sanitize_tag_value)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(clean_date) = date {
+        tag_args.push(format!("--set-tag=DATE={clean_date}"));
+    }
+    if let Some(en) = enriched {
+        if let Some(ref orig_date) = en.original_date {
+            let clean = sanitize_tag_value(orig_date);
+            if !clean.is_empty() {
+                tag_args.push(format!("--set-tag=ORIGINALDATE={clean}"));
+            }
+        }
+        for genre in &en.genres {
+            let clean = sanitize_tag_value(genre);
+            if !clean.is_empty() {
+                tag_args.push(format!("--set-tag=GENRE={clean}"));
+            }
+        }
+        if let Some(total) = en.track_total.filter(|&n| n > 0) {
+            tag_args.push(format!("--set-tag=TRACKTOTAL={total}"));
+        }
+        if let Some(total) = en.disc_total.filter(|&n| n > 0) {
+            tag_args.push(format!("--set-tag=DISCTOTAL={total}"));
+        }
+        if let Some(ref isrc) = en.isrc {
+            let clean = sanitize_tag_value(isrc);
+            if !clean.is_empty() {
+                tag_args.push(format!("--set-tag=ISRC={clean}"));
+            }
+        }
+        if let Some(ref label) = en.label {
+            let clean = sanitize_tag_value(label);
+            if !clean.is_empty() {
+                tag_args.push(format!("--set-tag=LABEL={clean}"));
+            }
+        }
+        if let Some(bpm) = en.bpm.filter(|&n| n > 0) {
+            tag_args.push(format!("--set-tag=BPM={bpm}"));
+        }
+        if let Some(ref id) = en.musicbrainz_track_id {
+            let clean = sanitize_tag_value(id);
+            if !clean.is_empty() {
+                tag_args.push(format!("--set-tag=MUSICBRAINZ_TRACKID={clean}"));
+            }
+        }
+        if let Some(ref id) = en.musicbrainz_album_id {
+            let clean = sanitize_tag_value(id);
+            if !clean.is_empty() {
+                tag_args.push(format!("--set-tag=MUSICBRAINZ_ALBUMID={clean}"));
+            }
+        }
+        if let Some(ref id) = en.musicbrainz_artist_id {
+            let clean = sanitize_tag_value(id);
+            if !clean.is_empty() {
+                tag_args.push(format!("--set-tag=MUSICBRAINZ_ARTISTID={clean}"));
+            }
+        }
+        match (&en.synced_lyrics, &en.plain_lyrics) {
+            (Some(synced), Some(plain)) => {
+                let s = sanitize_multiline_tag_value(synced);
+                if !s.is_empty() {
+                    tag_args.push(format!("--set-tag=LYRICS={s}"));
+                }
+                let p = sanitize_multiline_tag_value(plain);
+                if !p.is_empty() {
+                    tag_args.push(format!("--set-tag=UNSYNCEDLYRICS={p}"));
+                }
+            }
+            (Some(synced), None) => {
+                let s = sanitize_multiline_tag_value(synced);
+                if !s.is_empty() {
+                    tag_args.push(format!("--set-tag=LYRICS={s}"));
+                }
+            }
+            (None, Some(plain)) => {
+                let p = sanitize_multiline_tag_value(plain);
+                if !p.is_empty() {
+                    tag_args.push(format!("--set-tag=LYRICS={p}"));
+                }
+            }
+            (None, None) => {}
         }
     }
     let track_id = sanitize_tag_value(&meta.track_id);
@@ -376,9 +483,33 @@ mod tests {
             length_us: 200_000,
         };
 
-        encode_and_tag_flac(&samples, &meta, &cfg, &output, Some(&fetched))
-            .await
-            .unwrap();
+        let enriched = EnrichedMetadata {
+            date: Some("1999-01-01".to_string()), // should NOT overwrite MPRIS date 2025-01-01
+            original_date: Some("2024-12-01".to_string()),
+            genres: vec!["Electronic".to_string()],
+            track_total: Some(10),
+            disc_total: Some(1),
+            isrc: Some("USRC17607839".to_string()),
+            label: Some("Test Label".to_string()),
+            bpm: Some(124),
+            musicbrainz_track_id: Some("mb-track-1".to_string()),
+            musicbrainz_album_id: Some("mb-album-1".to_string()),
+            musicbrainz_artist_id: Some("mb-artist-1".to_string()),
+            synced_lyrics: Some("[00:00.00] Hello\n[00:01.00] World".to_string()),
+            plain_lyrics: Some("Hello\nWorld".to_string()),
+            ..Default::default()
+        };
+
+        encode_and_tag_flac(
+            &samples,
+            &meta,
+            &cfg,
+            &output,
+            Some(&fetched),
+            Some(&enriched),
+        )
+        .await
+        .unwrap();
 
         assert!(output.exists());
 
@@ -393,6 +524,16 @@ mod tests {
         assert!(list_text.contains("ARTIST=Test Artist"));
         assert!(list_text.contains("ALBUM=Test Album"));
         assert!(list_text.contains("TRACKNUMBER=1"));
+        assert!(list_text.contains("DATE=2025-01-01"));
+        assert!(list_text.contains("ORIGINALDATE=2024-12-01"));
+        assert!(list_text.contains("GENRE=Electronic"));
+        assert!(list_text.contains("TRACKTOTAL=10"));
+        assert!(list_text.contains("ISRC=USRC17607839"));
+        assert!(list_text.contains("LABEL=Test Label"));
+        assert!(list_text.contains("BPM=124"));
+        assert!(list_text.contains("MUSICBRAINZ_TRACKID=mb-track-1"));
+        assert!(list_text.contains("LYRICS=[00:00.00] Hello\n[00:01.00] World"));
+        assert!(list_text.contains("UNSYNCEDLYRICS=Hello\nWorld"));
         assert!(list_text.contains("SPOTIFY_TRACK_ID=/com/spotify/track/test123"));
         assert!(list_text.contains("type: 6 (PICTURE)"));
     }

@@ -1,4 +1,5 @@
 mod config;
+mod enrichment;
 mod index;
 mod ipc;
 mod mpris;
@@ -50,6 +51,10 @@ struct Cli {
     #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
     enforce_unity_volume: Option<bool>,
 
+    /// One-shot override for external metadata enrichment (`--enrichment` or `--enrichment=false`)
+    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
+    enrichment: Option<bool>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -58,6 +63,14 @@ struct Cli {
 enum CliConfigFormat {
     Yaml,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EnrichmentAction {
+    On,
+    Off,
+    Toggle,
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -70,6 +83,12 @@ enum Commands {
         /// Start with recording paused (can be enabled later via IPC)
         #[arg(long)]
         paused: bool,
+    },
+    /// Show or persistently toggle external metadata enrichment in the active config file
+    Enrichment {
+        /// Action to perform (on, off, toggle, or status)
+        #[arg(value_enum, default_value_t = EnrichmentAction::Status)]
+        action: EnrichmentAction,
     },
     /// List active MPRIS players and PipeWire Stream/Output/Audio nodes
     ListStreams,
@@ -162,6 +181,9 @@ async fn main() -> Result<()> {
     if let Some(unity) = cli.enforce_unity_volume {
         cfg.stream.enforce_unity_volume = unity;
     }
+    if let Some(enr) = cli.enrichment {
+        cfg.enrichment.enabled = enr;
+    }
 
     match cli.command.unwrap_or(Commands::Run {
         ipc: false,
@@ -171,11 +193,63 @@ async fn main() -> Result<()> {
             recorder::run_daemon_ipc(cfg, cfg_path, !paused).await
         }
         Commands::Run { ipc: false, .. } => recorder::run_daemon(cfg, cfg_path).await,
+        Commands::Enrichment { action } => cmd_enrichment(&mut cfg, &cfg_path, action),
         Commands::ListStreams | Commands::InitConfig { .. } => unreachable!(),
         Commands::Status => cmd_status(&cfg, &cfg_path).await,
         Commands::List => cmd_list(&cfg),
         Commands::VerifyIndex => cmd_verify_index(&cfg),
     }
+}
+
+fn format_enrichment_providers(cfg: &Config) -> String {
+    let mut providers = Vec::new();
+    if cfg.enrichment.musicbrainz {
+        providers.push("musicbrainz");
+    }
+    if cfg.enrichment.lrclib {
+        providers.push("lrclib");
+    }
+    if cfg.enrichment.deezer_itunes {
+        providers.push("deezer/itunes");
+    }
+    if providers.is_empty() {
+        "none".to_string()
+    } else {
+        providers.join(", ")
+    }
+}
+
+fn cmd_enrichment(cfg: &mut Config, cfg_path: &Path, action: EnrichmentAction) -> Result<()> {
+    match action {
+        EnrichmentAction::Status => {
+            println!(
+                "Metadata enrichment : {} (providers: {})",
+                if cfg.enrichment.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                format_enrichment_providers(cfg)
+            );
+            println!("Config path         : {}", cfg_path.display());
+            return Ok(());
+        }
+        EnrichmentAction::On => cfg.enrichment.enabled = true,
+        EnrichmentAction::Off => cfg.enrichment.enabled = false,
+        EnrichmentAction::Toggle => cfg.enrichment.enabled = !cfg.enrichment.enabled,
+    }
+
+    cfg.save(cfg_path)?;
+    println!(
+        "Metadata enrichment {} (persisted to {})",
+        if cfg.enrichment.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        cfg_path.display()
+    );
+    Ok(())
 }
 
 async fn cmd_list_streams() -> Result<()> {
@@ -286,6 +360,15 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
     println!("Target PW stream    : {}", cfg.stream.pipewire_target);
     println!("Trim silence        : {}", cfg.audio.trim_silence);
     println!("Enforce 100% volume : {}", cfg.stream.enforce_unity_volume);
+    println!(
+        "Metadata enrichment : {} (providers: {})",
+        if cfg.enrichment.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        format_enrichment_providers(cfg)
+    );
     if cfg.stream.virtual_sink.enabled {
         println!(
             "Virtual sink        : enabled (sink=\"{}\", playback=\"{}\", auto_route={})",
