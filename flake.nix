@@ -40,8 +40,8 @@
             pipewire
             wireplumber
             flac
-            curl
             ffmpeg-headless
+            curl
           ];
         };
       }

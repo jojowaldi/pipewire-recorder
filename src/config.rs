@@ -62,7 +62,12 @@ completeness:
 
 # Audio encoding & capture process lifecycle
 audio:
+  # Output format: flac (default, lossless), mp3, opus, ogg, m4a, wav
+  format: "flac"
+  # FLAC compression level (0-8, used when format is flac)
   flac_compression_level: 5
+  # Target bitrate in kbps for lossy formats (mp3, opus, ogg, m4a)
+  bitrate_kbps: 320
   # Write REPLAYGAIN_TRACK_GAIN / REPLAYGAIN_TRACK_PEAK tags via metaflac (PCM audio remains 1:1 bit-exact).
   add_replay_gain: true
   # Defaults to false so captured PCM frames are stored 1:1 unmodified (bit-exact).
@@ -76,6 +81,58 @@ audio:
 pub enum ConfigFormat {
     Yaml,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    #[default]
+    Flac,
+    Mp3,
+    Opus,
+    Ogg,
+    M4a,
+    Wav,
+}
+
+impl OutputFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Flac => "flac",
+            Self::Mp3 => "mp3",
+            Self::Opus => "opus",
+            Self::Ogg => "ogg",
+            Self::M4a => "m4a",
+            Self::Wav => "wav",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.extension()
+    }
+
+    pub fn is_known_extension(ext: &str) -> bool {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "flac" | "mp3" | "opus" | "ogg" | "m4a" | "wav"
+        )
+    }
+
+    pub fn clamp_bitrate(self, kbps: u32) -> u32 {
+        match self {
+            Self::Mp3 => kbps.clamp(32, 320),
+            Self::Opus => kbps.clamp(32, 510),
+            Self::Ogg => kbps.clamp(48, 500),
+            Self::M4a => kbps.clamp(32, 512),
+            Self::Flac | Self::Wav => kbps.clamp(32, 1024),
+        }
+    }
+}
+
+impl std::fmt::Display for OutputFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -129,7 +186,9 @@ pub struct CompletenessConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AudioConfig {
+    pub format: OutputFormat,
     pub flac_compression_level: u8,
+    pub bitrate_kbps: u32,
     pub add_replay_gain: bool,
     pub trim_silence: bool,
     pub silence_threshold_db: f32,
@@ -190,7 +249,9 @@ impl Default for CompletenessConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
+            format: OutputFormat::Flac,
             flac_compression_level: 5,
+            bitrate_kbps: 320,
             add_replay_gain: true,
             trim_silence: false,
             silence_threshold_db: -60.0,
@@ -286,6 +347,54 @@ impl Config {
         Ok(())
     }
 
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create config directory {}", parent.display())
+            })?;
+        }
+
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+
+        let mut content = match ext.as_deref() {
+            Some("json") => serde_json::to_string_pretty(self)?,
+            _ => serde_yaml::to_string(self)?,
+        };
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+
+        let tmp_path = path.with_extension(format!("{}.tmp", ext.as_deref().unwrap_or("yaml")));
+        std::fs::write(&tmp_path, content)
+            .with_context(|| format!("failed to write temp config {}", tmp_path.display()))?;
+        std::fs::rename(&tmp_path, path)
+            .with_context(|| format!("failed to commit config file {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Persist only audio format/bitrate to disk without overwriting other fields from in-memory overrides.
+    pub fn persist_audio_format(
+        path: &Path,
+        new_format: Option<OutputFormat>,
+        new_bitrate: Option<u32>,
+    ) -> Result<AudioConfig> {
+        let mut disk_cfg = if path.exists() {
+            Self::load_from_path(path)?
+        } else {
+            Self::default()
+        };
+        if let Some(fmt) = new_format {
+            disk_cfg.audio.format = fmt;
+        }
+        let target_bitrate = new_bitrate.unwrap_or(disk_cfg.audio.bitrate_kbps);
+        disk_cfg.audio.bitrate_kbps = disk_cfg.audio.format.clamp_bitrate(target_bitrate);
+        disk_cfg.save(path)?;
+        Ok(disk_cfg.audio)
+    }
+
     pub fn resolved_output_dir(&self) -> PathBuf {
         expand_path(&self.output_dir)
     }
@@ -324,6 +433,8 @@ mod tests {
     #[test]
     fn default_config_preserves_bit_exact_settings() {
         let cfg = Config::default();
+        assert_eq!(cfg.audio.format, OutputFormat::Flac);
+        assert_eq!(cfg.audio.bitrate_kbps, 320);
         assert!(!cfg.audio.trim_silence);
         assert!(cfg.audio.add_replay_gain);
         assert!(cfg.stream.enforce_unity_volume);
@@ -427,5 +538,71 @@ mod tests {
             expand_path_with_home("/var/music", Some(home)),
             PathBuf::from("/var/music")
         );
+    }
+
+    #[test]
+    fn saves_and_reloads_yaml_and_json_config_with_output_format() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let yaml_path = dir.path().join("config.yaml");
+        let mut cfg = Config::default();
+        cfg.audio.format = OutputFormat::Opus;
+        cfg.audio.bitrate_kbps = 192;
+        cfg.save(&yaml_path).unwrap();
+        let reloaded_yaml = Config::load_from_path(&yaml_path).unwrap();
+        assert_eq!(reloaded_yaml.audio.format, OutputFormat::Opus);
+        assert_eq!(reloaded_yaml.audio.bitrate_kbps, 192);
+
+        let json_path = dir.path().join("config.json");
+        cfg.audio.format = OutputFormat::Mp3;
+        cfg.audio.bitrate_kbps = 256;
+        cfg.save(&json_path).unwrap();
+        let reloaded_json = Config::load_from_path(&json_path).unwrap();
+        assert_eq!(reloaded_json.audio.format, OutputFormat::Mp3);
+        assert_eq!(reloaded_json.audio.bitrate_kbps, 256);
+    }
+
+    #[test]
+    fn persist_audio_format_preserves_other_disk_settings_and_clamps_bitrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let on_disk = Config {
+            output_dir: "/kept/output".to_string(),
+            ..Default::default()
+        };
+        on_disk.save(&path).unwrap();
+
+        let saved = Config::persist_audio_format(&path, Some(OutputFormat::Ogg), Some(32)).unwrap();
+        assert_eq!(saved.format, OutputFormat::Ogg);
+        assert_eq!(saved.bitrate_kbps, 48);
+
+        let reloaded = Config::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.output_dir, "/kept/output");
+        assert_eq!(reloaded.audio.format, OutputFormat::Ogg);
+        assert_eq!(reloaded.audio.bitrate_kbps, 48);
+
+        assert_eq!(OutputFormat::Opus.clamp_bitrate(1024), 510);
+        assert_eq!(OutputFormat::Ogg.clamp_bitrate(600), 500);
+        assert_eq!(OutputFormat::Mp3.clamp_bitrate(512), 320);
+
+        // Switching formats without passing a new bitrate clamps the existing value to the target codec
+        let opus_high =
+            Config::persist_audio_format(&path, Some(OutputFormat::Opus), Some(510)).unwrap();
+        assert_eq!(opus_high.bitrate_kbps, 510);
+
+        let flac_kept =
+            Config::persist_audio_format(&path, Some(OutputFormat::Flac), None).unwrap();
+        assert_eq!(flac_kept.bitrate_kbps, 510);
+
+        let mp3_clamped =
+            Config::persist_audio_format(&path, Some(OutputFormat::Mp3), None).unwrap();
+        assert_eq!(mp3_clamped.format, OutputFormat::Mp3);
+        assert_eq!(mp3_clamped.bitrate_kbps, 320);
+
+        Config::persist_audio_format(&path, Some(OutputFormat::Mp3), Some(32)).unwrap();
+        let ogg_clamped =
+            Config::persist_audio_format(&path, Some(OutputFormat::Ogg), None).unwrap();
+        assert_eq!(ogg_clamped.format, OutputFormat::Ogg);
+        assert_eq!(ogg_clamped.bitrate_kbps, 48);
     }
 }

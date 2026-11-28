@@ -4,12 +4,12 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::warn;
 
-use crate::config::Config;
+use crate::config::{Config, OutputFormat};
 use crate::mpris::TrackMetadata;
 
 pub struct CoverArtCache {
@@ -262,6 +262,62 @@ pub async fn fetch_cover_art(
     Ok(Some(bytes))
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn binary_in_path(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(name)))
+}
+
+pub fn check_format_requirements(format: OutputFormat) -> Result<()> {
+    match format {
+        OutputFormat::Flac => {
+            let mut missing = Vec::new();
+            if !binary_in_path("flac") {
+                missing.push("flac");
+            }
+            if !binary_in_path("metaflac") {
+                missing.push("metaflac");
+            }
+            if !missing.is_empty() {
+                anyhow::bail!(
+                    "output format 'flac' requires {} to be installed and on PATH",
+                    missing.join(" and ")
+                );
+            }
+            Ok(())
+        }
+        OutputFormat::Mp3 | OutputFormat::Opus | OutputFormat::Ogg | OutputFormat::M4a => {
+            if !binary_in_path("ffmpeg") {
+                anyhow::bail!(
+                    "output format '{}' requires 'ffmpeg' to be installed and on PATH",
+                    format.as_str()
+                );
+            }
+            Ok(())
+        }
+        OutputFormat::Wav => Ok(()),
+    }
+}
+
 fn sanitize_tag_value(val: &str) -> String {
     val.replace(['\r', '\n', '\0'], " ").trim().to_string()
 }
@@ -291,13 +347,61 @@ fn push_tags(tag_args: &mut Vec<String>, key: &str, vals: &[String]) -> bool {
     wrote
 }
 
-pub async fn encode_and_tag_flac(
+fn encode_base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn build_vorbis_picture_block_b64(cover_bytes: &[u8], ext: &str) -> String {
+    let mime = match ext {
+        "png" => "image/png",
+        _ => "image/jpeg",
+    };
+    let mut block = Vec::with_capacity(32 + mime.len() + cover_bytes.len());
+    // Picture type 3 = Front Cover
+    block.extend_from_slice(&3u32.to_be_bytes());
+    block.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+    block.extend_from_slice(mime.as_bytes());
+    // Empty description
+    block.extend_from_slice(&0u32.to_be_bytes());
+    // Width, height, depth, indexed colors (0 = unknown/unspecified)
+    block.extend_from_slice(&0u32.to_be_bytes());
+    block.extend_from_slice(&0u32.to_be_bytes());
+    block.extend_from_slice(&0u32.to_be_bytes());
+    block.extend_from_slice(&0u32.to_be_bytes());
+    block.extend_from_slice(&(cover_bytes.len() as u32).to_be_bytes());
+    block.extend_from_slice(cover_bytes);
+    encode_base64(&block)
+}
+
+pub async fn encode_and_tag_audio(
     pcm_samples: &[i16],
     meta: &TrackMetadata,
     config: &Config,
     output_path: &Path,
     cover_bytes: Option<&[u8]>,
 ) -> Result<()> {
+    check_format_requirements(config.audio.format)?;
+
     let parent = output_path
         .parent()
         .context("output path has no parent directory")?;
@@ -313,33 +417,483 @@ pub async fn encode_and_tag_flac(
             .unwrap_or_default()
             .as_nanos()
     );
-    let tmp_flac = parent.join(format!(".tmp-{unique}.flac"));
+    let ext = config.audio.format.extension();
+    let tmp_output = parent.join(format!(".tmp-{unique}.{ext}"));
 
-    let res = write_temp_flac_and_tags(
-        pcm_samples,
-        meta,
-        config,
-        &tmp_flac,
-        parent,
-        &unique,
-        cover_bytes,
-    )
-    .await;
+    let res = match config.audio.format {
+        OutputFormat::Flac => {
+            write_temp_flac_and_tags(
+                pcm_samples,
+                meta,
+                config,
+                &tmp_output,
+                parent,
+                &unique,
+                cover_bytes,
+            )
+            .await
+        }
+        OutputFormat::Wav => write_temp_wav_and_tags(pcm_samples, meta, config, &tmp_output).await,
+        OutputFormat::Mp3 | OutputFormat::Opus | OutputFormat::Ogg | OutputFormat::M4a => {
+            write_temp_ffmpeg_and_tags(
+                pcm_samples,
+                meta,
+                config,
+                &tmp_output,
+                parent,
+                &unique,
+                cover_bytes,
+            )
+            .await
+        }
+    };
 
     if let Err(err) = res {
-        let _ = tokio::fs::remove_file(&tmp_flac).await;
+        let _ = tokio::fs::remove_file(&tmp_output).await;
         return Err(err);
     }
 
-    tokio::fs::rename(&tmp_flac, output_path)
+    tokio::fs::rename(&tmp_output, output_path)
         .await
         .with_context(|| {
             format!(
                 "failed to move {} to {}",
-                tmp_flac.display(),
+                tmp_output.display(),
                 output_path.display()
             )
         })?;
+
+    Ok(())
+}
+
+async fn write_pcm_le_chunks<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    pcm_samples: &[i16],
+) -> std::io::Result<()> {
+    const CHUNK_SAMPLES: usize = 16 * 1024; // 32 KiB
+    let mut buf = Vec::with_capacity(CHUNK_SAMPLES * 2);
+    for chunk in pcm_samples.chunks(CHUNK_SAMPLES) {
+        buf.clear();
+        for &sample in chunk {
+            buf.extend_from_slice(&sample.to_le_bytes());
+        }
+        writer.write_all(&buf).await?;
+    }
+    Ok(())
+}
+
+fn push_riff_info_chunk(info: &mut Vec<u8>, tag: &[u8; 4], value: &str) {
+    let clean = sanitize_tag_value(value);
+    if clean.is_empty() {
+        return;
+    }
+    let mut bytes = clean.into_bytes();
+    bytes.push(0); // null-terminated
+    info.extend_from_slice(tag);
+    info.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    info.extend_from_slice(&bytes);
+    if bytes.len() % 2 == 1 {
+        info.push(0); // RIFF word alignment
+    }
+}
+
+async fn write_temp_wav_and_tags(
+    pcm_samples: &[i16],
+    meta: &TrackMetadata,
+    config: &Config,
+    tmp_wav: &Path,
+) -> Result<()> {
+    let channels = config.stream.channels.max(1);
+    let sample_rate = config.stream.sample_rate.max(1);
+    let bits_per_sample: u16 = 16;
+    let byte_rate = sample_rate * (channels as u32) * (bits_per_sample as u32 / 8);
+    let block_align = channels * (bits_per_sample / 8);
+    let data_bytes_len =
+        u32::try_from(pcm_samples.len() * 2).context("WAV PCM payload exceeds 4 GiB RIFF limit")?;
+
+    let mut info_items = Vec::new();
+    push_riff_info_chunk(&mut info_items, b"INAM", &meta.title);
+    if !meta.artists.is_empty() {
+        push_riff_info_chunk(&mut info_items, b"IART", &meta.artists.join("; "));
+    }
+    push_riff_info_chunk(&mut info_items, b"IPRD", &meta.album);
+    if let Some(track) = meta.track_number.filter(|&n| n > 0) {
+        push_riff_info_chunk(&mut info_items, b"ITRK", &track.to_string());
+    }
+    if let Some(ref created) = meta.content_created {
+        push_riff_info_chunk(&mut info_items, b"ICRD", created);
+    }
+
+    let list_chunk_len = if info_items.is_empty() {
+        0u32
+    } else {
+        8 + 4 + (info_items.len() as u32)
+    };
+    let riff_size = 4u32
+        .checked_add(24)
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(data_bytes_len))
+        .and_then(|n| n.checked_add(list_chunk_len))
+        .context("WAV file exceeds 4 GiB RIFF limit")?;
+
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&riff_size.to_le_bytes());
+    header.extend_from_slice(b"WAVE");
+
+    // fmt chunk
+    header.extend_from_slice(b"fmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    header.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    header.extend_from_slice(&channels.to_le_bytes());
+    header.extend_from_slice(&sample_rate.to_le_bytes());
+    header.extend_from_slice(&byte_rate.to_le_bytes());
+    header.extend_from_slice(&block_align.to_le_bytes());
+    header.extend_from_slice(&bits_per_sample.to_le_bytes());
+
+    // data chunk header
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_bytes_len.to_le_bytes());
+
+    let file = tokio::fs::File::create(tmp_wav)
+        .await
+        .with_context(|| format!("failed creating WAV file {}", tmp_wav.display()))?;
+    let mut writer = BufWriter::new(file);
+    writer
+        .write_all(&header)
+        .await
+        .with_context(|| format!("failed writing WAV header {}", tmp_wav.display()))?;
+    write_pcm_le_chunks(&mut writer, pcm_samples)
+        .await
+        .with_context(|| format!("failed writing WAV PCM samples {}", tmp_wav.display()))?;
+
+    // Optional LIST/INFO metadata chunk
+    if !info_items.is_empty() {
+        writer
+            .write_all(b"LIST")
+            .await
+            .with_context(|| format!("failed writing WAV INFO chunk {}", tmp_wav.display()))?;
+        writer
+            .write_all(&((4 + info_items.len()) as u32).to_le_bytes())
+            .await
+            .with_context(|| format!("failed writing WAV INFO size {}", tmp_wav.display()))?;
+        writer
+            .write_all(b"INFO")
+            .await
+            .with_context(|| format!("failed writing WAV INFO header {}", tmp_wav.display()))?;
+        writer
+            .write_all(&info_items)
+            .await
+            .with_context(|| format!("failed writing WAV INFO body {}", tmp_wav.display()))?;
+    }
+
+    writer
+        .flush()
+        .await
+        .with_context(|| format!("failed flushing WAV file {}", tmp_wav.display()))?;
+    Ok(())
+}
+
+fn collect_ffmpeg_tags(meta: &TrackMetadata) -> Vec<(&'static str, String)> {
+    let mut tags = Vec::new();
+    let mut push = |key: &'static str, val: &str| {
+        let clean = sanitize_tag_value(val);
+        if !clean.is_empty() {
+            tags.push((key, clean));
+        }
+    };
+
+    push("title", &meta.title);
+    if !meta.artists.is_empty() {
+        push("artist", &meta.artists.join("; "));
+    }
+    push("album", &meta.album);
+    if !meta.album_artists.is_empty() {
+        push("album_artist", &meta.album_artists.join("; "));
+    } else if !meta.artists.is_empty() {
+        push("album_artist", meta.primary_artist());
+    }
+    if let Some(track_num) = meta.track_number.filter(|&n| n > 0) {
+        push("track", &track_num.to_string());
+    }
+    if let Some(disc_num) = meta.disc_number.filter(|&n| n > 0) {
+        push("disc", &disc_num.to_string());
+    }
+    if let Some(ref created) = meta.content_created {
+        push("date", created);
+    }
+    if !meta.genres.is_empty() {
+        push("genre", &meta.genres.join("; "));
+    }
+    if !meta.composers.is_empty() {
+        push("composer", &meta.composers.join("; "));
+    }
+    if !meta.lyricists.is_empty() {
+        push("lyricist", &meta.lyricists.join("; "));
+    }
+    if let Some(bpm) = meta.bpm.filter(|&n| n > 0) {
+        push("bpm", &bpm.to_string());
+    }
+    if !meta.comments.is_empty() {
+        push("comment", &meta.comments.join("; "));
+    }
+    if let Some(ref url) = meta.url {
+        push("SOURCE_URL", url);
+    }
+    if let Some(ref lyrics) = meta.lyrics {
+        let clean = sanitize_multiline_tag_value(lyrics);
+        if !clean.is_empty() {
+            tags.push(("lyrics", clean));
+        }
+    }
+    let track_id = sanitize_tag_value(&meta.track_id);
+    if !track_id.is_empty() {
+        tags.push(("TRACK_ID", track_id.clone()));
+        if track_id.contains("spotify") {
+            tags.push(("SPOTIFY_TRACK_ID", track_id));
+        }
+    }
+    tags
+}
+
+fn escape_ffmetadata_value(val: &str) -> String {
+    let mut escaped = String::with_capacity(val.len());
+    for ch in val.chars() {
+        if matches!(ch, '\\' | '=' | ';' | '#' | '\n') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+fn build_ffmetadata_content(
+    meta: &TrackMetadata,
+    cover_bytes_and_ext: Option<(&[u8], &str)>,
+) -> String {
+    let mut out = String::from(";FFMETADATA1\n");
+    for (key, val) in collect_ffmpeg_tags(meta) {
+        out.push_str(key);
+        out.push('=');
+        out.push_str(&escape_ffmetadata_value(&val));
+        out.push('\n');
+    }
+    if let Some((bytes, ext)) = cover_bytes_and_ext {
+        let pic_b64 = build_vorbis_picture_block_b64(bytes, ext);
+        out.push_str("METADATA_BLOCK_PICTURE=");
+        out.push_str(&escape_ffmetadata_value(&pic_b64));
+        out.push('\n');
+    }
+    out
+}
+
+fn build_ffmpeg_args(
+    meta: &TrackMetadata,
+    config: &Config,
+    tmp_output: &Path,
+    cover_path: Option<&Path>,
+    meta_path: Option<&Path>,
+) -> Vec<String> {
+    let format = config.audio.format;
+    let rate = config.stream.sample_rate.to_string();
+    let channels = config.stream.channels.to_string();
+    let bitrate = format!("{}k", format.clamp_bitrate(config.audio.bitrate_kbps));
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-v".to_string(),
+        "error".to_string(),
+        "-f".to_string(),
+        "s16le".to_string(),
+        "-ar".to_string(),
+        rate,
+        "-ac".to_string(),
+        channels,
+        "-i".to_string(),
+        "pipe:0".to_string(),
+    ];
+
+    let attach_pic_stream =
+        cover_path.is_some() && matches!(format, OutputFormat::Mp3 | OutputFormat::M4a);
+    if attach_pic_stream && let Some(cp) = cover_path {
+        args.extend([
+            "-i".to_string(),
+            cp.to_string_lossy().to_string(),
+            "-map".to_string(),
+            "0:a".to_string(),
+            "-map".to_string(),
+            "1:v".to_string(),
+            "-c:v".to_string(),
+            "copy".to_string(),
+            "-disposition:v:0".to_string(),
+            "attached_pic".to_string(),
+        ]);
+        if format == OutputFormat::Mp3 {
+            args.extend([
+                "-metadata:s:v".to_string(),
+                "title=Album cover".to_string(),
+                "-metadata:s:v".to_string(),
+                "comment=Cover (front)".to_string(),
+            ]);
+        }
+    } else if matches!(format, OutputFormat::Opus | OutputFormat::Ogg)
+        && let Some(mp) = meta_path
+    {
+        args.extend([
+            "-f".to_string(),
+            "ffmetadata".to_string(),
+            "-i".to_string(),
+            mp.to_string_lossy().to_string(),
+            "-map".to_string(),
+            "0:a".to_string(),
+            "-map_metadata:s:a:0".to_string(),
+            "1".to_string(),
+        ]);
+    }
+
+    match format {
+        OutputFormat::Mp3 => {
+            args.extend([
+                "-c:a".to_string(),
+                "libmp3lame".to_string(),
+                "-b:a".to_string(),
+                bitrate,
+                "-id3v2_version".to_string(),
+                "3".to_string(),
+            ]);
+        }
+        OutputFormat::Opus => {
+            args.extend([
+                "-c:a".to_string(),
+                "libopus".to_string(),
+                "-b:a".to_string(),
+                bitrate,
+            ]);
+        }
+        OutputFormat::Ogg => {
+            args.extend([
+                "-c:a".to_string(),
+                "libvorbis".to_string(),
+                "-b:a".to_string(),
+                bitrate,
+            ]);
+        }
+        OutputFormat::M4a => {
+            args.extend([
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                bitrate,
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+            ]);
+        }
+        OutputFormat::Flac | OutputFormat::Wav => {}
+    }
+
+    // Opus/Ogg receive all tags (including large METADATA_BLOCK_PICTURE) via ffmetadata file to avoid Linux argv limits.
+    if !matches!(format, OutputFormat::Opus | OutputFormat::Ogg) {
+        for (key, val) in collect_ffmpeg_tags(meta) {
+            args.push("-metadata".to_string());
+            args.push(format!("{key}={val}"));
+        }
+    }
+
+    args.push(tmp_output.to_string_lossy().to_string());
+    args
+}
+
+async fn write_temp_ffmpeg_and_tags(
+    pcm_samples: &[i16],
+    meta: &TrackMetadata,
+    config: &Config,
+    tmp_output: &Path,
+    parent: &Path,
+    unique: &str,
+    cover_bytes: Option<&[u8]>,
+) -> Result<()> {
+    let mut cover_tmp_path: Option<PathBuf> = None;
+    let mut meta_tmp_path: Option<PathBuf> = None;
+    let cover_bytes_and_ext = cover_bytes.and_then(|b| match detect_image_extension(b) {
+        Some(ext @ ("jpg" | "png")) => Some((b, ext)),
+        _ => None,
+    });
+
+    if matches!(config.audio.format, OutputFormat::Mp3 | OutputFormat::M4a)
+        && let Some((bytes, ext)) = cover_bytes_and_ext
+    {
+        let cover_path = parent.join(format!(".tmp-cover-{unique}.{ext}"));
+        tokio::fs::write(&cover_path, bytes)
+            .await
+            .with_context(|| format!("failed writing temp cover {}", cover_path.display()))?;
+        cover_tmp_path = Some(cover_path);
+    } else if matches!(config.audio.format, OutputFormat::Opus | OutputFormat::Ogg) {
+        let meta_path = parent.join(format!(".tmp-meta-{unique}.txt"));
+        let content = build_ffmetadata_content(meta, cover_bytes_and_ext);
+        tokio::fs::write(&meta_path, content)
+            .await
+            .with_context(|| format!("failed writing temp metadata {}", meta_path.display()))?;
+        meta_tmp_path = Some(meta_path);
+    }
+
+    let args = build_ffmpeg_args(
+        meta,
+        config,
+        tmp_output,
+        cover_tmp_path.as_deref(),
+        meta_tmp_path.as_deref(),
+    );
+
+    let spawn_res = Command::new("ffmpeg")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("failed to spawn ffmpeg encoder");
+
+    let mut child = match spawn_res {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(ref cp) = cover_tmp_path {
+                let _ = tokio::fs::remove_file(cp).await;
+            }
+            if let Some(ref mp) = meta_tmp_path {
+                let _ = tokio::fs::remove_file(mp).await;
+            }
+            return Err(err);
+        }
+    };
+
+    let mut stdin = child.stdin.take().context("ffmpeg missing stdin pipe")?;
+    let write_stdin = async {
+        write_pcm_le_chunks(&mut stdin, pcm_samples)
+            .await
+            .context("failed writing PCM samples to ffmpeg stdin")?;
+        stdin.shutdown().await?;
+        drop(stdin);
+        Ok::<(), anyhow::Error>(())
+    };
+    let (write_res, ffmpeg_out) = tokio::join!(write_stdin, child.wait_with_output());
+    if let Some(ref cp) = cover_tmp_path {
+        let _ = tokio::fs::remove_file(cp).await;
+    }
+    if let Some(ref mp) = meta_tmp_path {
+        let _ = tokio::fs::remove_file(mp).await;
+    }
+
+    let ffmpeg_out = ffmpeg_out.context("failed waiting for ffmpeg encoder")?;
+    if !ffmpeg_out.status.success() {
+        let stderr = String::from_utf8_lossy(&ffmpeg_out.stderr);
+        anyhow::bail!(
+            "ffmpeg encoding ({}) failed ({}): {}",
+            config.audio.format.as_str(),
+            ffmpeg_out.status,
+            stderr.trim()
+        );
+    }
+    write_res?;
 
     Ok(())
 }
@@ -381,12 +935,7 @@ async fn write_temp_flac_and_tags(
         .context("failed to spawn flac encoder")?;
 
     let mut stdin = child.stdin.take().context("flac missing stdin pipe")?;
-    let mut pcm_bytes = Vec::with_capacity(pcm_samples.len() * 2);
-    for &sample in pcm_samples {
-        pcm_bytes.extend_from_slice(&sample.to_le_bytes());
-    }
-    stdin
-        .write_all(&pcm_bytes)
+    write_pcm_le_chunks(&mut stdin, pcm_samples)
         .await
         .context("failed writing PCM samples to flac stdin")?;
     stdin.shutdown().await?;
@@ -552,7 +1101,7 @@ mod tests {
             url: Some("https://example.org/track/test123".to_string()),
         };
 
-        encode_and_tag_flac(&samples, &meta, &cfg, &output, Some(&fetched))
+        encode_and_tag_audio(&samples, &meta, &cfg, &output, Some(&fetched))
             .await
             .unwrap();
 
@@ -581,6 +1130,215 @@ mod tests {
         assert!(list_text.contains("REPLAYGAIN_TRACK_GAIN="));
         assert!(list_text.contains("REPLAYGAIN_TRACK_PEAK="));
         assert!(list_text.contains("type: 6 (PICTURE)"));
+    }
+
+    #[tokio::test]
+    async fn wav_roundtrip_writes_valid_riff_wave_and_info_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("Artist/Album/01 - Song.wav");
+        let samples = vec![1000i16, -1000i16, 2000i16, -2000i16];
+
+        let mut cfg = Config::default();
+        cfg.audio.format = OutputFormat::Wav;
+        let meta = TrackMetadata {
+            track_id: "/track/wav1".to_string(),
+            title: "Wave Song".to_string(),
+            artists: vec!["Wave Artist".to_string()],
+            album: "Wave Album".to_string(),
+            album_artists: vec![],
+            track_number: Some(2),
+            disc_number: Some(1),
+            content_created: Some("2025-05-01".to_string()),
+            art_url: None,
+            length_us: 100_000,
+            ..Default::default()
+        };
+
+        encode_and_tag_audio(&samples, &meta, &cfg, &output, None)
+            .await
+            .unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        assert_eq!(riff_size + 8, bytes.len());
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert!(bytes.windows(9).any(|w| w == b"Wave Song"));
+        assert!(bytes.windows(11).any(|w| w == b"Wave Artist"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_check_requires_execute_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fake-ffmpeg");
+        std::fs::write(&file, b"#!/bin/sh\n").unwrap();
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&file));
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&file));
+    }
+
+    #[test]
+    fn builds_expected_ffmpeg_args_for_lossy_formats() {
+        let meta = TrackMetadata {
+            track_id: "/track/1".to_string(),
+            title: "Song".to_string(),
+            artists: vec!["Artist".to_string()],
+            album: "Album".to_string(),
+            album_artists: vec!["Album Artist".to_string()],
+            track_number: Some(3),
+            disc_number: Some(1),
+            content_created: Some("2024".to_string()),
+            art_url: None,
+            length_us: 100_000,
+            ..Default::default()
+        };
+        let mut cfg = Config::default();
+        cfg.audio.format = OutputFormat::Mp3;
+        cfg.audio.bitrate_kbps = 256;
+
+        let mp3_args = build_ffmpeg_args(
+            &meta,
+            &cfg,
+            Path::new("/tmp/out.mp3"),
+            Some(Path::new("/tmp/cover.png")),
+            None,
+        );
+        assert!(mp3_args.contains(&"libmp3lame".to_string()));
+        assert!(mp3_args.contains(&"256k".to_string()));
+        assert!(mp3_args.contains(&"attached_pic".to_string()));
+        assert!(mp3_args.contains(&"title=Song".to_string()));
+
+        cfg.audio.format = OutputFormat::Opus;
+        cfg.audio.bitrate_kbps = 1024;
+        let opus_args = build_ffmpeg_args(
+            &meta,
+            &cfg,
+            Path::new("/tmp/out.opus"),
+            None,
+            Some(Path::new("/tmp/meta.txt")),
+        );
+        assert!(opus_args.contains(&"libopus".to_string()));
+        assert!(opus_args.contains(&"510k".to_string()));
+        assert!(opus_args.contains(&"ffmetadata".to_string()));
+        assert!(opus_args.contains(&"-map_metadata:s:a:0".to_string()));
+
+        let ffmeta = build_ffmetadata_content(&meta, Some((TINY_PNG, "png")));
+        assert!(ffmeta.contains("title=Song\n"));
+        assert!(ffmeta.contains("METADATA_BLOCK_PICTURE="));
+
+        cfg.audio.format = OutputFormat::Ogg;
+        cfg.audio.bitrate_kbps = 32;
+        let ogg_args = build_ffmpeg_args(
+            &meta,
+            &cfg,
+            Path::new("/tmp/out.ogg"),
+            None,
+            Some(Path::new("/tmp/meta.txt")),
+        );
+        assert!(ogg_args.contains(&"libvorbis".to_string()));
+        assert!(ogg_args.contains(&"48k".to_string()));
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_roundtrip_encodes_all_lossy_formats_and_large_covers() {
+        if !binary_in_path("ffmpeg") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let frames = 8820usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / 44100.0;
+            let val = ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 8000.0) as i16;
+            samples.push(val);
+            samples.push(val);
+        }
+        let meta = TrackMetadata {
+            track_id: "/track/ffmpeg1".to_string(),
+            title: "Encoded Song = Part; 1".to_string(),
+            artists: vec!["Encoded Artist".to_string()],
+            album: "Encoded Album".to_string(),
+            album_artists: vec![],
+            track_number: Some(1),
+            disc_number: Some(1),
+            content_created: Some("2025".to_string()),
+            art_url: None,
+            length_us: 200_000,
+            genres: vec!["Synthwave".to_string()],
+            lyrics: Some("Line 1\nLine 2".to_string()),
+            bpm: Some(120),
+            ..Default::default()
+        };
+
+        // >100 KiB cover exceeds Linux MAX_ARG_STRLEN when base64-encoded on argv
+        let mut large_png = TINY_PNG.to_vec();
+        large_png.resize(140_000, 0);
+
+        for fmt in [
+            OutputFormat::Mp3,
+            OutputFormat::Opus,
+            OutputFormat::Ogg,
+            OutputFormat::M4a,
+        ] {
+            let mut cfg = Config::default();
+            cfg.audio.format = fmt;
+            cfg.audio.bitrate_kbps = 192;
+            let out = dir.path().join(format!("test.{}", fmt.extension()));
+            let cover = if matches!(fmt, OutputFormat::Opus | OutputFormat::Ogg) {
+                large_png.as_slice()
+            } else {
+                TINY_PNG
+            };
+            encode_and_tag_audio(&samples, &meta, &cfg, &out, Some(cover))
+                .await
+                .unwrap();
+            let file_meta = std::fs::metadata(&out).unwrap();
+            assert!(file_meta.len() > 200, "encoded {} too small", fmt.as_str());
+
+            if binary_in_path("ffprobe") {
+                let probe = std::process::Command::new("ffprobe")
+                    .args(["-v", "error", "-show_format", "-show_streams"])
+                    .arg(&out)
+                    .output()
+                    .unwrap();
+                assert!(
+                    probe.status.success(),
+                    "ffprobe failed for {}",
+                    fmt.as_str()
+                );
+                let text = String::from_utf8_lossy(&probe.stdout);
+                let text_lc = text.to_ascii_lowercase();
+                assert!(
+                    text.contains("Encoded Song = Part; 1"),
+                    "missing title in {}: {}",
+                    fmt.as_str(),
+                    text
+                );
+                assert!(
+                    text_lc.contains("tag:album_artist=encoded artist"),
+                    "missing album_artist fallback in {}: {}",
+                    fmt.as_str(),
+                    text
+                );
+                assert!(
+                    text_lc.contains("tag:genre=synthwave"),
+                    "missing genre in {}: {}",
+                    fmt.as_str(),
+                    text
+                );
+                assert!(
+                    text.contains("DISPOSITION:attached_pic=1"),
+                    "missing attached_pic in {}: {}",
+                    fmt.as_str(),
+                    text
+                );
+            }
+        }
     }
 
     #[tokio::test]

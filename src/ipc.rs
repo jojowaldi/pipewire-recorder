@@ -3,6 +3,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use crate::config::OutputFormat;
 use crate::index::RecordedEntry;
 use crate::mpris::{PlaybackStatus, PlayerSnapshot};
 use crate::pipewire::PipeWireNode;
@@ -23,6 +24,11 @@ pub enum IpcCommand {
     },
     SetEnforceUnityVolume {
         enabled: bool,
+    },
+    SetOutputFormat {
+        format: OutputFormat,
+        #[serde(default)]
+        bitrate_kbps: Option<u32>,
     },
     SetTarget {
         mpris_player: String,
@@ -218,6 +224,8 @@ pub enum IpcEvent {
         recording_enabled: bool,
         capturing: bool,
         output_dir: String,
+        output_format: OutputFormat,
+        bitrate_kbps: u32,
         mpris_player: String,
         pipewire_target: String,
         enforce_unity_volume: bool,
@@ -346,6 +354,18 @@ mod tests {
 
         let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"verify_index"}"#).expect("verify");
         assert_eq!(cmd, IpcCommand::VerifyIndex);
+
+        let cmd: IpcCommand = serde_json::from_str(
+            r#"{"cmd":"set_output_format","format":"opus","bitrate_kbps":192}"#,
+        )
+        .expect("parse set_output_format");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetOutputFormat {
+                format: OutputFormat::Opus,
+                bitrate_kbps: Some(192),
+            }
+        );
     }
 
     #[test]

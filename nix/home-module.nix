@@ -142,10 +142,27 @@ in
           };
 
           audio = {
+            format = lib.mkOption {
+              type = lib.types.enum [
+                "flac"
+                "mp3"
+                "opus"
+                "ogg"
+                "m4a"
+                "wav"
+              ];
+              default = "flac";
+              description = "Audio output format (flac, mp3, opus, ogg, m4a, wav).";
+            };
             flac_compression_level = lib.mkOption {
               type = lib.types.ints.between 0 8;
               default = 5;
               description = "FLAC compression level (0-8).";
+            };
+            bitrate_kbps = lib.mkOption {
+              type = lib.types.ints.positive;
+              default = 320;
+              description = "Target bitrate in kbps for lossy output formats (mp3, opus, ogg, m4a).";
             };
             add_replay_gain = lib.mkOption {
               type = lib.types.bool;

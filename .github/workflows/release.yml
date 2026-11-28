@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install runtime test dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends flac
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends flac ffmpeg
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

@@ -24,7 +24,7 @@ use crate::pipewire::{
     clear_stream_route, enforce_node_unity_volume, find_sink_by_name, find_target_node,
     list_audio_output_streams, route_stream_to_sink, wait_for_virtual_sink,
 };
-use crate::tagger::{CoverArtCache, encode_and_tag_flac, fetch_cover_art};
+use crate::tagger::{CoverArtCache, encode_and_tag_audio, fetch_cover_art};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidationReason {
@@ -289,6 +289,8 @@ async fn emit_snapshot_if_changed(
         recording_enabled,
         capturing,
         output_dir: config.resolved_output_dir().to_string_lossy().to_string(),
+        output_format: config.audio.format,
+        bitrate_kbps: config.audio.bitrate_kbps,
         mpris_player: config.stream.mpris_player.clone(),
         pipewire_target: config.stream.pipewire_target.clone(),
         enforce_unity_volume: config.stream.enforce_unity_volume,
@@ -589,6 +591,36 @@ async fn run_daemon_inner(
                     IpcCommand::SetEnforceUnityVolume { enabled } => {
                         config.stream.enforce_unity_volume = enabled;
                         info!(enabled, "Updated enforce_unity_volume setting via IPC");
+                    }
+                    IpcCommand::SetOutputFormat {
+                        format,
+                        bitrate_kbps,
+                    } => {
+                        if let Err(err) = crate::tagger::check_format_requirements(format) {
+                            warn!(error = %err, "Missing encoder dependency for selected format");
+                            if let Some(ref em) = emitter {
+                                em.emit_error(err.to_string());
+                            }
+                        } else {
+                            config.audio.format = format;
+                            let target_bitrate = bitrate_kbps.unwrap_or(config.audio.bitrate_kbps);
+                            config.audio.bitrate_kbps = format.clamp_bitrate(target_bitrate);
+                            if let Err(err) = Config::persist_audio_format(
+                                &config_path,
+                                Some(format),
+                                bitrate_kbps,
+                            ) {
+                                warn!(error = %err, "Failed persisting output format to config");
+                                if let Some(ref em) = emitter {
+                                    em.emit_error(format!("failed saving config: {err}"));
+                                }
+                            }
+                            info!(
+                                format = %config.audio.format,
+                                bitrate_kbps = config.audio.bitrate_kbps,
+                                "Updated output format via IPC"
+                            );
+                        }
                     }
                     IpcCommand::SetTarget {
                         mpris_player,
@@ -1471,7 +1503,7 @@ async fn maybe_finalize_session(
             &session.pcm_samples
         };
 
-        match encode_and_tag_flac(
+        match encode_and_tag_audio(
             samples_slice,
             &session.meta,
             &cfg,
@@ -1508,7 +1540,7 @@ async fn maybe_finalize_session(
                 error!(
                     title = %session.meta.title,
                     error = %err,
-                    "Failed encoding/tagging FLAC"
+                    "Failed encoding/tagging audio"
                 );
                 if let Some(ref em) = emitter {
                     em.emit_error(format!("Failed saving \"{}\": {err}", session.meta.title));
