@@ -147,6 +147,11 @@ in
               default = 5;
               description = "FLAC compression level (0-8).";
             };
+            add_replay_gain = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Write REPLAYGAIN_TRACK_GAIN / REPLAYGAIN_TRACK_PEAK tags via metaflac without altering PCM samples.";
+            };
             trim_silence = lib.mkOption {
               type = lib.types.bool;
               default = false;
