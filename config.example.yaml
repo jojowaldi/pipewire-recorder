@@ -60,9 +60,26 @@ completeness:
 
 # Audio encoding & capture process lifecycle
 audio:
+  # Output format: flac (default, lossless), mp3, opus, ogg, m4a, wav
+  format: "flac"
+  # FLAC compression level (0-8, used when format is flac)
   flac_compression_level: 5
+  # Target bitrate in kbps for lossy formats (mp3, opus, ogg, m4a)
+  bitrate_kbps: 320
+  # Write REPLAYGAIN_TRACK_GAIN / REPLAYGAIN_TRACK_PEAK tags via metaflac (PCM audio remains 1:1 bit-exact).
+  add_replay_gain: true
   # Defaults to false so captured PCM frames are stored 1:1 unmodified (bit-exact).
   trim_silence: false
   silence_threshold_db: -60.0
   max_trim_ms: 1500
   idle_timeout_secs: 15
+
+# Optional external metadata enrichment (disabled by default; toggle with `pipewire-recorder enrichment on|off|toggle`)
+enrichment:
+  enabled: false
+  musicbrainz: true
+  lrclib: true
+  deezer_itunes: false
+  prefer_high_res_cover: true
+  write_lrc_sidecar: false
+  timeout_secs: 10

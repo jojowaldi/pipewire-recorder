@@ -6,6 +6,7 @@
   pipewire,
   wireplumber,
   flac,
+  ffmpeg-headless,
   curl,
 }:
 
@@ -24,6 +25,7 @@ rustPlatform.buildRustPackage {
 
   nativeCheckInputs = [
     flac
+    ffmpeg-headless
   ];
 
   postFixup = ''
@@ -32,6 +34,7 @@ rustPlatform.buildRustPackage {
         pipewire
         wireplumber
         flac
+        ffmpeg-headless
         curl
       ]
     }
