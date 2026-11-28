@@ -124,6 +124,20 @@ impl RecordingSession {
         self.pcm_samples.shrink_to_fit();
     }
 
+    /// Sidra emits Seeked(~0) for the finished track right before announcing the next one.
+    /// Compares captured audio, which does not grow while paused, so a seek back after a long pause still counts.
+    pub fn is_track_end(&self, grace_ms: u64) -> bool {
+        grace_ms > 0
+            && self.meta.length_us > 0
+            && self.captured_ms() + grace_ms >= self.meta.duration_ms()
+    }
+
+    pub fn truncate_to_track_length(&mut self) {
+        let frames = self.meta.duration_ms() * self.sample_rate as u64 / 1000;
+        self.pcm_samples
+            .truncate((frames * self.channels.max(1) as u64) as usize);
+    }
+
     pub fn captured_ms(&self) -> u64 {
         let ch = self.channels.max(1) as u64;
         let rate = self.sample_rate.max(1) as u64;
@@ -865,7 +879,10 @@ async fn run_daemon_inner(
                                 let captured_ms = session.captured_ms();
 
                                 // Ignore benign Seeked(0) emitted right at track start
-                                if jump_us.abs() > 1_500_000 && !(pos_us <= 1_500_000 && captured_ms <= 1500) {
+                                if jump_us.abs() > 1_500_000
+                                    && !(pos_us <= 1_500_000 && captured_ms <= 1500)
+                                    && !session.is_track_end(config.completeness.track_end_grace_ms)
+                                {
                                     warn!(
                                         title = %session.meta.title,
                                         jump_ms = jump_us / 1000,
@@ -1048,6 +1065,7 @@ async fn run_daemon_inner(
                             let expected_us = session.last_known_position_us + elapsed_us;
                             if (snap.position_us - expected_us).abs() > 2_500_000
                                 && !(snap.position_us <= 1_500_000 && session.captured_ms() <= 1500)
+                                && !session.is_track_end(config.completeness.track_end_grace_ms)
                             {
                                 warn!(
                                     title = %session.meta.title,
@@ -1540,7 +1558,7 @@ async fn drain_save_tasks(save_tasks: &mut JoinSet<()>, timeout: Duration) {
 
 #[allow(clippy::too_many_arguments)]
 async fn maybe_finalize_session(
-    session: RecordingSession,
+    mut session: RecordingSession,
     config: &Config,
     index: &Arc<Mutex<RecordedIndex>>,
     index_path: &Path,
@@ -1576,6 +1594,13 @@ async fn maybe_finalize_session(
             "Skipping duplicate before save"
         );
         return;
+    }
+
+    // a jump back right before the end keeps the take going; cut only a clear second play, so leading silence does not cost the ending
+    if session.captured_ms()
+        > session.meta.duration_ms() + config.completeness.duration_tolerance_ms
+    {
+        session.truncate_to_track_length();
     }
 
     let output_path = render_track_path(config, &session.meta);
@@ -1738,6 +1763,23 @@ mod tests {
         let frames = ((sample_rate as u64) * captured_ms) / 1000;
         session.pcm_samples = vec![1000; (frames as usize) * (channels as usize)];
         session
+    }
+
+    #[test]
+    fn jump_at_track_end_is_not_a_seek() {
+        let end = make_session_with_duration(test_meta(180_000), 179_000, 0);
+        assert!(end.is_track_end(3_000));
+        assert!(!end.is_track_end(0));
+        // paused at 0:30 for minutes, then seeked back: still a seek
+        let paused = make_session_with_duration(test_meta(180_000), 30_000, 0);
+        assert!(!paused.is_track_end(3_000));
+    }
+
+    #[test]
+    fn take_never_exceeds_track_length() {
+        let mut session = make_session_with_duration(test_meta(180_000), 240_000, 0);
+        session.truncate_to_track_length();
+        assert_eq!(session.captured_ms(), 180_000);
     }
 
     #[test]

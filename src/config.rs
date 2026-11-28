@@ -56,6 +56,9 @@ stream:
 # Completeness validation rules for saving tracks
 completeness:
   max_start_offset_ms: 2500
+  # A jump back to the start reported this close to the end of a track counts as the track ending,
+  # not as a seek (Sidra does this). 0 disables it.
+  track_end_grace_ms: 3000
   duration_tolerance_ms: 3000
   min_completion_ratio: 0.97
   allow_pause: false
@@ -189,6 +192,7 @@ impl VirtualSinkConfig {
 #[serde(default)]
 pub struct CompletenessConfig {
     pub max_start_offset_ms: u64,
+    pub track_end_grace_ms: u64,
     pub duration_tolerance_ms: u64,
     pub min_completion_ratio: f64,
     pub allow_pause: bool,
@@ -277,6 +281,7 @@ impl Default for CompletenessConfig {
     fn default() -> Self {
         Self {
             max_start_offset_ms: 2500,
+            track_end_grace_ms: 3000,
             duration_tolerance_ms: 3000,
             min_completion_ratio: 0.97,
             allow_pause: false,

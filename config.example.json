@@ -19,6 +19,7 @@
   },
   "completeness": {
     "max_start_offset_ms": 2500,
+    "track_end_grace_ms": 3000,
     "duration_tolerance_ms": 3000,
     "min_completion_ratio": 0.97,
     "allow_pause": false
