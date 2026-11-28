@@ -541,11 +541,72 @@ async fn write_temp_wav_and_tags(
     Ok(())
 }
 
+fn collect_ffmpeg_tags(meta: &TrackMetadata) -> Vec<(&'static str, String)> {
+    let mut tags = Vec::new();
+    let mut push = |key: &'static str, val: &str| {
+        let clean = sanitize_tag_value(val);
+        if !clean.is_empty() {
+            tags.push((key, clean));
+        }
+    };
+
+    push("title", &meta.title);
+    if !meta.artists.is_empty() {
+        push("artist", &meta.artists.join("; "));
+    }
+    push("album", &meta.album);
+    if !meta.album_artists.is_empty() {
+        push("album_artist", &meta.album_artists.join("; "));
+    } else if !meta.artists.is_empty() {
+        push("album_artist", meta.primary_artist());
+    }
+    if let Some(track_num) = meta.track_number.filter(|&n| n > 0) {
+        push("track", &track_num.to_string());
+    }
+    if let Some(disc_num) = meta.disc_number.filter(|&n| n > 0) {
+        push("disc", &disc_num.to_string());
+    }
+    if let Some(ref created) = meta.content_created {
+        push("date", created);
+    }
+    if !meta.genres.is_empty() {
+        push("genre", &meta.genres.join("; "));
+    }
+    if !meta.composers.is_empty() {
+        push("composer", &meta.composers.join("; "));
+    }
+    if !meta.lyricists.is_empty() {
+        push("lyricist", &meta.lyricists.join("; "));
+    }
+    if let Some(bpm) = meta.bpm.filter(|&n| n > 0) {
+        push("bpm", &bpm.to_string());
+    }
+    if !meta.comments.is_empty() {
+        push("comment", &meta.comments.join("; "));
+    }
+    if let Some(ref url) = meta.url {
+        push("SOURCE_URL", url);
+    }
+    if let Some(ref lyrics) = meta.lyrics {
+        let clean = sanitize_multiline_tag_value(lyrics);
+        if !clean.is_empty() {
+            tags.push(("lyrics", clean));
+        }
+    }
+    let track_id = sanitize_tag_value(&meta.track_id);
+    if !track_id.is_empty() {
+        tags.push(("TRACK_ID", track_id.clone()));
+        if track_id.contains("spotify") {
+            tags.push(("SPOTIFY_TRACK_ID", track_id));
+        }
+    }
+    tags
+}
+
 fn escape_ffmetadata_value(val: &str) -> String {
-    let clean = sanitize_tag_value(val);
-    let mut escaped = String::with_capacity(clean.len());
-    for ch in clean.chars() {
-        if matches!(ch, '\\' | '=' | ';' | '#') {
+    let mut escaped = String::with_capacity(val.len());
+    for ch in val.chars() {
+        if matches!(ch, '\\' | '=' | ';' | '#' | '\n') {
             escaped.push('\\');
         }
         escaped.push(ch);
@@ -558,43 +619,17 @@ fn build_ffmetadata_content(
     cover_bytes_and_ext: Option<(&[u8], &str)>,
 ) -> String {
     let mut out = String::from(";FFMETADATA1\n");
-    let mut push = |key: &str, val: &str| {
-        let escaped = escape_ffmetadata_value(val);
-        if !escaped.is_empty() {
-            out.push_str(key);
-            out.push('=');
-            out.push_str(&escaped);
-            out.push('\n');
-        }
-    };
-
-    push("title", &meta.title);
-    if !meta.artists.is_empty() {
-        push("artist", &meta.artists.join("; "));
-    }
-    push("album", &meta.album);
-    if !meta.album_artists.is_empty() {
-        push("album_artist", &meta.album_artists.join("; "));
-    }
-    if let Some(track_num) = meta.track_number.filter(|&n| n > 0) {
-        push("track", &track_num.to_string());
-    }
-    if let Some(disc_num) = meta.disc_number.filter(|&n| n > 0) {
-        push("disc", &disc_num.to_string());
-    }
-    if let Some(ref created) = meta.content_created {
-        push("date", created);
-    }
-    let track_id = sanitize_tag_value(&meta.track_id);
-    if !track_id.is_empty() {
-        push("TRACK_ID", &track_id);
-        if track_id.contains("spotify") {
-            push("SPOTIFY_TRACK_ID", &track_id);
-        }
+    for (key, val) in collect_ffmpeg_tags(meta) {
+        out.push_str(key);
+        out.push('=');
+        out.push_str(&escape_ffmetadata_value(&val));
+        out.push('\n');
     }
     if let Some((bytes, ext)) = cover_bytes_and_ext {
         let pic_b64 = build_vorbis_picture_block_b64(bytes, ext);
-        push("METADATA_BLOCK_PICTURE", &pic_b64);
+        out.push_str("METADATA_BLOCK_PICTURE=");
+        out.push_str(&escape_ffmetadata_value(&pic_b64));
+        out.push('\n');
     }
     out
 }
@@ -705,37 +740,9 @@ fn build_ffmpeg_args(
 
     // Opus/Ogg receive all tags (including large METADATA_BLOCK_PICTURE) via ffmetadata file to avoid Linux argv limits.
     if !matches!(format, OutputFormat::Opus | OutputFormat::Ogg) {
-        let mut push_meta = |key: &str, val: &str| {
-            let clean = sanitize_tag_value(val);
-            if !clean.is_empty() {
-                args.push("-metadata".to_string());
-                args.push(format!("{key}={clean}"));
-            }
-        };
-
-        push_meta("title", &meta.title);
-        if !meta.artists.is_empty() {
-            push_meta("artist", &meta.artists.join("; "));
-        }
-        push_meta("album", &meta.album);
-        if !meta.album_artists.is_empty() {
-            push_meta("album_artist", &meta.album_artists.join("; "));
-        }
-        if let Some(track_num) = meta.track_number.filter(|&n| n > 0) {
-            push_meta("track", &track_num.to_string());
-        }
-        if let Some(disc_num) = meta.disc_number.filter(|&n| n > 0) {
-            push_meta("disc", &disc_num.to_string());
-        }
-        if let Some(ref created) = meta.content_created {
-            push_meta("date", created);
-        }
-        let track_id = sanitize_tag_value(&meta.track_id);
-        if !track_id.is_empty() {
-            push_meta("TRACK_ID", &track_id);
-            if track_id.contains("spotify") {
-                push_meta("SPOTIFY_TRACK_ID", &track_id);
-            }
+        for (key, val) in collect_ffmpeg_tags(meta) {
+            args.push("-metadata".to_string());
+            args.push(format!("{key}={val}"));
         }
     }
 
@@ -789,6 +796,7 @@ async fn write_temp_ffmpeg_and_tags(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .context("failed to spawn ffmpeg encoder");
 
@@ -810,18 +818,15 @@ async fn write_temp_ffmpeg_and_tags(
     for &sample in pcm_samples {
         pcm_bytes.extend_from_slice(&sample.to_le_bytes());
     }
-    let write_res = async {
+    let write_stdin = async move {
         stdin
             .write_all(&pcm_bytes)
             .await
             .context("failed writing PCM samples to ffmpeg stdin")?;
         stdin.shutdown().await?;
         Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    drop(stdin);
-
-    let ffmpeg_out = child.wait_with_output().await;
+    };
+    let (write_res, ffmpeg_out) = tokio::join!(write_stdin, child.wait_with_output());
     if let Some(ref cp) = cover_tmp_path {
         let _ = tokio::fs::remove_file(cp).await;
     }
@@ -1196,12 +1201,15 @@ mod tests {
             title: "Encoded Song = Part; 1".to_string(),
             artists: vec!["Encoded Artist".to_string()],
             album: "Encoded Album".to_string(),
-            album_artists: vec!["Encoded Artist".to_string()],
+            album_artists: vec![],
             track_number: Some(1),
             disc_number: Some(1),
             content_created: Some("2025".to_string()),
             art_url: None,
             length_us: 200_000,
+            genres: vec!["Synthwave".to_string()],
+            lyrics: Some("Line 1\nLine 2".to_string()),
+            bpm: Some(120),
             ..Default::default()
         };
 
@@ -1229,6 +1237,45 @@ mod tests {
                 .unwrap();
             let file_meta = std::fs::metadata(&out).unwrap();
             assert!(file_meta.len() > 200, "encoded {} too small", fmt.as_str());
+
+            if binary_in_path("ffprobe") {
+                let probe = std::process::Command::new("ffprobe")
+                    .args(["-v", "error", "-show_format", "-show_streams"])
+                    .arg(&out)
+                    .output()
+                    .unwrap();
+                assert!(
+                    probe.status.success(),
+                    "ffprobe failed for {}",
+                    fmt.as_str()
+                );
+                let text = String::from_utf8_lossy(&probe.stdout);
+                let text_lc = text.to_ascii_lowercase();
+                assert!(
+                    text.contains("Encoded Song = Part; 1"),
+                    "missing title in {}: {}",
+                    fmt.as_str(),
+                    text
+                );
+                assert!(
+                    text_lc.contains("tag:album_artist=encoded artist"),
+                    "missing album_artist fallback in {}: {}",
+                    fmt.as_str(),
+                    text
+                );
+                assert!(
+                    text_lc.contains("tag:genre=synthwave"),
+                    "missing genre in {}: {}",
+                    fmt.as_str(),
+                    text
+                );
+                assert!(
+                    text.contains("DISPOSITION:attached_pic=1"),
+                    "missing attached_pic in {}: {}",
+                    fmt.as_str(),
+                    text
+                );
+            }
         }
     }
 
