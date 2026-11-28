@@ -41,6 +41,7 @@
             wireplumber
             flac
             curl
+            ffmpeg-headless
           ];
         };
       }

@@ -24,6 +24,7 @@ Runtime tools expected in `PATH` (automatically bundled when installed via the N
 - **WirePlumber**: `wpctl`
 - **FLAC**: `flac`, `metaflac`
 - **HTTP cover art**: `curl`
+- **WebP cover art (optional)**: `ffmpeg` (only needed to convert WebP artwork to PNG)
 
 ---
 

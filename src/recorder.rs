@@ -216,8 +216,23 @@ pub fn trim_silence_frames(
 
 fn same_track(a: &TrackMetadata, b: &TrackMetadata) -> bool {
     a.track_identity_key() == b.track_identity_key()
-        && a.title == b.title
-        && a.length_us == b.length_us
+        && (a.title == b.title || a.title.trim().is_empty())
+        && (a.length_us == b.length_us || a.length_us == 0)
+}
+
+fn check_session_playback_rate(session: &mut RecordingSession, snap: &PlayerSnapshot) -> bool {
+    if snap.status == PlaybackStatus::Playing && !session.skip_buffering && !snap.is_unity_rate() {
+        let rate = snap.rate.unwrap_or(1.0);
+        let rate_milli = (rate.max(0.0) * 1000.0).round() as u32;
+        warn!(
+            title = %session.meta.title,
+            rate,
+            "Invalidating take: MPRIS playback rate != 1.0"
+        );
+        session.invalidate(InvalidationReason::PlaybackRateChanged { rate_milli });
+        return true;
+    }
+    false
 }
 
 pub async fn run_daemon(config: Config, config_path: PathBuf) -> Result<()> {
@@ -936,20 +951,9 @@ async fn run_daemon_inner(
                         }
 
                         if recording_enabled
-                            && !snap.is_unity_rate()
                             && let Some(ref mut session) = active_session
-                            && !session.skip_buffering
                         {
-                            let rate = snap.rate.unwrap_or(1.0);
-                            let rate_milli = (rate.max(0.0) * 1000.0).round() as u32;
-                            warn!(
-                                title = %session.meta.title,
-                                rate,
-                                "Invalidating take: MPRIS playback rate != 1.0"
-                            );
-                            session.invalidate(InvalidationReason::PlaybackRateChanged {
-                                rate_milli,
-                            });
+                            check_session_playback_rate(session, &snap);
                         }
 
                         if recording_enabled
@@ -1234,16 +1238,14 @@ async fn handle_snapshot(
     index_path: &Path,
     art_cache: &Arc<Mutex<CoverArtCache>>,
     emitter: Option<&IpcEmitter>,
-    snap: PlayerSnapshot,
+    mut snap: PlayerSnapshot,
     active_session: &mut Option<RecordingSession>,
     paused_since: &mut Option<Instant>,
 ) {
     match snap.status {
         PlaybackStatus::Playing => {
             let was_paused = paused_since.take().is_some();
-            let is_unity_rate = snap.is_unity_rate();
-            let snap_rate = snap.rate;
-            let Some(meta) = snap.metadata else {
+            let Some(meta) = snap.metadata.take() else {
                 return;
             };
 
@@ -1251,15 +1253,8 @@ async fn handle_snapshot(
                 if same_track(&current.meta, &meta) {
                     // Enrich metadata if fields (e.g. artUrl, album, genre, date) arrived asynchronously
                     current.meta.merge_missing(&meta);
-                    if recording_enabled && !current.skip_buffering && !is_unity_rate {
-                        let rate = snap_rate.unwrap_or(1.0);
-                        let rate_milli = (rate.max(0.0) * 1000.0).round() as u32;
-                        warn!(
-                            title = %current.meta.title,
-                            rate,
-                            "Invalidating take: MPRIS playback rate changed mid-track"
-                        );
-                        current.invalidate(InvalidationReason::PlaybackRateChanged { rate_milli });
+                    if recording_enabled {
+                        check_session_playback_rate(current, &snap);
                     }
                     if was_paused && recording_enabled && !current.skip_buffering {
                         if (snap.position_us - current.last_known_position_us).abs() > 2_500_000 {
@@ -1314,8 +1309,8 @@ async fn handle_snapshot(
                 None
             } else if meta.is_advertisement() {
                 Some(InvalidationReason::Advertisement)
-            } else if !is_unity_rate {
-                let rate_milli = (snap_rate.unwrap_or(1.0).max(0.0) * 1000.0).round() as u32;
+            } else if !snap.is_unity_rate() {
+                let rate_milli = (snap.rate.unwrap_or(1.0).max(0.0) * 1000.0).round() as u32;
                 Some(InvalidationReason::PlaybackRateChanged { rate_milli })
             } else if let Some(existing) = index.lock().await.find_duplicate(config, &meta) {
                 Some(InvalidationReason::Duplicate(existing))
@@ -1453,8 +1448,7 @@ async fn maybe_finalize_session(
 
     tokio::spawn(async move {
         let cover_bytes = if let Some(ref art_url) = session.meta.art_url {
-            let mut guard = cache.lock().await;
-            match fetch_cover_art(art_url, &mut guard).await {
+            match fetch_cover_art(art_url, &cache).await {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     warn!(url = %art_url, error = %err, "Failed fetching cover art");
@@ -1645,5 +1639,60 @@ mod tests {
 
         let trimmed = trim_silence_frames(&samples, 2, 44100, -60.0, 1500);
         assert_eq!(trimmed, &[5000, -5000, 3000, -3000]);
+    }
+
+    #[test]
+    fn same_track_allows_late_title_and_length_but_splits_distinct_tracks() {
+        let mut initial = TrackMetadata {
+            track_id: "/org/player/track/1".to_string(),
+            title: String::new(),
+            length_us: 0,
+            ..Default::default()
+        };
+        let arrived = TrackMetadata {
+            track_id: "/org/player/track/1".to_string(),
+            title: "Resolved Title".to_string(),
+            length_us: 180_000_000,
+            ..Default::default()
+        };
+
+        assert!(same_track(&initial, &arrived));
+        initial.merge_missing(&arrived);
+        assert_eq!(initial.title, "Resolved Title");
+        assert_eq!(initial.length_us, 180_000_000);
+
+        let next_song_same_id = TrackMetadata {
+            track_id: "/org/player/track/1".to_string(),
+            title: "Another Song".to_string(),
+            length_us: 200_000_000,
+            ..Default::default()
+        };
+        assert!(!same_track(&initial, &next_song_same_id));
+    }
+
+    #[test]
+    fn paused_zero_rate_does_not_invalidate_session_but_playing_non_unity_does() {
+        let mut session = make_session_with_duration(test_meta(180_000), 60_000, 0);
+        let paused_snap = PlayerSnapshot {
+            bus_name: "org.mpris.MediaPlayer2.player".to_string(),
+            status: PlaybackStatus::Paused,
+            metadata: None,
+            position_us: 60_000_000,
+            volume: Some(1.0),
+            rate: Some(0.0),
+        };
+        assert!(!check_session_playback_rate(&mut session, &paused_snap));
+        assert!(session.invalidated.is_none());
+
+        let fast_snap = PlayerSnapshot {
+            status: PlaybackStatus::Playing,
+            rate: Some(1.5),
+            ..paused_snap
+        };
+        assert!(check_session_playback_rate(&mut session, &fast_snap));
+        assert_eq!(
+            session.invalidated,
+            Some(InvalidationReason::PlaybackRateChanged { rate_milli: 1500 })
+        );
     }
 }

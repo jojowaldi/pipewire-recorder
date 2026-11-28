@@ -7,6 +7,7 @@
   wireplumber,
   flac,
   curl,
+  ffmpeg-headless,
 }:
 
 rustPlatform.buildRustPackage {
@@ -33,6 +34,7 @@ rustPlatform.buildRustPackage {
         wireplumber
         flac
         curl
+        ffmpeg-headless
       ]
     }
   '';

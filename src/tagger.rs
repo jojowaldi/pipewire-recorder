@@ -1,11 +1,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::config::Config;
@@ -120,6 +121,7 @@ async fn convert_webp_to_png(webp_bytes: &[u8]) -> Option<Vec<u8>> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
     {
         Ok(c) => c,
@@ -132,16 +134,25 @@ async fn convert_webp_to_png(webp_bytes: &[u8]) -> Option<Vec<u8>> {
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(webp_bytes).await;
-        let _ = stdin.shutdown().await;
-    }
+    let stdin = child.stdin.take();
+    let convert = async {
+        let write_stdin = async {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(webp_bytes).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let (_, output) = tokio::join!(write_stdin, child.wait_with_output());
+        output
+    };
 
-    match child.wait_with_output().await {
-        Ok(out) if out.status.success() && detect_image_extension(&out.stdout) == Some("png") => {
+    match tokio::time::timeout(Duration::from_secs(15), convert).await {
+        Ok(Ok(out))
+            if out.status.success() && detect_image_extension(&out.stdout) == Some("png") =>
+        {
             Some(out.stdout)
         }
-        Ok(out) => {
+        Ok(Ok(out)) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             warn!(
                 stderr = %stderr.trim(),
@@ -149,8 +160,12 @@ async fn convert_webp_to_png(webp_bytes: &[u8]) -> Option<Vec<u8>> {
             );
             None
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             warn!(error = %err, "Failed waiting on ffmpeg WebP conversion");
+            None
+        }
+        Err(_) => {
+            warn!("Timed out converting WebP cover art to PNG with ffmpeg; skipping artwork");
             None
         }
     }
@@ -178,16 +193,20 @@ fn decode_file_url(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(decoded))
 }
 
-pub async fn fetch_cover_art(art_url: &str, cache: &mut CoverArtCache) -> Result<Option<Vec<u8>>> {
+pub async fn fetch_cover_art(
+    art_url: &str,
+    cache: &Mutex<CoverArtCache>,
+) -> Result<Option<Vec<u8>>> {
     let trimmed = art_url.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if let Some(cached) = cache.get(trimmed) {
-        return Ok(Some(cached.clone()));
+    let is_data_uri = trimmed.starts_with("data:");
+    if !is_data_uri && let Some(cached) = cache.lock().await.get(trimmed).cloned() {
+        return Ok(Some(cached));
     }
 
-    let raw_bytes = if trimmed.starts_with("data:") {
+    let raw_bytes = if is_data_uri {
         let Some(decoded) = decode_data_uri(trimmed) else {
             return Ok(None);
         };
@@ -234,7 +253,12 @@ pub async fn fetch_cover_art(art_url: &str, cache: &mut CoverArtCache) -> Result
         _ => return Ok(None),
     };
 
-    cache.insert(trimmed.to_string(), bytes.clone());
+    if !is_data_uri {
+        cache
+            .lock()
+            .await
+            .insert(trimmed.to_string(), bytes.clone());
+    }
     Ok(Some(bytes))
 }
 
@@ -248,6 +272,23 @@ fn sanitize_multiline_tag_value(val: &str) -> String {
         .replace('\0', "")
         .trim()
         .to_string()
+}
+
+fn push_tag(tag_args: &mut Vec<String>, key: &str, val: &str) -> bool {
+    let clean = sanitize_tag_value(val);
+    if clean.is_empty() {
+        return false;
+    }
+    tag_args.push(format!("--set-tag={key}={clean}"));
+    true
+}
+
+fn push_tags(tag_args: &mut Vec<String>, key: &str, vals: &[String]) -> bool {
+    let mut wrote = false;
+    for val in vals {
+        wrote |= push_tag(tag_args, key, val);
+    }
+    wrote
 }
 
 pub async fn encode_and_tag_flac(
@@ -363,33 +404,11 @@ async fn write_temp_flac_and_tags(
 
     let mut tag_args: Vec<String> = vec!["--remove-all-tags".to_string()];
 
-    let title = sanitize_tag_value(&meta.title);
-    if !title.is_empty() {
-        tag_args.push(format!("--set-tag=TITLE={title}"));
-    }
-    for artist in &meta.artists {
-        let clean = sanitize_tag_value(artist);
-        if !clean.is_empty() {
-            tag_args.push(format!("--set-tag=ARTIST={clean}"));
-        }
-    }
-    let album = sanitize_tag_value(&meta.album);
-    if !album.is_empty() {
-        tag_args.push(format!("--set-tag=ALBUM={album}"));
-    }
-    let mut wrote_album_artist = false;
-    for album_artist in &meta.album_artists {
-        let clean = sanitize_tag_value(album_artist);
-        if !clean.is_empty() {
-            tag_args.push(format!("--set-tag=ALBUMARTIST={clean}"));
-            wrote_album_artist = true;
-        }
-    }
-    if !wrote_album_artist && !meta.artists.is_empty() {
-        let fallback = sanitize_tag_value(meta.primary_artist());
-        if !fallback.is_empty() {
-            tag_args.push(format!("--set-tag=ALBUMARTIST={fallback}"));
-        }
+    push_tag(&mut tag_args, "TITLE", &meta.title);
+    push_tags(&mut tag_args, "ARTIST", &meta.artists);
+    push_tag(&mut tag_args, "ALBUM", &meta.album);
+    if !push_tags(&mut tag_args, "ALBUMARTIST", &meta.album_artists) && !meta.artists.is_empty() {
+        push_tag(&mut tag_args, "ALBUMARTIST", meta.primary_artist());
     }
     if let Some(track_num) = meta.track_number.filter(|&n| n > 0) {
         tag_args.push(format!("--set-tag=TRACKNUMBER={track_num}"));
@@ -398,29 +417,11 @@ async fn write_temp_flac_and_tags(
         tag_args.push(format!("--set-tag=DISCNUMBER={disc_num}"));
     }
     if let Some(ref created) = meta.content_created {
-        let clean = sanitize_tag_value(created);
-        if !clean.is_empty() {
-            tag_args.push(format!("--set-tag=DATE={clean}"));
-        }
+        push_tag(&mut tag_args, "DATE", created);
     }
-    for genre in &meta.genres {
-        let clean = sanitize_tag_value(genre);
-        if !clean.is_empty() {
-            tag_args.push(format!("--set-tag=GENRE={clean}"));
-        }
-    }
-    for composer in &meta.composers {
-        let clean = sanitize_tag_value(composer);
-        if !clean.is_empty() {
-            tag_args.push(format!("--set-tag=COMPOSER={clean}"));
-        }
-    }
-    for lyricist in &meta.lyricists {
-        let clean = sanitize_tag_value(lyricist);
-        if !clean.is_empty() {
-            tag_args.push(format!("--set-tag=LYRICIST={clean}"));
-        }
-    }
+    push_tags(&mut tag_args, "GENRE", &meta.genres);
+    push_tags(&mut tag_args, "COMPOSER", &meta.composers);
+    push_tags(&mut tag_args, "LYRICIST", &meta.lyricists);
     if let Some(ref lyrics) = meta.lyrics {
         let clean = sanitize_multiline_tag_value(lyrics);
         if !clean.is_empty() {
@@ -430,24 +431,12 @@ async fn write_temp_flac_and_tags(
     if let Some(bpm) = meta.bpm.filter(|&n| n > 0) {
         tag_args.push(format!("--set-tag=BPM={bpm}"));
     }
-    for comment in &meta.comments {
-        let clean = sanitize_tag_value(comment);
-        if !clean.is_empty() {
-            tag_args.push(format!("--set-tag=COMMENT={clean}"));
-        }
-    }
+    push_tags(&mut tag_args, "COMMENT", &meta.comments);
     if let Some(ref url) = meta.url {
-        let clean = sanitize_tag_value(url);
-        if !clean.is_empty() {
-            tag_args.push(format!("--set-tag=SOURCE_URL={clean}"));
-        }
+        push_tag(&mut tag_args, "SOURCE_URL", url);
     }
-    let track_id = sanitize_tag_value(&meta.track_id);
-    if !track_id.is_empty() {
-        tag_args.push(format!("--set-tag=TRACK_ID={track_id}"));
-        if track_id.contains("spotify") {
-            tag_args.push(format!("--set-tag=SPOTIFY_TRACK_ID={track_id}"));
-        }
+    if push_tag(&mut tag_args, "TRACK_ID", &meta.track_id) && meta.track_id.contains("spotify") {
+        push_tag(&mut tag_args, "SPOTIFY_TRACK_ID", &meta.track_id);
     }
 
     let mut cover_tmp_path: Option<PathBuf> = None;
@@ -506,7 +495,7 @@ async fn write_temp_flac_and_tags(
 mod tests {
     use super::*;
 
-    // Minimal valid 1x1 red PNG
+    // Minimal valid 1x1 red PNG and its base64 encoding
     const TINY_PNG: &[u8] = &[
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
@@ -514,6 +503,7 @@ mod tests {
         0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
         0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
+    const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12P4z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC";
 
     #[tokio::test]
     async fn flac_roundtrip_embeds_vorbis_tags_and_cover_art() {
@@ -522,16 +512,14 @@ mod tests {
         let cover_file = dir.path().join("cover with space.png");
         std::fs::write(&cover_file, TINY_PNG).unwrap();
 
-        let mut cache = CoverArtCache::default();
+        let cache = Mutex::new(CoverArtCache::default());
         let cover_url = format!(
             "file://{}",
             cover_file.to_string_lossy().replace(' ', "%20")
         );
-        let fetched = fetch_cover_art(&cover_url, &mut cache)
-            .await
-            .unwrap()
-            .unwrap();
+        let fetched = fetch_cover_art(&cover_url, &cache).await.unwrap().unwrap();
         assert_eq!(fetched, TINY_PNG);
+        assert!(cache.lock().await.get(&cover_url).is_some());
 
         // 0.2s stereo 440Hz sine wave at 44100 Hz
         let frames = 8820usize;
@@ -596,42 +584,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetches_base64_data_uri_and_detects_webp() {
-        fn encode_base64(data: &[u8]) -> String {
-            const TABLE: &[u8; 64] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let mut out = String::new();
-            for chunk in data.chunks(3) {
-                let b0 = chunk[0] as u32;
-                let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-                let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-                let triple = (b0 << 16) | (b1 << 8) | b2;
-                out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-                out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-                out.push(if chunk.len() > 1 {
-                    TABLE[((triple >> 6) & 0x3F) as usize] as char
-                } else {
-                    '='
-                });
-                out.push(if chunk.len() > 2 {
-                    TABLE[(triple & 0x3F) as usize] as char
-                } else {
-                    '='
-                });
-            }
-            out
-        }
+    async fn fetches_base64_data_uri_without_caching_and_handles_webp() {
+        const TINY_WEBP: &[u8] = &[
+            0x52, 0x49, 0x46, 0x46, 0x3C, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x20, 0x30, 0x00, 0x00, 0x00, 0xD0, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x01, 0x00,
+            0x01, 0x00, 0x02, 0x00, 0x34, 0x25, 0xA0, 0x02, 0x74, 0xBA, 0x01, 0xF8, 0x00, 0x03,
+            0xB0, 0x00, 0xFE, 0xF0, 0xC4, 0x0B, 0xFF, 0x20, 0xB9, 0x61, 0x75, 0xC8, 0xD7, 0xFF,
+            0x20, 0x3F, 0xE4, 0x07, 0xFC, 0x80, 0xFF, 0xF8, 0xF2, 0x00, 0x00, 0x00,
+        ];
 
-        let b64 = encode_base64(TINY_PNG);
-        let data_url = format!("data:image/png;base64,{b64}");
-        let mut cache = CoverArtCache::default();
-        let fetched = fetch_cover_art(&data_url, &mut cache)
-            .await
-            .unwrap()
-            .unwrap();
+        let data_url = format!("data:image/png;base64,{TINY_PNG_B64}");
+        let cache = Mutex::new(CoverArtCache::default());
+        let fetched = fetch_cover_art(&data_url, &cache).await.unwrap().unwrap();
         assert_eq!(fetched, TINY_PNG);
+        assert!(cache.lock().await.get(&data_url).is_none());
 
-        let fake_webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
-        assert_eq!(detect_image_extension(fake_webp), Some("webp"));
+        assert_eq!(detect_image_extension(TINY_WEBP), Some("webp"));
+        assert!(
+            convert_webp_to_png(b"RIFF\x24\x00\x00\x00WEBPVP8 ")
+                .await
+                .is_none()
+        );
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok()
+        {
+            let converted = convert_webp_to_png(TINY_WEBP).await.unwrap();
+            assert_eq!(detect_image_extension(&converted), Some("png"));
+        }
     }
 }
