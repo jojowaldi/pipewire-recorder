@@ -284,18 +284,6 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
     let client = EnrichmentClient::new();
     let art_cache = Mutex::new(CoverArtCache::default());
 
-    let mut effective_enrichment_cfg = cfg.enrichment.clone();
-    if needs_network {
-        effective_enrichment_cfg.enabled = true;
-        if !want_metadata && !want_cover {
-            effective_enrichment_cfg.musicbrainz = false;
-            effective_enrichment_cfg.deezer_itunes = false;
-        }
-        if !want_lyrics {
-            effective_enrichment_cfg.lrclib = false;
-        }
-    }
-
     for (idx, file_path) in targets.into_iter().take(total).enumerate() {
         summary.processed += 1;
         let step = format!("[{}/{}]", idx + 1, total);
@@ -318,7 +306,7 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
         let enriched = if needs_network
             && !title.is_empty()
             && let Some(file_cfg) = per_file_enrichment_config(
-                &effective_enrichment_cfg,
+                &cfg.enrichment,
                 &existing,
                 &lrc_path,
                 want_metadata,

@@ -1226,7 +1226,6 @@ pub fn parse_metaflac_list_output(output: &str) -> ExistingFlacInfo {
     let mut sample_rate: u64 = 0;
     let mut total_samples: u64 = 0;
     let mut in_vorbis = false;
-    let mut in_picture = false;
     let mut current_tag: Option<(String, String)> = None;
 
     let flush_tag = |current: &mut Option<(String, String)>,
@@ -1241,18 +1240,10 @@ pub fn parse_metaflac_list_output(output: &str) -> ExistingFlacInfo {
         if trimmed.starts_with("METADATA block #") {
             flush_tag(&mut current_tag, &mut info.tags);
             in_vorbis = false;
-            in_picture = false;
             continue;
         }
         if trimmed.starts_with("type: 4 (VORBIS_COMMENT)") {
             in_vorbis = true;
-            in_picture = false;
-            continue;
-        }
-        if trimmed.starts_with("type: 6 (PICTURE)") {
-            flush_tag(&mut current_tag, &mut info.tags);
-            in_vorbis = false;
-            in_picture = true;
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("sample_rate:")
@@ -1267,13 +1258,6 @@ pub fn parse_metaflac_list_output(output: &str) -> ExistingFlacInfo {
             && let Ok(parsed) = num.parse::<u64>()
         {
             total_samples = parsed;
-            continue;
-        }
-        if in_picture
-            && let Some(rest) = trimmed.strip_prefix("data length:")
-            && let Ok(len) = rest.trim().parse::<usize>()
-        {
-            info.picture_bytes = Some(info.picture_bytes.unwrap_or(0).max(len));
             continue;
         }
         if in_vorbis {
