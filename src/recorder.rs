@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use futures_lite::StreamExt;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use zbus::message::Type;
 use zbus::{Connection, MatchRule, MessageStream};
@@ -375,6 +376,7 @@ async fn run_daemon_inner(
     let mut routed_stream: Option<(u32, u32)> = None;
     let mut paused_since: Option<Instant> = None;
     let mut last_emitted: Option<IpcEvent> = None;
+    let mut save_tasks: JoinSet<()> = JoinSet::new();
 
     if config.stream.virtual_sink.enabled {
         ensure_virtual_sink_running(
@@ -406,6 +408,7 @@ async fn run_daemon_inner(
                 &index_path,
                 &art_cache,
                 &enrichment_client,
+                &mut save_tasks,
                 emitter.as_ref(),
                 snap,
                 &mut active_session,
@@ -474,6 +477,7 @@ async fn run_daemon_inner(
                         &index_path,
                         &art_cache,
                         &enrichment_client,
+                        &mut save_tasks,
                         emitter.clone(),
                     )
                     .await;
@@ -486,6 +490,7 @@ async fn run_daemon_inner(
                 if let Some(lb) = active_loopback.take() {
                     lb.stop().await;
                 }
+                drain_save_tasks(&mut save_tasks, Duration::from_secs(30)).await;
                 break;
             }
 
@@ -509,6 +514,7 @@ async fn run_daemon_inner(
                                 &index_path,
                                 &art_cache,
                                 &enrichment_client,
+                                &mut save_tasks,
                                 emitter.clone(),
                             )
                             .await;
@@ -521,6 +527,7 @@ async fn run_daemon_inner(
                         if let Some(lb) = active_loopback.take() {
                             lb.stop().await;
                         }
+                        drain_save_tasks(&mut save_tasks, Duration::from_secs(30)).await;
                         break;
                     }
                     IpcCommand::SetEnabled { enabled } => {
@@ -551,6 +558,7 @@ async fn run_daemon_inner(
                                         &index_path,
                                         &art_cache,
                                         &enrichment_client,
+                                        &mut save_tasks,
                                         emitter.as_ref(),
                                         snap,
                                         &mut active_session,
@@ -658,6 +666,7 @@ async fn run_daemon_inner(
                                 &index_path,
                                 &art_cache,
                                 &enrichment_client,
+                                &mut save_tasks,
                                 emitter.clone(),
                             )
                             .await;
@@ -691,6 +700,7 @@ async fn run_daemon_inner(
                                 &index_path,
                                 &art_cache,
                                 &enrichment_client,
+                                &mut save_tasks,
                                 emitter.as_ref(),
                                 snap,
                                 &mut active_session,
@@ -869,6 +879,7 @@ async fn run_daemon_inner(
                                 &index_path,
                                 &art_cache,
                                 &enrichment_client,
+                                &mut save_tasks,
                                 emitter.as_ref(),
                                 snap,
                                 &mut active_session,
@@ -918,6 +929,7 @@ async fn run_daemon_inner(
                                         &index_path,
                                         &art_cache,
                                         &enrichment_client,
+                                        &mut save_tasks,
                                         emitter.as_ref(),
                                         snap,
                                         &mut active_session,
@@ -937,6 +949,7 @@ async fn run_daemon_inner(
                                         &index_path,
                                         &art_cache,
                                         &enrichment_client,
+                                        &mut save_tasks,
                                         emitter.clone(),
                                     ).await;
                                 }
@@ -982,6 +995,7 @@ async fn run_daemon_inner(
                                 &index_path,
                                 &art_cache,
                                 &enrichment_client,
+                                &mut save_tasks,
                                 emitter.as_ref(),
                                 snap,
                                 &mut active_session,
@@ -1296,6 +1310,7 @@ async fn handle_snapshot(
     index_path: &Path,
     art_cache: &Arc<Mutex<CoverArtCache>>,
     enrichment_client: &Arc<EnrichmentClient>,
+    save_tasks: &mut JoinSet<()>,
     emitter: Option<&IpcEmitter>,
     mut snap: PlayerSnapshot,
     active_session: &mut Option<RecordingSession>,
@@ -1337,6 +1352,7 @@ async fn handle_snapshot(
                         index_path,
                         art_cache,
                         enrichment_client,
+                        save_tasks,
                         emitter.cloned(),
                     )
                     .await;
@@ -1435,6 +1451,7 @@ async fn handle_snapshot(
                             index_path,
                             art_cache,
                             enrichment_client,
+                            save_tasks,
                             emitter.cloned(),
                         )
                         .await;
@@ -1463,6 +1480,31 @@ async fn handle_snapshot(
     }
 }
 
+async fn drain_save_tasks(save_tasks: &mut JoinSet<()>, timeout: Duration) {
+    while save_tasks.try_join_next().is_some() {}
+    if save_tasks.is_empty() {
+        return;
+    }
+    info!(
+        pending = save_tasks.len(),
+        "Waiting for in-flight track saves to finish before shutdown"
+    );
+    let drain = async {
+        while let Some(res) = save_tasks.join_next().await {
+            if let Err(err) = res {
+                warn!(error = %err, "Background track save task failed");
+            }
+        }
+    };
+    if tokio::time::timeout(timeout, drain).await.is_err() {
+        warn!(
+            remaining = save_tasks.len(),
+            "Timed out waiting for in-flight track saves on shutdown"
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn maybe_finalize_session(
     session: RecordingSession,
     config: &Config,
@@ -1470,6 +1512,7 @@ async fn maybe_finalize_session(
     index_path: &Path,
     art_cache: &Arc<Mutex<CoverArtCache>>,
     enrichment_client: &Arc<EnrichmentClient>,
+    save_tasks: &mut JoinSet<()>,
     emitter: Option<IpcEmitter>,
 ) {
     if session.skip_buffering && session.invalidated.is_none() {
@@ -1509,7 +1552,8 @@ async fn maybe_finalize_session(
     let cache = Arc::clone(art_cache);
     let enricher = Arc::clone(enrichment_client);
 
-    tokio::spawn(async move {
+    while save_tasks.try_join_next().is_some() {}
+    save_tasks.spawn(async move {
         let enriched = if cfg.enrichment.enabled {
             let query = TrackLookupQuery::from(&session.meta);
             Some(enricher.enrich_query(&query, &cfg.enrichment).await)
@@ -1798,5 +1842,28 @@ mod tests {
             session.invalidated,
             Some(InvalidationReason::PlaybackRateChanged { rate_milli: 1500 })
         );
+    }
+
+    #[tokio::test]
+    async fn drain_save_tasks_awaits_in_flight_work_and_respects_timeout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let completed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&completed);
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        drain_save_tasks(&mut tasks, Duration::from_secs(2)).await;
+        assert!(completed.load(Ordering::SeqCst));
+        assert!(tasks.is_empty());
+
+        let mut stuck = JoinSet::new();
+        stuck.spawn(async {
+            std::future::pending::<()>().await;
+        });
+        drain_save_tasks(&mut stuck, Duration::from_millis(25)).await;
+        assert!(!stuck.is_empty());
     }
 }
