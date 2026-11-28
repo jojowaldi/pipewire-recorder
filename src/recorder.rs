@@ -355,6 +355,9 @@ async fn emit_snapshot_if_changed(
         pipewire_target: config.stream.pipewire_target.clone(),
         enforce_unity_volume: config.stream.enforce_unity_volume,
         enrichment_enabled: config.enrichment.enabled,
+        musicbrainz: config.enrichment.musicbrainz,
+        lrclib: config.enrichment.lrclib,
+        deezer_itunes: config.enrichment.deezer_itunes,
         player: last_player.map(IpcPlayerState::from),
         pw_node: current_pw_node.map(IpcNodeState::from),
         virtual_sink: IpcVirtualSinkState {
@@ -694,10 +697,9 @@ async fn run_daemon_inner(
                         lrclib,
                         deezer_itunes,
                     } => {
-                        let enr = &mut config.enrichment;
-                        enr.musicbrainz = musicbrainz.unwrap_or(enr.musicbrainz);
-                        enr.lrclib = lrclib.unwrap_or(enr.lrclib);
-                        enr.deezer_itunes = deezer_itunes.unwrap_or(enr.deezer_itunes);
+                        config
+                            .enrichment
+                            .apply_provider_overrides(musicbrainz, lrclib, deezer_itunes);
                         if let Err(err) = Config::persist_enrichment_providers(
                             &config_path,
                             musicbrainz,
@@ -710,9 +712,9 @@ async fn run_daemon_inner(
                             }
                         }
                         info!(
-                            musicbrainz = enr.musicbrainz,
-                            lrclib = enr.lrclib,
-                            deezer_itunes = enr.deezer_itunes,
+                            musicbrainz = config.enrichment.musicbrainz,
+                            lrclib = config.enrichment.lrclib,
+                            deezer_itunes = config.enrichment.deezer_itunes,
                             "Updated enrichment providers via IPC"
                         );
                     }

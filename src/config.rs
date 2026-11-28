@@ -223,6 +223,20 @@ pub struct EnrichmentConfig {
     pub timeout_secs: u64,
 }
 
+impl EnrichmentConfig {
+    /// Set each provider toggle that is `Some`; `None` keeps the current value.
+    pub fn apply_provider_overrides(
+        &mut self,
+        musicbrainz: Option<bool>,
+        lrclib: Option<bool>,
+        deezer_itunes: Option<bool>,
+    ) {
+        self.musicbrainz = musicbrainz.unwrap_or(self.musicbrainz);
+        self.lrclib = lrclib.unwrap_or(self.lrclib);
+        self.deezer_itunes = deezer_itunes.unwrap_or(self.deezer_itunes);
+    }
+}
+
 impl Default for EnrichmentConfig {
     fn default() -> Self {
         Self {
@@ -463,10 +477,9 @@ impl Config {
         deezer_itunes: Option<bool>,
     ) -> Result<()> {
         Self::update_on_disk(path, |disk_cfg| {
-            let enr = &mut disk_cfg.enrichment;
-            enr.musicbrainz = musicbrainz.unwrap_or(enr.musicbrainz);
-            enr.lrclib = lrclib.unwrap_or(enr.lrclib);
-            enr.deezer_itunes = deezer_itunes.unwrap_or(enr.deezer_itunes);
+            disk_cfg
+                .enrichment
+                .apply_provider_overrides(musicbrainz, lrclib, deezer_itunes);
         })
     }
 
