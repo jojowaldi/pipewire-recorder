@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::config::Config;
@@ -221,7 +222,7 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
     };
 
     let client = EnrichmentClient::new();
-    let mut art_cache = CoverArtCache::default();
+    let art_cache = Mutex::new(CoverArtCache::default());
 
     let mut effective_enrichment_cfg = cfg.enrichment.clone();
     if needs_network {
@@ -271,25 +272,30 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
         let mut new_cover_bytes: Option<Vec<u8>> = None;
         let mut replace_cover = false;
         if want_cover
-            && let Some(ref cover_url) = enriched.cover_url
             && (opts.force
                 || existing.picture_bytes.is_none()
                 || cfg.enrichment.prefer_high_res_cover)
         {
-            match fetch_cover_art(cover_url, &mut art_cache).await {
-                Ok(Some(bytes)) => {
-                    let is_upgrade = opts.force
-                        || existing
-                            .picture_bytes
-                            .is_none_or(|old_len| bytes.len() > old_len);
-                    if is_upgrade {
-                        replace_cover = existing.picture_bytes.is_some();
-                        new_cover_bytes = Some(bytes);
-                    }
+            for cover_url in &enriched.cover_urls {
+                if !cover_url.starts_with("http://") && !cover_url.starts_with("https://") {
+                    continue;
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!(url = %cover_url, error = %err, "Failed downloading enriched cover art");
+                match fetch_cover_art(cover_url, &art_cache).await {
+                    Ok(Some(bytes)) => {
+                        let is_upgrade = opts.force
+                            || existing
+                                .picture_bytes
+                                .is_none_or(|old_len| bytes.len() > old_len);
+                        if is_upgrade {
+                            replace_cover = existing.picture_bytes.is_some();
+                            new_cover_bytes = Some(bytes);
+                        }
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(url = %cover_url, error = %err, "Failed downloading enriched cover art");
+                    }
                 }
             }
         }
@@ -387,7 +393,7 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
 mod tests {
     use super::*;
     use crate::mpris::TrackMetadata;
-    use crate::tagger::encode_and_tag_flac;
+    use crate::tagger::encode_and_tag_audio;
 
     async fn create_sample_flac(path: &Path) {
         let frames = 8820usize;
@@ -398,7 +404,8 @@ mod tests {
             samples.push(val);
             samples.push(val);
         }
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.audio.add_replay_gain = false;
         let meta = TrackMetadata {
             track_id: "/track/retro1".to_string(),
             title: "Retro Track".to_string(),
@@ -410,8 +417,9 @@ mod tests {
             content_created: Some("2020-01-01".to_string()),
             art_url: None,
             length_us: 200_000,
+            ..Default::default()
         };
-        encode_and_tag_flac(&samples, &meta, &cfg, path, None, None)
+        encode_and_tag_audio(&samples, &meta, &cfg, path, None, None)
             .await
             .unwrap();
     }

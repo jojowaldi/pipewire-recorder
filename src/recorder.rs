@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use futures_lite::StreamExt;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use zbus::message::Type;
 use zbus::{Connection, MatchRule, MessageStream};
@@ -25,7 +26,7 @@ use crate::pipewire::{
     clear_stream_route, enforce_node_unity_volume, find_sink_by_name, find_target_node,
     list_audio_output_streams, route_stream_to_sink, wait_for_virtual_sink,
 };
-use crate::tagger::{CoverArtCache, encode_and_tag_flac, fetch_cover_art};
+use crate::tagger::{CoverArtCache, encode_and_tag_audio, fetch_cover_art};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidationReason {
@@ -35,6 +36,7 @@ pub enum InvalidationReason {
     SeekDetected { jump_ms: i64 },
     PausedMidTrack,
     VolumeAttenuated,
+    PlaybackRateChanged { rate_milli: u32 },
     TooShort { captured_ms: u64, expected_ms: u64 },
     MissingMetadata,
 }
@@ -57,6 +59,11 @@ impl std::fmt::Display for InvalidationReason {
             }
             Self::PausedMidTrack => write!(f, "playback paused mid-track"),
             Self::VolumeAttenuated => write!(f, "stream or player volume attenuated below 100%"),
+            Self::PlaybackRateChanged { rate_milli } => write!(
+                f,
+                "playback rate changed ({:.2}x != 1.00x)",
+                (*rate_milli as f64) / 1000.0
+            ),
             Self::TooShort {
                 captured_ms,
                 expected_ms,
@@ -211,8 +218,23 @@ pub fn trim_silence_frames(
 
 fn same_track(a: &TrackMetadata, b: &TrackMetadata) -> bool {
     a.track_identity_key() == b.track_identity_key()
-        && a.title == b.title
-        && a.length_us == b.length_us
+        && (a.title == b.title || a.title.trim().is_empty())
+        && (a.length_us == b.length_us || a.length_us == 0)
+}
+
+fn check_session_playback_rate(session: &mut RecordingSession, snap: &PlayerSnapshot) -> bool {
+    if snap.status == PlaybackStatus::Playing && !session.skip_buffering && !snap.is_unity_rate() {
+        let rate = snap.rate.unwrap_or(1.0);
+        let rate_milli = (rate.max(0.0) * 1000.0).round() as u32;
+        warn!(
+            title = %session.meta.title,
+            rate,
+            "Invalidating take: MPRIS playback rate != 1.0"
+        );
+        session.invalidate(InvalidationReason::PlaybackRateChanged { rate_milli });
+        return true;
+    }
+    false
 }
 
 pub async fn run_daemon(config: Config, config_path: PathBuf) -> Result<()> {
@@ -269,6 +291,8 @@ async fn emit_snapshot_if_changed(
         recording_enabled,
         capturing,
         output_dir: config.resolved_output_dir().to_string_lossy().to_string(),
+        output_format: config.audio.format,
+        bitrate_kbps: config.audio.bitrate_kbps,
         mpris_player: config.stream.mpris_player.clone(),
         pipewire_target: config.stream.pipewire_target.clone(),
         enforce_unity_volume: config.stream.enforce_unity_volume,
@@ -352,6 +376,7 @@ async fn run_daemon_inner(
     let mut routed_stream: Option<(u32, u32)> = None;
     let mut paused_since: Option<Instant> = None;
     let mut last_emitted: Option<IpcEvent> = None;
+    let mut save_tasks: JoinSet<()> = JoinSet::new();
 
     if config.stream.virtual_sink.enabled {
         ensure_virtual_sink_running(
@@ -383,6 +408,7 @@ async fn run_daemon_inner(
                 &index_path,
                 &art_cache,
                 &enrichment_client,
+                &mut save_tasks,
                 emitter.as_ref(),
                 snap,
                 &mut active_session,
@@ -451,6 +477,7 @@ async fn run_daemon_inner(
                         &index_path,
                         &art_cache,
                         &enrichment_client,
+                        &mut save_tasks,
                         emitter.clone(),
                     )
                     .await;
@@ -463,6 +490,7 @@ async fn run_daemon_inner(
                 if let Some(lb) = active_loopback.take() {
                     lb.stop().await;
                 }
+                drain_save_tasks(&mut save_tasks, Duration::from_secs(30)).await;
                 break;
             }
 
@@ -486,6 +514,7 @@ async fn run_daemon_inner(
                                 &index_path,
                                 &art_cache,
                                 &enrichment_client,
+                                &mut save_tasks,
                                 emitter.clone(),
                             )
                             .await;
@@ -498,6 +527,7 @@ async fn run_daemon_inner(
                         if let Some(lb) = active_loopback.take() {
                             lb.stop().await;
                         }
+                        drain_save_tasks(&mut save_tasks, Duration::from_secs(30)).await;
                         break;
                     }
                     IpcCommand::SetEnabled { enabled } => {
@@ -528,6 +558,7 @@ async fn run_daemon_inner(
                                         &index_path,
                                         &art_cache,
                                         &enrichment_client,
+                                        &mut save_tasks,
                                         emitter.as_ref(),
                                         snap,
                                         &mut active_session,
@@ -579,13 +610,45 @@ async fn run_daemon_inner(
                     }
                     IpcCommand::SetEnrichment { enabled } => {
                         config.enrichment.enabled = enabled;
-                        if let Err(err) = config.save(&config_path) {
+                        if let Err(err) =
+                            Config::persist_enrichment_enabled(&config_path, Some(enabled))
+                        {
                             warn!(error = %err, "Failed persisting enrichment toggle to config");
                             if let Some(ref em) = emitter {
                                 em.emit_error(format!("failed saving config: {err}"));
                             }
                         }
                         info!(enabled, "Updated enrichment setting via IPC");
+                    }
+                    IpcCommand::SetOutputFormat {
+                        format,
+                        bitrate_kbps,
+                    } => {
+                        if let Err(err) = crate::tagger::check_format_requirements(format) {
+                            warn!(error = %err, "Missing encoder dependency for selected format");
+                            if let Some(ref em) = emitter {
+                                em.emit_error(err.to_string());
+                            }
+                        } else {
+                            config.audio.format = format;
+                            let target_bitrate = bitrate_kbps.unwrap_or(config.audio.bitrate_kbps);
+                            config.audio.bitrate_kbps = format.clamp_bitrate(target_bitrate);
+                            if let Err(err) = Config::persist_audio_format(
+                                &config_path,
+                                Some(format),
+                                bitrate_kbps,
+                            ) {
+                                warn!(error = %err, "Failed persisting output format to config");
+                                if let Some(ref em) = emitter {
+                                    em.emit_error(format!("failed saving config: {err}"));
+                                }
+                            }
+                            info!(
+                                format = %config.audio.format,
+                                bitrate_kbps = config.audio.bitrate_kbps,
+                                "Updated output format via IPC"
+                            );
+                        }
                     }
                     IpcCommand::SetTarget {
                         mpris_player,
@@ -603,6 +666,7 @@ async fn run_daemon_inner(
                                 &index_path,
                                 &art_cache,
                                 &enrichment_client,
+                                &mut save_tasks,
                                 emitter.clone(),
                             )
                             .await;
@@ -636,6 +700,7 @@ async fn run_daemon_inner(
                                 &index_path,
                                 &art_cache,
                                 &enrichment_client,
+                                &mut save_tasks,
                                 emitter.as_ref(),
                                 snap,
                                 &mut active_session,
@@ -814,6 +879,7 @@ async fn run_daemon_inner(
                                 &index_path,
                                 &art_cache,
                                 &enrichment_client,
+                                &mut save_tasks,
                                 emitter.as_ref(),
                                 snap,
                                 &mut active_session,
@@ -863,6 +929,7 @@ async fn run_daemon_inner(
                                         &index_path,
                                         &art_cache,
                                         &enrichment_client,
+                                        &mut save_tasks,
                                         emitter.as_ref(),
                                         snap,
                                         &mut active_session,
@@ -882,6 +949,7 @@ async fn run_daemon_inner(
                                         &index_path,
                                         &art_cache,
                                         &enrichment_client,
+                                        &mut save_tasks,
                                         emitter.clone(),
                                     ).await;
                                 }
@@ -927,6 +995,7 @@ async fn run_daemon_inner(
                                 &index_path,
                                 &art_cache,
                                 &enrichment_client,
+                                &mut save_tasks,
                                 emitter.as_ref(),
                                 snap,
                                 &mut active_session,
@@ -951,6 +1020,12 @@ async fn run_daemon_inner(
                                 "Invalidating take: MPRIS player volume attenuated below 100%"
                             );
                             session.invalidate(InvalidationReason::VolumeAttenuated);
+                        }
+
+                        if recording_enabled
+                            && let Some(ref mut session) = active_session
+                        {
+                            check_session_playback_rate(session, &snap);
                         }
 
                         if recording_enabled
@@ -1235,26 +1310,25 @@ async fn handle_snapshot(
     index_path: &Path,
     art_cache: &Arc<Mutex<CoverArtCache>>,
     enrichment_client: &Arc<EnrichmentClient>,
+    save_tasks: &mut JoinSet<()>,
     emitter: Option<&IpcEmitter>,
-    snap: PlayerSnapshot,
+    mut snap: PlayerSnapshot,
     active_session: &mut Option<RecordingSession>,
     paused_since: &mut Option<Instant>,
 ) {
     match snap.status {
         PlaybackStatus::Playing => {
             let was_paused = paused_since.take().is_some();
-            let Some(meta) = snap.metadata else {
+            let Some(meta) = snap.metadata.take() else {
                 return;
             };
 
             if let Some(current) = active_session.as_mut() {
                 if same_track(&current.meta, &meta) {
-                    // Enrich metadata if e.g. artUrl arrived asynchronously
-                    if current.meta.art_url.is_none() && meta.art_url.is_some() {
-                        current.meta.art_url = meta.art_url;
-                    }
-                    if current.meta.album.is_empty() && !meta.album.is_empty() {
-                        current.meta.album = meta.album;
+                    // Enrich metadata if fields (e.g. artUrl, album, genre, date) arrived asynchronously
+                    current.meta.merge_missing(&meta);
+                    if recording_enabled {
+                        check_session_playback_rate(current, &snap);
                     }
                     if was_paused && recording_enabled && !current.skip_buffering {
                         if (snap.position_us - current.last_known_position_us).abs() > 2_500_000 {
@@ -1278,6 +1352,7 @@ async fn handle_snapshot(
                         index_path,
                         art_cache,
                         enrichment_client,
+                        save_tasks,
                         emitter.cloned(),
                     )
                     .await;
@@ -1310,6 +1385,9 @@ async fn handle_snapshot(
                 None
             } else if meta.is_advertisement() {
                 Some(InvalidationReason::Advertisement)
+            } else if !snap.is_unity_rate() {
+                let rate_milli = (snap.rate.unwrap_or(1.0).max(0.0) * 1000.0).round() as u32;
+                Some(InvalidationReason::PlaybackRateChanged { rate_milli })
             } else if let Some(existing) = index.lock().await.find_duplicate(config, &meta) {
                 Some(InvalidationReason::Duplicate(existing))
             } else if offset_ms > config.completeness.max_start_offset_ms {
@@ -1373,6 +1451,7 @@ async fn handle_snapshot(
                             index_path,
                             art_cache,
                             enrichment_client,
+                            save_tasks,
                             emitter.cloned(),
                         )
                         .await;
@@ -1401,6 +1480,31 @@ async fn handle_snapshot(
     }
 }
 
+async fn drain_save_tasks(save_tasks: &mut JoinSet<()>, timeout: Duration) {
+    while save_tasks.try_join_next().is_some() {}
+    if save_tasks.is_empty() {
+        return;
+    }
+    info!(
+        pending = save_tasks.len(),
+        "Waiting for in-flight track saves to finish before shutdown"
+    );
+    let drain = async {
+        while let Some(res) = save_tasks.join_next().await {
+            if let Err(err) = res {
+                warn!(error = %err, "Background track save task failed");
+            }
+        }
+    };
+    if tokio::time::timeout(timeout, drain).await.is_err() {
+        warn!(
+            remaining = save_tasks.len(),
+            "Timed out waiting for in-flight track saves on shutdown"
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn maybe_finalize_session(
     session: RecordingSession,
     config: &Config,
@@ -1408,6 +1512,7 @@ async fn maybe_finalize_session(
     index_path: &Path,
     art_cache: &Arc<Mutex<CoverArtCache>>,
     enrichment_client: &Arc<EnrichmentClient>,
+    save_tasks: &mut JoinSet<()>,
     emitter: Option<IpcEmitter>,
 ) {
     if session.skip_buffering && session.invalidated.is_none() {
@@ -1447,7 +1552,8 @@ async fn maybe_finalize_session(
     let cache = Arc::clone(art_cache);
     let enricher = Arc::clone(enrichment_client);
 
-    tokio::spawn(async move {
+    while save_tasks.try_join_next().is_some() {}
+    save_tasks.spawn(async move {
         let enriched = if cfg.enrichment.enabled {
             let query = TrackLookupQuery::from(&session.meta);
             Some(enricher.enrich_query(&query, &cfg.enrichment).await)
@@ -1456,8 +1562,7 @@ async fn maybe_finalize_session(
         };
 
         let mut cover_bytes = if let Some(ref art_url) = session.meta.art_url {
-            let mut guard = cache.lock().await;
-            match fetch_cover_art(art_url, &mut guard).await {
+            match fetch_cover_art(art_url, &cache).await {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     warn!(url = %art_url, error = %err, "Failed fetching cover art");
@@ -1469,17 +1574,23 @@ async fn maybe_finalize_session(
         };
 
         if let Some(ref en) = enriched
-            && let Some(ref enriched_cover_url) = en.cover_url
             && (cover_bytes.is_none() || cfg.enrichment.prefer_high_res_cover)
         {
-            let mut guard = cache.lock().await;
-            if let Ok(Some(enriched_bytes)) = fetch_cover_art(enriched_cover_url, &mut guard).await
-            {
-                let should_use = cover_bytes
-                    .as_ref()
-                    .is_none_or(|orig| enriched_bytes.len() > orig.len());
-                if should_use {
-                    cover_bytes = Some(enriched_bytes);
+            for enriched_cover_url in &en.cover_urls {
+                if !enriched_cover_url.starts_with("http://")
+                    && !enriched_cover_url.starts_with("https://")
+                {
+                    continue;
+                }
+                if let Ok(Some(enriched_bytes)) = fetch_cover_art(enriched_cover_url, &cache).await
+                {
+                    let should_use = cover_bytes
+                        .as_ref()
+                        .is_none_or(|orig| enriched_bytes.len() > orig.len());
+                    if should_use {
+                        cover_bytes = Some(enriched_bytes);
+                    }
+                    break;
                 }
             }
         }
@@ -1496,7 +1607,7 @@ async fn maybe_finalize_session(
             &session.pcm_samples
         };
 
-        match encode_and_tag_flac(
+        match encode_and_tag_audio(
             samples_slice,
             &session.meta,
             &cfg,
@@ -1545,7 +1656,7 @@ async fn maybe_finalize_session(
                 error!(
                     title = %session.meta.title,
                     error = %err,
-                    "Failed encoding/tagging FLAC"
+                    "Failed encoding/tagging audio"
                 );
                 if let Some(ref em) = emitter {
                     em.emit_error(format!("Failed saving \"{}\": {err}", session.meta.title));
@@ -1571,6 +1682,7 @@ mod tests {
             content_created: None,
             art_url: None,
             length_us: length_ms * 1000,
+            ..Default::default()
         }
     }
 
@@ -1645,6 +1757,13 @@ mod tests {
             validate_completeness(&attenuated, &cfg),
             Err(InvalidationReason::VolumeAttenuated)
         );
+
+        let mut fast = make_session_with_duration(test_meta(180_000), 180_000, 0);
+        fast.invalidate(InvalidationReason::PlaybackRateChanged { rate_milli: 1500 });
+        assert_eq!(
+            validate_completeness(&fast, &cfg),
+            Err(InvalidationReason::PlaybackRateChanged { rate_milli: 1500 })
+        );
     }
 
     #[test]
@@ -1668,5 +1787,83 @@ mod tests {
 
         let trimmed = trim_silence_frames(&samples, 2, 44100, -60.0, 1500);
         assert_eq!(trimmed, &[5000, -5000, 3000, -3000]);
+    }
+
+    #[test]
+    fn same_track_allows_late_title_and_length_but_splits_distinct_tracks() {
+        let mut initial = TrackMetadata {
+            track_id: "/org/player/track/1".to_string(),
+            title: String::new(),
+            length_us: 0,
+            ..Default::default()
+        };
+        let arrived = TrackMetadata {
+            track_id: "/org/player/track/1".to_string(),
+            title: "Resolved Title".to_string(),
+            length_us: 180_000_000,
+            ..Default::default()
+        };
+
+        assert!(same_track(&initial, &arrived));
+        initial.merge_missing(&arrived);
+        assert_eq!(initial.title, "Resolved Title");
+        assert_eq!(initial.length_us, 180_000_000);
+
+        let next_song_same_id = TrackMetadata {
+            track_id: "/org/player/track/1".to_string(),
+            title: "Another Song".to_string(),
+            length_us: 200_000_000,
+            ..Default::default()
+        };
+        assert!(!same_track(&initial, &next_song_same_id));
+    }
+
+    #[test]
+    fn paused_zero_rate_does_not_invalidate_session_but_playing_non_unity_does() {
+        let mut session = make_session_with_duration(test_meta(180_000), 60_000, 0);
+        let paused_snap = PlayerSnapshot {
+            bus_name: "org.mpris.MediaPlayer2.player".to_string(),
+            status: PlaybackStatus::Paused,
+            metadata: None,
+            position_us: 60_000_000,
+            volume: Some(1.0),
+            rate: Some(0.0),
+        };
+        assert!(!check_session_playback_rate(&mut session, &paused_snap));
+        assert!(session.invalidated.is_none());
+
+        let fast_snap = PlayerSnapshot {
+            status: PlaybackStatus::Playing,
+            rate: Some(1.5),
+            ..paused_snap
+        };
+        assert!(check_session_playback_rate(&mut session, &fast_snap));
+        assert_eq!(
+            session.invalidated,
+            Some(InvalidationReason::PlaybackRateChanged { rate_milli: 1500 })
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_save_tasks_awaits_in_flight_work_and_respects_timeout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let completed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&completed);
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        drain_save_tasks(&mut tasks, Duration::from_secs(2)).await;
+        assert!(completed.load(Ordering::SeqCst));
+        assert!(tasks.is_empty());
+
+        let mut stuck = JoinSet::new();
+        stuck.spawn(async {
+            std::future::pending::<()>().await;
+        });
+        drain_save_tasks(&mut stuck, Duration::from_millis(25)).await;
+        assert!(!stuck.is_empty());
     }
 }
