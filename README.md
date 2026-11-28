@@ -7,9 +7,9 @@ Automatic background daemon for Linux / PipeWire that captures isolated audio st
 - **Isolated PipeWire capture**: Captures only the targeted application's `Stream/Output/Audio` node — no desktop notifications, voice chat, or browser audio mixed in.
 - **Optional virtual capture sink + playback loopback**: Lets you lower or mute the listening volume of Spotify (or your target player) independently in your desktop mixer while recording remains bit-exact at 100%.
 - **Gapless track transitions**: Keeps `pw-record` running across track boundaries and swaps the in-memory PCM buffer on the exact track change so song intros are never clipped.
-- **Strict completeness validation**: Saves only tracks that started near `0:00`, played through to full length without seeking/scrubbing or mid-track pauses (`allow_pause: false`), and stayed at unity volume. Advertisements are discarded automatically.
+- **Strict completeness validation**: Saves only tracks that started near `0:00`, played through to full length without seeking/scrubbing, playback speed changes (`Rate != 1.0`), or mid-track pauses (`allow_pause: false`), and stayed at unity volume. Advertisements are discarded automatically.
 - **Two-stage deduplication**: Checks both a persistent JSON index (`~/.local/share/pipewire-recorder/recorded_index.json`) and whether the target file still exists on disk. If you manually delete a file, playing the track again will re-record it.
-- **Lossless FLAC + tags + cover art**: Embeds Vorbis comments (`TITLE`, `ARTIST`, `ALBUM`, `ALBUMARTIST`, `TRACKNUMBER`, `DISCNUMBER`, `DATE`, `TRACK_ID`, `SPOTIFY_TRACK_ID`) and `COVER_FRONT` artwork (`METADATA_BLOCK_PICTURE`).
+- **Lossless FLAC + tags + cover art + ReplayGain**: Embeds Vorbis comments (`TITLE`, `ARTIST`, `ALBUM`, `ALBUMARTIST` with artist fallback, `TRACKNUMBER`, `DISCNUMBER`, `DATE`, `GENRE`, `COMPOSER`, `LYRICIST`, `LYRICS`, `BPM`, `COMMENT`, `SOURCE_URL`, `TRACK_ID`, `SPOTIFY_TRACK_ID`), `COVER_FRONT` artwork (`METADATA_BLOCK_PICTURE`, supporting JPEG/PNG, WebP conversion via `ffmpeg`, and `data:` URIs), and optional bit-exact ReplayGain tags (`audio.add_replay_gain: true`).
 - **YAML or JSON configuration**: Auto-generates defaults at `~/.config/pipewire-recorder/config.yaml` (also supports `config.json`).
 - **Multi-player support**: Preconfigured for Spotify, but configurable for any MPRIS2 player (Firefox, Chromium, VLC, Amberol, Cider, MPD, etc.).
 - **NDJSON IPC mode (`run --ipc`)**: Structured JSON event stream on `stdout` and live command input on `stdin` for desktop shell integrations (such as the Corona Shell plugin).
@@ -24,6 +24,7 @@ Runtime tools expected in `PATH` (automatically bundled when installed via the N
 - **WirePlumber**: `wpctl`
 - **FLAC**: `flac`, `metaflac`
 - **HTTP cover art**: `curl`
+- **WebP cover art (optional)**: `ffmpeg` (only needed to convert WebP artwork to PNG)
 
 ---
 

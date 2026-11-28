@@ -63,6 +63,8 @@ completeness:
 # Audio encoding & capture process lifecycle
 audio:
   flac_compression_level: 5
+  # Write REPLAYGAIN_TRACK_GAIN / REPLAYGAIN_TRACK_PEAK tags via metaflac (PCM audio remains 1:1 bit-exact).
+  add_replay_gain: true
   # Defaults to false so captured PCM frames are stored 1:1 unmodified (bit-exact).
   trim_silence: false
   silence_threshold_db: -60.0
@@ -128,6 +130,7 @@ pub struct CompletenessConfig {
 #[serde(default)]
 pub struct AudioConfig {
     pub flac_compression_level: u8,
+    pub add_replay_gain: bool,
     pub trim_silence: bool,
     pub silence_threshold_db: f32,
     pub max_trim_ms: u64,
@@ -188,6 +191,7 @@ impl Default for AudioConfig {
     fn default() -> Self {
         Self {
             flac_compression_level: 5,
+            add_replay_gain: true,
             trim_silence: false,
             silence_threshold_db: -60.0,
             max_trim_ms: 1500,
@@ -321,6 +325,7 @@ mod tests {
     fn default_config_preserves_bit_exact_settings() {
         let cfg = Config::default();
         assert!(!cfg.audio.trim_silence);
+        assert!(cfg.audio.add_replay_gain);
         assert!(cfg.stream.enforce_unity_volume);
         assert!(!cfg.stream.virtual_sink.enabled);
         assert!(cfg.stream.virtual_sink.auto_route);
