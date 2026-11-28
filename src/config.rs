@@ -223,6 +223,20 @@ pub struct EnrichmentConfig {
     pub timeout_secs: u64,
 }
 
+impl EnrichmentConfig {
+    /// Set each provider toggle that is `Some`; `None` keeps the current value.
+    pub fn apply_provider_overrides(
+        &mut self,
+        musicbrainz: Option<bool>,
+        lrclib: Option<bool>,
+        deezer_itunes: Option<bool>,
+    ) {
+        self.musicbrainz = musicbrainz.unwrap_or(self.musicbrainz);
+        self.lrclib = lrclib.unwrap_or(self.lrclib);
+        self.deezer_itunes = deezer_itunes.unwrap_or(self.deezer_itunes);
+    }
+}
+
 impl Default for EnrichmentConfig {
     fn default() -> Self {
         Self {
@@ -452,6 +466,20 @@ impl Config {
             let next = enabled.unwrap_or(!disk_cfg.enrichment.enabled);
             disk_cfg.enrichment.enabled = next;
             next
+        })
+    }
+
+    /// Persist only the given enrichment provider toggles to disk; `None` keeps the on-disk value.
+    pub fn persist_enrichment_providers(
+        path: &Path,
+        musicbrainz: Option<bool>,
+        lrclib: Option<bool>,
+        deezer_itunes: Option<bool>,
+    ) -> Result<()> {
+        Self::update_on_disk(path, |disk_cfg| {
+            disk_cfg
+                .enrichment
+                .apply_provider_overrides(musicbrainz, lrclib, deezer_itunes);
         })
     }
 
@@ -714,5 +742,23 @@ mod tests {
         let after_off = Config::load_from_path(&path).unwrap();
         assert!(!after_off.enrichment.enabled);
         assert_eq!(after_off.output_dir, "/kept/music");
+    }
+
+    #[test]
+    fn persist_enrichment_providers_changes_only_given_toggles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let on_disk = Config {
+            output_dir: "/kept/music".to_string(),
+            ..Default::default()
+        };
+        on_disk.save(&path).unwrap();
+
+        Config::persist_enrichment_providers(&path, None, Some(false), Some(true)).unwrap();
+        let after = Config::load_from_path(&path).unwrap();
+        assert!(after.enrichment.musicbrainz);
+        assert!(!after.enrichment.lrclib);
+        assert!(after.enrichment.deezer_itunes);
+        assert_eq!(after.output_dir, "/kept/music");
     }
 }

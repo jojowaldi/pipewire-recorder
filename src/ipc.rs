@@ -28,6 +28,15 @@ pub enum IpcCommand {
     SetEnrichment {
         enabled: bool,
     },
+    /// Fields left out keep their current value.
+    SetEnrichmentProviders {
+        #[serde(default)]
+        musicbrainz: Option<bool>,
+        #[serde(default)]
+        lrclib: Option<bool>,
+        #[serde(default)]
+        deezer_itunes: Option<bool>,
+    },
     SetOutputFormat {
         format: OutputFormat,
         #[serde(default)]
@@ -233,6 +242,9 @@ pub enum IpcEvent {
         pipewire_target: String,
         enforce_unity_volume: bool,
         enrichment_enabled: bool,
+        musicbrainz: bool,
+        lrclib: bool,
+        deezer_itunes: bool,
         player: Option<IpcPlayerState>,
         pw_node: Option<IpcNodeState>,
         virtual_sink: IpcVirtualSinkState,
@@ -362,6 +374,18 @@ mod tests {
         let cmd: IpcCommand =
             serde_json::from_str(r#"{"cmd":"set_enrichment","enabled":true}"#).expect("enrichment");
         assert_eq!(cmd, IpcCommand::SetEnrichment { enabled: true });
+
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_enrichment_providers","deezer_itunes":true}"#)
+                .expect("enrichment providers");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetEnrichmentProviders {
+                musicbrainz: None,
+                lrclib: None,
+                deezer_itunes: Some(true),
+            }
+        );
 
         let cmd: IpcCommand = serde_json::from_str(
             r#"{"cmd":"set_output_format","format":"opus","bitrate_kbps":192}"#,
