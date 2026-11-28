@@ -258,6 +258,8 @@ in
         ExecStart = "${lib.getExe cfg.package} --config ${config.xdg.configHome}/${configFileName} run";
         Restart = "on-failure";
         RestartSec = 5;
+        # SIGTERM only the recorder, so it can pause the player before pw-loopback goes
+        KillMode = "mixed";
       };
 
       Install.WantedBy = [ "default.target" ];

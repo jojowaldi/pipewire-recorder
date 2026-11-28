@@ -380,6 +380,8 @@ async fn run_daemon_inner(
 
     if config.stream.virtual_sink.enabled {
         ensure_virtual_sink_running(
+            &conn,
+            active_bus.as_deref(),
             &config,
             &mut active_loopback,
             &mut active_virtual_sink,
@@ -576,6 +578,8 @@ async fn run_daemon_inner(
                         info!(enabled, "Updated virtual sink setting via IPC");
                         if enabled {
                             ensure_virtual_sink_running(
+                                &conn,
+                                active_bus.as_deref(),
                                 &config,
                                 &mut active_loopback,
                                 &mut active_virtual_sink,
@@ -1059,6 +1063,8 @@ async fn run_daemon_inner(
                 // Keep virtual capture sink + playback loopback alive when enabled
                 if config.stream.virtual_sink.enabled {
                     ensure_virtual_sink_running(
+                        &conn,
+                        active_bus.as_deref(),
                         &config,
                         &mut active_loopback,
                         &mut active_virtual_sink,
@@ -1197,19 +1203,22 @@ async fn run_daemon_inner(
 /// Playback leaves the capture sink right after this. The stream is held at 100% for recording,
 /// so pause first instead of letting it jump to the default output at full volume.
 async fn pause_if_routed(conn: &Connection, bus: Option<&str>, routed: bool) {
-    if routed
-        && let Some(bus) = bus
-        // a hung player must not stall shutdown
-        && let Err(err) =
-            tokio::time::timeout(Duration::from_millis(500), pause_player(conn, bus)).await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r)
-    {
-        debug!(error = %err, "Player did not pause before leaving the capture sink");
+    let (true, Some(bus)) = (routed, bus) else {
+        return;
+    };
+    // a hung player must not stall shutdown
+    match tokio::time::timeout(Duration::from_millis(500), pause_player(conn, bus)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            debug!(error = %err, "Player did not pause before leaving the capture sink")
+        }
+        Err(_) => debug!("Player did not answer the pause within 500 ms"),
     }
 }
 
 async fn ensure_virtual_sink_running(
+    conn: &Connection,
+    active_bus: Option<&str>,
     config: &Config,
     active_loopback: &mut Option<PwLoopbackProcess>,
     active_virtual_sink: &mut Option<PipeWireSink>,
@@ -1239,6 +1248,8 @@ async fn ensure_virtual_sink_running(
             "pw-loopback virtual sink exited unexpectedly; respawning"
         );
         old_lb.stop().await;
+        // the sink is already gone; pause before the player plays on at 100% until the reroute
+        pause_if_routed(conn, active_bus, routed_stream.is_some()).await;
     }
     *active_virtual_sink = None;
     *routed_stream = None;
