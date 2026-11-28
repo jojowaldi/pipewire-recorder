@@ -57,7 +57,12 @@ completeness:
 
 # Audio encoding & capture process lifecycle
 audio:
+  # Output format: flac (default, lossless), mp3, opus, ogg, m4a, wav
+  format: "flac"
+  # FLAC compression level (0-8, used when format is flac)
   flac_compression_level: 5
+  # Target bitrate in kbps for lossy formats (mp3, opus, ogg, m4a)
+  bitrate_kbps: 320
   # Defaults to false so captured PCM frames are stored 1:1 unmodified (bit-exact).
   trim_silence: false
   silence_threshold_db: -60.0
