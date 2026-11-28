@@ -389,9 +389,8 @@ impl Config {
         if let Some(fmt) = new_format {
             disk_cfg.audio.format = fmt;
         }
-        if let Some(br) = new_bitrate {
-            disk_cfg.audio.bitrate_kbps = disk_cfg.audio.format.clamp_bitrate(br);
-        }
+        let target_bitrate = new_bitrate.unwrap_or(disk_cfg.audio.bitrate_kbps);
+        disk_cfg.audio.bitrate_kbps = disk_cfg.audio.format.clamp_bitrate(target_bitrate);
         disk_cfg.save(path)?;
         Ok(disk_cfg.audio)
     }
@@ -585,5 +584,25 @@ mod tests {
         assert_eq!(OutputFormat::Opus.clamp_bitrate(1024), 510);
         assert_eq!(OutputFormat::Ogg.clamp_bitrate(600), 500);
         assert_eq!(OutputFormat::Mp3.clamp_bitrate(512), 320);
+
+        // Switching formats without passing a new bitrate clamps the existing value to the target codec
+        let opus_high =
+            Config::persist_audio_format(&path, Some(OutputFormat::Opus), Some(510)).unwrap();
+        assert_eq!(opus_high.bitrate_kbps, 510);
+
+        let flac_kept =
+            Config::persist_audio_format(&path, Some(OutputFormat::Flac), None).unwrap();
+        assert_eq!(flac_kept.bitrate_kbps, 510);
+
+        let mp3_clamped =
+            Config::persist_audio_format(&path, Some(OutputFormat::Mp3), None).unwrap();
+        assert_eq!(mp3_clamped.format, OutputFormat::Mp3);
+        assert_eq!(mp3_clamped.bitrate_kbps, 320);
+
+        Config::persist_audio_format(&path, Some(OutputFormat::Mp3), Some(32)).unwrap();
+        let ogg_clamped =
+            Config::persist_audio_format(&path, Some(OutputFormat::Ogg), None).unwrap();
+        assert_eq!(ogg_clamped.format, OutputFormat::Ogg);
+        assert_eq!(ogg_clamped.bitrate_kbps, 48);
     }
 }

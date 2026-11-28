@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -262,14 +262,29 @@ pub async fn fetch_cover_art(
     Ok(Some(bytes))
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn binary_in_path(name: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&paths).any(|dir| {
-        let candidate = dir.join(name);
-        candidate.is_file()
-    })
+    std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(name)))
 }
 
 pub fn check_format_requirements(format: OutputFormat) -> Result<()> {
@@ -451,6 +466,22 @@ pub async fn encode_and_tag_audio(
     Ok(())
 }
 
+async fn write_pcm_le_chunks<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    pcm_samples: &[i16],
+) -> std::io::Result<()> {
+    const CHUNK_SAMPLES: usize = 16 * 1024; // 32 KiB
+    let mut buf = Vec::with_capacity(CHUNK_SAMPLES * 2);
+    for chunk in pcm_samples.chunks(CHUNK_SAMPLES) {
+        buf.clear();
+        for &sample in chunk {
+            buf.extend_from_slice(&sample.to_le_bytes());
+        }
+        writer.write_all(&buf).await?;
+    }
+    Ok(())
+}
+
 fn push_riff_info_chunk(info: &mut Vec<u8>, tag: &[u8; 4], value: &str) {
     let clean = sanitize_tag_value(value);
     if clean.is_empty() {
@@ -505,39 +536,61 @@ async fn write_temp_wav_and_tags(
         .and_then(|n| n.checked_add(list_chunk_len))
         .context("WAV file exceeds 4 GiB RIFF limit")?;
 
-    let mut out = Vec::with_capacity((riff_size as usize) + 8);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&riff_size.to_le_bytes());
+    header.extend_from_slice(b"WAVE");
 
     // fmt chunk
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&channels.to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
-    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    header.extend_from_slice(b"fmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    header.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    header.extend_from_slice(&channels.to_le_bytes());
+    header.extend_from_slice(&sample_rate.to_le_bytes());
+    header.extend_from_slice(&byte_rate.to_le_bytes());
+    header.extend_from_slice(&block_align.to_le_bytes());
+    header.extend_from_slice(&bits_per_sample.to_le_bytes());
 
-    // data chunk
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_bytes_len.to_le_bytes());
-    for &sample in pcm_samples {
-        out.extend_from_slice(&sample.to_le_bytes());
-    }
+    // data chunk header
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_bytes_len.to_le_bytes());
+
+    let file = tokio::fs::File::create(tmp_wav)
+        .await
+        .with_context(|| format!("failed creating WAV file {}", tmp_wav.display()))?;
+    let mut writer = BufWriter::new(file);
+    writer
+        .write_all(&header)
+        .await
+        .with_context(|| format!("failed writing WAV header {}", tmp_wav.display()))?;
+    write_pcm_le_chunks(&mut writer, pcm_samples)
+        .await
+        .with_context(|| format!("failed writing WAV PCM samples {}", tmp_wav.display()))?;
 
     // Optional LIST/INFO metadata chunk
     if !info_items.is_empty() {
-        out.extend_from_slice(b"LIST");
-        out.extend_from_slice(&((4 + info_items.len()) as u32).to_le_bytes());
-        out.extend_from_slice(b"INFO");
-        out.extend_from_slice(&info_items);
+        writer
+            .write_all(b"LIST")
+            .await
+            .with_context(|| format!("failed writing WAV INFO chunk {}", tmp_wav.display()))?;
+        writer
+            .write_all(&((4 + info_items.len()) as u32).to_le_bytes())
+            .await
+            .with_context(|| format!("failed writing WAV INFO size {}", tmp_wav.display()))?;
+        writer
+            .write_all(b"INFO")
+            .await
+            .with_context(|| format!("failed writing WAV INFO header {}", tmp_wav.display()))?;
+        writer
+            .write_all(&info_items)
+            .await
+            .with_context(|| format!("failed writing WAV INFO body {}", tmp_wav.display()))?;
     }
 
-    tokio::fs::write(tmp_wav, out)
+    writer
+        .flush()
         .await
-        .with_context(|| format!("failed writing WAV file {}", tmp_wav.display()))?;
+        .with_context(|| format!("failed flushing WAV file {}", tmp_wav.display()))?;
     Ok(())
 }
 
@@ -814,16 +867,12 @@ async fn write_temp_ffmpeg_and_tags(
     };
 
     let mut stdin = child.stdin.take().context("ffmpeg missing stdin pipe")?;
-    let mut pcm_bytes = Vec::with_capacity(pcm_samples.len() * 2);
-    for &sample in pcm_samples {
-        pcm_bytes.extend_from_slice(&sample.to_le_bytes());
-    }
-    let write_stdin = async move {
-        stdin
-            .write_all(&pcm_bytes)
+    let write_stdin = async {
+        write_pcm_le_chunks(&mut stdin, pcm_samples)
             .await
             .context("failed writing PCM samples to ffmpeg stdin")?;
         stdin.shutdown().await?;
+        drop(stdin);
         Ok::<(), anyhow::Error>(())
     };
     let (write_res, ffmpeg_out) = tokio::join!(write_stdin, child.wait_with_output());
@@ -886,12 +935,7 @@ async fn write_temp_flac_and_tags(
         .context("failed to spawn flac encoder")?;
 
     let mut stdin = child.stdin.take().context("flac missing stdin pipe")?;
-    let mut pcm_bytes = Vec::with_capacity(pcm_samples.len() * 2);
-    for &sample in pcm_samples {
-        pcm_bytes.extend_from_slice(&sample.to_le_bytes());
-    }
-    stdin
-        .write_all(&pcm_bytes)
+    write_pcm_le_chunks(&mut stdin, pcm_samples)
         .await
         .context("failed writing PCM samples to flac stdin")?;
     stdin.shutdown().await?;
@@ -1115,9 +1159,27 @@ mod tests {
             .unwrap();
         let bytes = std::fs::read(&output).unwrap();
         assert_eq!(&bytes[0..4], b"RIFF");
+        let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        assert_eq!(riff_size + 8, bytes.len());
         assert_eq!(&bytes[8..12], b"WAVE");
         assert!(bytes.windows(9).any(|w| w == b"Wave Song"));
         assert!(bytes.windows(11).any(|w| w == b"Wave Artist"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_check_requires_execute_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fake-ffmpeg");
+        std::fs::write(&file, b"#!/bin/sh\n").unwrap();
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&file));
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&file));
     }
 
     #[test]

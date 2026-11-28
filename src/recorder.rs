@@ -603,9 +603,8 @@ async fn run_daemon_inner(
                             }
                         } else {
                             config.audio.format = format;
-                            if let Some(br) = bitrate_kbps {
-                                config.audio.bitrate_kbps = format.clamp_bitrate(br);
-                            }
+                            let target_bitrate = bitrate_kbps.unwrap_or(config.audio.bitrate_kbps);
+                            config.audio.bitrate_kbps = format.clamp_bitrate(target_bitrate);
                             if let Err(err) = Config::persist_audio_format(
                                 &config_path,
                                 Some(format),
