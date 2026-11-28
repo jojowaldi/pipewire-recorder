@@ -10,6 +10,7 @@ Automatic background daemon for Linux / PipeWire that captures isolated audio st
 - **Strict completeness validation**: Saves only tracks that started near `0:00`, played through to full length without seeking/scrubbing or mid-track pauses (`allow_pause: false`), and stayed at unity volume. Advertisements are discarded automatically.
 - **Two-stage deduplication**: Checks both a persistent JSON index (`~/.local/share/pipewire-recorder/recorded_index.json`) and whether the target file still exists on disk. If you manually delete a file, playing the track again will re-record it.
 - **Lossless FLAC + tags + cover art**: Embeds Vorbis comments (`TITLE`, `ARTIST`, `ALBUM`, `ALBUMARTIST`, `TRACKNUMBER`, `DISCNUMBER`, `DATE`, `TRACK_ID`, `SPOTIFY_TRACK_ID`) and `COVER_FRONT` artwork (`METADATA_BLOCK_PICTURE`).
+- **Optional external metadata enrichment (disabled by default)**: Toggleable via CLI (`pipewire-recorder enrichment on|off|toggle`) and persisted in `config.yaml`/`config.json`. Fetches missing release dates, genres, track/disc totals, ISRCs, labels, MusicBrainz IDs, synced/plain lyrics (`.lrc` sidecar optional), and high-resolution cover art asynchronously via MusicBrainz + Cover Art Archive, LRCLIB, and optional public Deezer/iTunes search APIs.
 - **YAML or JSON configuration**: Auto-generates defaults at `~/.config/pipewire-recorder/config.yaml` (also supports `config.json`).
 - **Multi-player support**: Preconfigured for Spotify, but configurable for any MPRIS2 player (Firefox, Chromium, VLC, Amberol, Cider, MPD, etc.).
 - **NDJSON IPC mode (`run --ipc`)**: Structured JSON event stream on `stdout` and live command input on `stdin` for desktop shell integrations (such as the Corona Shell plugin).
@@ -207,6 +208,10 @@ Supported placeholders: `{artist}`, `{album}`, `{album_artist}`, `{track_number}
 pipewire-recorder run                  # Run the background recorder daemon (default)
 pipewire-recorder run --ipc            # Run with NDJSON IPC on stdout/stdin (logs go to stderr)
 pipewire-recorder run --ipc --paused   # Start in IPC mode with recording initially paused
+pipewire-recorder enrichment status    # Show external metadata enrichment state (disabled by default)
+pipewire-recorder enrichment on        # Persistently enable external metadata enrichment in config
+pipewire-recorder enrichment off       # Persistently disable external metadata enrichment in config
+pipewire-recorder enrichment toggle    # Toggle external metadata enrichment in config
 pipewire-recorder list-streams         # List active MPRIS players & PipeWire output streams
 pipewire-recorder init-config          # Write a default config file (--format yaml|json)
 pipewire-recorder status               # Show loaded config, matched streams & index stats
@@ -224,6 +229,7 @@ pipewire-recorder verify-index         # Prune entries whose FLAC files no longe
 | `--pipewire-target <TARGET>` | Override `stream.pipewire_target` |
 | `--virtual-sink[=true\|false]` | Override `stream.virtual_sink.enabled` |
 | `--enforce-unity-volume[=true\|false]` | Override `stream.enforce_unity_volume` |
+| `--enrichment[=true\|false]` | One-shot override for `enrichment.enabled` |
 
 ---
 
@@ -245,6 +251,7 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 - `{"cmd":"set_enabled","enabled":true|false}` — Pause or resume recording without stopping the virtual sink.
 - `{"cmd":"set_virtual_sink","enabled":true|false}` — Toggle the virtual capture sink and auto-routing at runtime.
 - `{"cmd":"set_enforce_unity_volume","enabled":true|false}` — Toggle 100% unity volume enforcement at runtime.
+- `{"cmd":"set_enrichment","enabled":true|false}` — Toggle and persist external metadata enrichment (`enrichment.enabled`).
 - `{"cmd":"set_target","mpris_player":"spotify","pipewire_target":"spotify"}` — Switch target player and PipeWire stream live.
 - `{"cmd":"get_recent","limit":20}` — Request recent recorded entries from the index.
 - `{"cmd":"list_streams"}` — Request active MPRIS players and PipeWire output streams.
