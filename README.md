@@ -239,6 +239,7 @@ pipewire-recorder verify-index         # Prune entries whose FLAC files no longe
 | `--track-end-grace-ms <MS>` | Override `completeness.track_end_grace_ms` (0 = off) |
 | `--output-format <FMT>` | One-shot override for `audio.format` (`flac`, `mp3`, `opus`, `ogg`, `m4a`, `wav`) |
 | `--enrichment[=true\|false]` | One-shot override for `enrichment.enabled` |
+| `--language <LANG>` | Language for skip reasons and errors (`en`, `de`); defaults to `LC_ALL`, `LC_MESSAGES` or `LANG` |
 
 ---
 

@@ -1,0 +1,51 @@
+_version: 2
+reason:
+  advertisement:
+    en: advertisement, not recorded
+    de: Werbung, nicht aufgenommen
+  duplicate:
+    en: already recorded (%{path})
+    de: bereits aufgenommen (%{path})
+  incomplete_start:
+    en: joined at %{offset} into the track, recording must start within the first %{max}
+    de: erst bei %{offset} eingestiegen, die Aufnahme muss in den ersten %{max} beginnen
+  seek_back:
+    en: playback jumped back %{amount}, only uninterrupted plays are saved
+    de: Wiedergabe ist %{amount} zurückgesprungen, gespeichert werden nur ununterbrochene Durchläufe
+  seek_forward:
+    en: playback jumped forward %{amount}, only uninterrupted plays are saved
+    de: Wiedergabe ist %{amount} vorgesprungen, gespeichert werden nur ununterbrochene Durchläufe
+  paused:
+    en: paused mid-track, pauses are not allowed
+    de: mitten im Titel pausiert, Pausen sind nicht erlaubt
+  paused_by_user:
+    en: recording paused by user
+    de: Aufnahme vom Benutzer pausiert
+  volume:
+    en: player or stream volume dropped below 100%, the take would be quieter
+    de: Lautstärke von Player oder Stream unter 100 %, die Aufnahme wäre leiser
+  playback_rate:
+    en: playback speed changed to %{rate}x, only normal speed is saved
+    de: Wiedergabegeschwindigkeit auf %{rate}x geändert, gespeichert wird nur normale Geschwindigkeit
+  too_short:
+    en: only %{captured} of %{expected} captured
+    de: nur %{captured} von %{expected} aufgenommen
+  missing_metadata:
+    en: player reported no title or track length
+    de: Player hat keinen Titel oder keine Titellänge gemeldet
+error:
+  save_index:
+    en: "could not save the recordings index: %{err}"
+    de: "Aufnahme-Index konnte nicht gespeichert werden: %{err}"
+  start_pw_record:
+    en: "could not start pw-record: %{err}"
+    de: "pw-record konnte nicht gestartet werden: %{err}"
+  save_track:
+    en: "could not save \"%{title}\": %{err}"
+    de: "„%{title}“ konnte nicht gespeichert werden: %{err}"
+  save_config:
+    en: "could not save the config: %{err}"
+    de: "Config konnte nicht gespeichert werden: %{err}"
+  format_unavailable:
+    en: "cannot switch to %{format}: %{err}"
+    de: "Wechsel zu %{format} nicht möglich: %{err}"

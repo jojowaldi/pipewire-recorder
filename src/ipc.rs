@@ -161,11 +161,11 @@ impl IpcTrackState {
                 | InvalidationReason::IncompleteStart { .. } => IpcTrackStatus::Skipped,
                 _ => IpcTrackStatus::Invalidated,
             };
-            (st, Some(inv.to_string()))
+            (st, Some(inv.localized(&rust_i18n::locale())))
         } else if !recording_enabled {
             (
                 IpcTrackStatus::Paused,
-                Some("recording paused by user".to_string()),
+                Some(rust_i18n::t!("reason.paused_by_user").into_owned()),
             )
         } else if is_paused {
             (IpcTrackStatus::Paused, None)

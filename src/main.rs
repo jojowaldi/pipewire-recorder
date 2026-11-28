@@ -8,6 +8,8 @@ mod pipewire;
 mod recorder;
 mod tagger;
 
+rust_i18n::i18n!("locales", fallback = "en");
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -82,6 +84,10 @@ struct Cli {
     /// Override audio output format for this invocation (flac, mp3, opus, ogg, m4a, wav)
     #[arg(long, global = true, value_enum)]
     output_format: Option<OutputFormat>,
+
+    /// Language for messages shown to the user (en, de); defaults to LC_ALL, LC_MESSAGES or LANG
+    #[arg(long, global = true)]
+    language: Option<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -229,6 +235,8 @@ async fn main() -> Result<()> {
         Some(Commands::ListStreams) => return cmd_list_streams().await,
         _ => {}
     }
+
+    rust_i18n::set_locale(&pick_language(cli.language.as_deref()));
 
     let (mut cfg, cfg_path) = Config::load_or_init(cli.config.as_deref())?;
     if let Some(out) = cli.output_dir {
@@ -614,6 +622,31 @@ fn cmd_verify_index(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// `--language`, else the first set of LC_ALL, LC_MESSAGES, LANG, like the C library picks it.
+/// "de_DE.UTF-8" -> "de"; no translation (e.g. "C") -> English.
+fn pick_language(cli: Option<&str>) -> String {
+    let chosen = cli.map(str::to_owned).or_else(|| {
+        ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .find(|value| !value.is_empty())
+    });
+    language_code(chosen.as_deref().unwrap_or(""))
+}
+
+fn language_code(value: &str) -> String {
+    let lang = value
+        .split(['_', '.', '-'])
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    if rust_i18n::available_locales!().iter().any(|l| *l == lang) {
+        lang
+    } else {
+        "en".to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,5 +731,12 @@ mod tests {
                 limit: Some(5),
             })
         ));
+    }
+
+    #[test]
+    fn language_code_falls_back_to_english() {
+        assert_eq!(language_code("de_DE.UTF-8"), "de");
+        assert_eq!(language_code("C"), "en");
+        assert_eq!(language_code(""), "en");
     }
 }
