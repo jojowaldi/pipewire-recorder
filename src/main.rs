@@ -1,4 +1,6 @@
 mod config;
+mod enrich_cmd;
+mod enrichment;
 mod index;
 mod ipc;
 mod mpris;
@@ -11,13 +13,14 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::config::{Config, ConfigFormat};
+use crate::config::{Config, ConfigFormat, OutputFormat};
 use crate::index::RecordedIndex;
 use crate::mpris::{find_active_player_bus, list_mpris_players, query_player_snapshot};
 use crate::pipewire::{
     CAPTURE_SINK_ROLE, find_matching_node, find_sink_by_name, list_audio_output_streams,
     list_audio_sinks, list_loopback_playback_nodes,
 };
+use crate::tagger::check_format_requirements;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -43,12 +46,38 @@ struct Cli {
     pipewire_target: Option<String>,
 
     /// Override virtual PipeWire capture sink + playback loopback (`--virtual-sink` or `--virtual-sink=false`)
-    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
     virtual_sink: Option<bool>,
 
     /// Override 100% unity volume enforcement (`--enforce-unity-volume=true|false`)
-    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
     enforce_unity_volume: Option<bool>,
+
+    /// One-shot override for external metadata enrichment (`--enrichment` or `--enrichment=false`)
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    enrichment: Option<bool>,
+
+    /// Override audio output format for this invocation (flac, mp3, opus, ogg, m4a, wav)
+    #[arg(long, global = true, value_enum)]
+    output_format: Option<OutputFormat>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -58,6 +87,14 @@ struct Cli {
 enum CliConfigFormat {
     Yaml,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EnrichmentAction {
+    On,
+    Off,
+    Toggle,
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -70,6 +107,49 @@ enum Commands {
         /// Start with recording paused (can be enabled later via IPC)
         #[arg(long)]
         paused: bool,
+    },
+    /// Show or persistently toggle external metadata enrichment in the active config file
+    Enrichment {
+        /// Action to perform (on, off, toggle, or status)
+        #[arg(value_enum, default_value_t = EnrichmentAction::Status)]
+        action: EnrichmentAction,
+    },
+    /// Retroactively enrich and re-tag already recorded FLAC files in place (no re-encoding)
+    #[command(alias = "retag")]
+    Enrich {
+        /// Optional file or directory to process (defaults to all files in recorded_index.json)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Preview planned tag/cover/lyrics/ReplayGain updates without modifying files
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite existing tags/covers/ReplayGain values
+        #[arg(long)]
+        force: bool,
+        /// Add or recalculate ReplayGain tags locally (works offline)
+        #[arg(long)]
+        replay_gain: bool,
+        /// Fetch and embed lyrics (and optional .lrc sidecar) via LRCLIB
+        #[arg(long)]
+        lyrics: bool,
+        /// Fetch or upgrade cover art when missing or higher resolution is available
+        #[arg(long)]
+        cover: bool,
+        /// Fetch missing metadata tags (date, genre, ISRC, track totals, MusicBrainz IDs)
+        #[arg(long)]
+        metadata: bool,
+        /// Process at most N tracks in this run
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Show or persist the audio output format (flac, mp3, opus, ogg, m4a, wav) in config
+    Format {
+        /// New output format to persist in the active config file (omit to print current setting)
+        #[arg(value_enum)]
+        format: Option<OutputFormat>,
+        /// Optional target bitrate in kbps for lossy formats (clamped to codec limits), persisted in config
+        #[arg(long)]
+        bitrate: Option<u32>,
     },
     /// List active MPRIS players and PipeWire Stream/Output/Audio nodes
     ListStreams,
@@ -162,20 +242,140 @@ async fn main() -> Result<()> {
     if let Some(unity) = cli.enforce_unity_volume {
         cfg.stream.enforce_unity_volume = unity;
     }
+    if let Some(enr) = cli.enrichment {
+        cfg.enrichment.enabled = enr;
+    }
+    if let Some(fmt) = cli.output_format {
+        cfg.audio.format = fmt;
+    }
 
     match cli.command.unwrap_or(Commands::Run {
         ipc: false,
         paused: false,
     }) {
         Commands::Run { ipc: true, paused } => {
+            check_format_requirements(cfg.audio.format)?;
             recorder::run_daemon_ipc(cfg, cfg_path, !paused).await
         }
-        Commands::Run { ipc: false, .. } => recorder::run_daemon(cfg, cfg_path).await,
+        Commands::Run { ipc: false, .. } => {
+            check_format_requirements(cfg.audio.format)?;
+            recorder::run_daemon(cfg, cfg_path).await
+        }
+        Commands::Enrichment { action } => cmd_enrichment(&cfg, &cfg_path, action),
+        Commands::Enrich {
+            path,
+            dry_run,
+            force,
+            replay_gain,
+            lyrics,
+            cover,
+            metadata,
+            limit,
+        } => {
+            let opts = enrich_cmd::EnrichOptions {
+                path,
+                dry_run,
+                force,
+                replay_gain,
+                lyrics,
+                cover,
+                metadata,
+                limit,
+            };
+            let summary = enrich_cmd::run_enrich_command(&cfg, &opts).await?;
+            if summary.failed > 0 {
+                anyhow::bail!("enrich completed with {} failed file(s)", summary.failed);
+            }
+            Ok(())
+        }
+        Commands::Format { format, bitrate } => cmd_format(&cfg, &cfg_path, format, bitrate),
         Commands::ListStreams | Commands::InitConfig { .. } => unreachable!(),
         Commands::Status => cmd_status(&cfg, &cfg_path).await,
         Commands::List => cmd_list(&cfg),
         Commands::VerifyIndex => cmd_verify_index(&cfg),
     }
+}
+
+fn format_enrichment_providers(cfg: &Config) -> String {
+    let mut providers = Vec::new();
+    if cfg.enrichment.musicbrainz {
+        providers.push("musicbrainz");
+    }
+    if cfg.enrichment.lrclib {
+        providers.push("lrclib");
+    }
+    if cfg.enrichment.deezer_itunes {
+        providers.push("deezer/itunes");
+    }
+    if providers.is_empty() {
+        "none".to_string()
+    } else {
+        providers.join(", ")
+    }
+}
+
+fn cmd_enrichment(cfg: &Config, cfg_path: &Path, action: EnrichmentAction) -> Result<()> {
+    let new_state = match action {
+        EnrichmentAction::Status => {
+            println!(
+                "Metadata enrichment : {} (providers: {})",
+                if cfg.enrichment.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                format_enrichment_providers(cfg)
+            );
+            println!("Config path         : {}", cfg_path.display());
+            return Ok(());
+        }
+        EnrichmentAction::On => Config::persist_enrichment_enabled(cfg_path, Some(true))?,
+        EnrichmentAction::Off => Config::persist_enrichment_enabled(cfg_path, Some(false))?,
+        EnrichmentAction::Toggle => Config::persist_enrichment_enabled(cfg_path, None)?,
+    };
+
+    println!(
+        "Metadata enrichment {} (persisted to {})",
+        if new_state { "enabled" } else { "disabled" },
+        cfg_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_format(
+    cfg: &Config,
+    cfg_path: &Path,
+    new_format: Option<OutputFormat>,
+    new_bitrate: Option<u32>,
+) -> Result<()> {
+    if new_format.is_none() && new_bitrate.is_none() {
+        println!("Output format : {}", cfg.audio.format);
+        match cfg.audio.format {
+            OutputFormat::Flac => {
+                println!("Compression   : level {}", cfg.audio.flac_compression_level);
+            }
+            OutputFormat::Wav => {
+                println!("Encoding      : PCM 16-bit LE (lossless)");
+            }
+            OutputFormat::Mp3 | OutputFormat::Opus | OutputFormat::Ogg | OutputFormat::M4a => {
+                println!("Bitrate       : {} kbps", cfg.audio.bitrate_kbps);
+            }
+        }
+        println!("Config path   : {}", cfg_path.display());
+        return Ok(());
+    }
+
+    let saved = Config::persist_audio_format(cfg_path, new_format, new_bitrate)?;
+    println!(
+        "Saved output format '{}' (bitrate: {} kbps) to {}",
+        saved.format,
+        saved.bitrate_kbps,
+        cfg_path.display()
+    );
+    if let Err(err) = check_format_requirements(saved.format) {
+        eprintln!("Warning: {err}");
+    }
+    Ok(())
 }
 
 async fn cmd_list_streams() -> Result<()> {
@@ -284,8 +484,29 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
     );
     println!("Target MPRIS player : {}", cfg.stream.mpris_player);
     println!("Target PW stream    : {}", cfg.stream.pipewire_target);
+    match cfg.audio.format {
+        OutputFormat::Flac => println!(
+            "Output format       : flac (compression level {})",
+            cfg.audio.flac_compression_level
+        ),
+        OutputFormat::Wav => println!("Output format       : wav (PCM 16-bit lossless)"),
+        fmt => println!(
+            "Output format       : {} ({} kbps)",
+            fmt, cfg.audio.bitrate_kbps
+        ),
+    }
+    println!("ReplayGain tags     : {}", cfg.audio.add_replay_gain);
     println!("Trim silence        : {}", cfg.audio.trim_silence);
     println!("Enforce 100% volume : {}", cfg.stream.enforce_unity_volume);
+    println!(
+        "Metadata enrichment : {} (providers: {})",
+        if cfg.enrichment.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        format_enrichment_providers(cfg)
+    );
     if cfg.stream.virtual_sink.enabled {
         println!(
             "Virtual sink        : enabled (sink=\"{}\", playback=\"{}\", auto_route={})",
@@ -384,4 +605,91 @@ fn cmd_verify_index(cfg: &Config) -> Result<()> {
         index_path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_and_format_flags_parse_cleanly() {
+        Cli::command().debug_assert();
+
+        let init = Cli::try_parse_from(["pipewire-recorder", "init-config", "--format", "json"])
+            .expect("init-config --format json");
+        assert!(matches!(
+            init.command,
+            Some(Commands::InitConfig {
+                format: CliConfigFormat::Json,
+                ..
+            })
+        ));
+        assert!(init.output_format.is_none());
+
+        let run = Cli::try_parse_from(["pipewire-recorder", "--output-format", "opus", "run"])
+            .expect("--output-format opus run");
+        assert_eq!(run.output_format, Some(OutputFormat::Opus));
+
+        let fmt = Cli::try_parse_from(["pipewire-recorder", "format", "mp3", "--bitrate", "192"])
+            .expect("format mp3 --bitrate 192");
+        assert!(matches!(
+            fmt.command,
+            Some(Commands::Format {
+                format: Some(OutputFormat::Mp3),
+                bitrate: Some(192),
+            })
+        ));
+
+        let enr_run = Cli::try_parse_from(["pipewire-recorder", "--enrichment", "run"])
+            .expect("--enrichment run");
+        assert_eq!(enr_run.enrichment, Some(true));
+        assert!(matches!(enr_run.command, Some(Commands::Run { .. })));
+
+        let enr_false = Cli::try_parse_from(["pipewire-recorder", "--enrichment=false", "run"])
+            .expect("--enrichment=false run");
+        assert_eq!(enr_false.enrichment, Some(false));
+        assert!(matches!(enr_false.command, Some(Commands::Run { .. })));
+
+        let vs_run = Cli::try_parse_from(["pipewire-recorder", "--virtual-sink", "run"])
+            .expect("--virtual-sink run");
+        assert_eq!(vs_run.virtual_sink, Some(true));
+        assert!(matches!(vs_run.command, Some(Commands::Run { .. })));
+
+        let enr_toggle = Cli::try_parse_from(["pipewire-recorder", "enrichment", "toggle"])
+            .expect("enrichment toggle");
+        assert!(matches!(
+            enr_toggle.command,
+            Some(Commands::Enrichment {
+                action: EnrichmentAction::Toggle
+            })
+        ));
+
+        let enrich = Cli::try_parse_from([
+            "pipewire-recorder",
+            "retag",
+            "--path",
+            "/tmp/music",
+            "--dry-run",
+            "--force",
+            "--lyrics",
+            "--cover",
+            "--limit",
+            "5",
+        ])
+        .expect("retag alias with flags");
+        assert!(matches!(
+            enrich.command,
+            Some(Commands::Enrich {
+                path: Some(_),
+                dry_run: true,
+                force: true,
+                lyrics: true,
+                cover: true,
+                metadata: false,
+                replay_gain: false,
+                limit: Some(5),
+            })
+        ));
+    }
 }

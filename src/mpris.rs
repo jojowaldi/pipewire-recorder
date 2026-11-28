@@ -29,7 +29,7 @@ impl PlaybackStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackMetadata {
     pub track_id: String,
     pub title: String,
@@ -41,6 +41,13 @@ pub struct TrackMetadata {
     pub content_created: Option<String>,
     pub art_url: Option<String>,
     pub length_us: u64,
+    pub genres: Vec<String>,
+    pub composers: Vec<String>,
+    pub lyricists: Vec<String>,
+    pub lyrics: Option<String>,
+    pub bpm: Option<u32>,
+    pub comments: Vec<String>,
+    pub url: Option<String>,
 }
 
 impl TrackMetadata {
@@ -96,6 +103,57 @@ impl TrackMetadata {
             id.to_string()
         }
     }
+
+    pub fn merge_missing(&mut self, incoming: &TrackMetadata) {
+        if self.title.trim().is_empty() && !incoming.title.trim().is_empty() {
+            self.title = incoming.title.clone();
+        }
+        if self.artists.is_empty() && !incoming.artists.is_empty() {
+            self.artists = incoming.artists.clone();
+        }
+        if self.album.trim().is_empty() && !incoming.album.trim().is_empty() {
+            self.album = incoming.album.clone();
+        }
+        if self.album_artists.is_empty() && !incoming.album_artists.is_empty() {
+            self.album_artists = incoming.album_artists.clone();
+        }
+        if self.track_number.is_none() && incoming.track_number.is_some() {
+            self.track_number = incoming.track_number;
+        }
+        if self.disc_number.is_none() && incoming.disc_number.is_some() {
+            self.disc_number = incoming.disc_number;
+        }
+        if self.content_created.is_none() && incoming.content_created.is_some() {
+            self.content_created = incoming.content_created.clone();
+        }
+        if self.art_url.is_none() && incoming.art_url.is_some() {
+            self.art_url = incoming.art_url.clone();
+        }
+        if self.length_us == 0 && incoming.length_us > 0 {
+            self.length_us = incoming.length_us;
+        }
+        if self.genres.is_empty() && !incoming.genres.is_empty() {
+            self.genres = incoming.genres.clone();
+        }
+        if self.composers.is_empty() && !incoming.composers.is_empty() {
+            self.composers = incoming.composers.clone();
+        }
+        if self.lyricists.is_empty() && !incoming.lyricists.is_empty() {
+            self.lyricists = incoming.lyricists.clone();
+        }
+        if self.lyrics.is_none() && incoming.lyrics.is_some() {
+            self.lyrics = incoming.lyrics.clone();
+        }
+        if self.bpm.is_none() && incoming.bpm.is_some() {
+            self.bpm = incoming.bpm;
+        }
+        if self.comments.is_empty() && !incoming.comments.is_empty() {
+            self.comments = incoming.comments.clone();
+        }
+        if self.url.is_none() && incoming.url.is_some() {
+            self.url = incoming.url.clone();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +163,13 @@ pub struct PlayerSnapshot {
     pub metadata: Option<TrackMetadata>,
     pub position_us: i64,
     pub volume: Option<f64>,
+    pub rate: Option<f64>,
+}
+
+impl PlayerSnapshot {
+    pub fn is_unity_rate(&self) -> bool {
+        self.rate.is_none_or(|r| (r - 1.0).abs() <= 0.015)
+    }
 }
 
 pub fn matches_mpris_bus_name(bus_name: &str, target_player: &str) -> bool {
@@ -175,7 +240,13 @@ fn value_as_i64(val: &Value<'_>) -> Option<i64> {
 }
 
 fn value_as_u32(val: &Value<'_>) -> Option<u32> {
-    value_as_u64(val).and_then(|n| u32::try_from(n).ok())
+    if let Some(n) = value_as_u64(val).and_then(|n| u32::try_from(n).ok()) {
+        return Some(n);
+    }
+    match unwrap_value(val) {
+        Value::F64(f) if f.is_finite() && *f >= 0.0 => Some(f.round() as u32),
+        _ => None,
+    }
 }
 
 fn value_as_f64(val: &Value<'_>) -> Option<f64> {
@@ -222,6 +293,34 @@ pub fn parse_metadata_map(map: &HashMap<String, OwnedValue>) -> Option<TrackMeta
         .get("mpris:length")
         .and_then(|v| value_as_u64(v))
         .unwrap_or(0);
+    let genres = map
+        .get("xesam:genre")
+        .map(|v| value_as_string_list(v))
+        .unwrap_or_default();
+    let composers = map
+        .get("xesam:composer")
+        .map(|v| value_as_string_list(v))
+        .unwrap_or_default();
+    let lyricists = map
+        .get("xesam:lyricist")
+        .map(|v| value_as_string_list(v))
+        .unwrap_or_default();
+    let lyrics = map
+        .get("xesam:asText")
+        .and_then(|v| value_as_string(v))
+        .filter(|s| !s.trim().is_empty());
+    let bpm = map
+        .get("xesam:audioBPM")
+        .and_then(|v| value_as_u32(v))
+        .filter(|&n| n > 0);
+    let comments = map
+        .get("xesam:comment")
+        .map(|v| value_as_string_list(v))
+        .unwrap_or_default();
+    let url = map
+        .get("xesam:url")
+        .and_then(|v| value_as_string(v))
+        .filter(|s| !s.trim().is_empty());
 
     if title.trim().is_empty() && track_id.trim().is_empty() {
         return None;
@@ -238,6 +337,13 @@ pub fn parse_metadata_map(map: &HashMap<String, OwnedValue>) -> Option<TrackMeta
         content_created,
         art_url,
         length_us,
+        genres,
+        composers,
+        lyricists,
+        lyrics,
+        bpm,
+        comments,
+        url,
     })
 }
 
@@ -318,6 +424,7 @@ pub async fn query_player_snapshot(conn: &Connection, bus_name: &str) -> Result<
     };
 
     let volume = all.get("Volume").and_then(|v| value_as_f64(v));
+    let rate = all.get("Rate").and_then(|v| value_as_f64(v));
 
     Ok(PlayerSnapshot {
         bus_name: bus_name.to_string(),
@@ -325,6 +432,7 @@ pub async fn query_player_snapshot(conn: &Connection, bus_name: &str) -> Result<
         metadata,
         position_us,
         volume,
+        rate,
     })
 }
 
@@ -426,5 +534,93 @@ mod tests {
         );
         let ad_meta = parse_metadata_map(&map).unwrap();
         assert!(ad_meta.is_advertisement());
+    }
+
+    #[test]
+    fn parses_extended_xesam_fields_and_merges_missing() {
+        let mut map: HashMap<String, OwnedValue> = HashMap::new();
+        map.insert(
+            "mpris:trackid".to_string(),
+            Value::from("/org/player/track/42").try_to_owned().unwrap(),
+        );
+        map.insert(
+            "xesam:title".to_string(),
+            Value::from("Around the World").try_to_owned().unwrap(),
+        );
+        map.insert(
+            "xesam:genre".to_string(),
+            Value::from(vec!["House", "Electronic"])
+                .try_to_owned()
+                .unwrap(),
+        );
+        map.insert(
+            "xesam:composer".to_string(),
+            Value::from(vec!["Thomas Bangalter", "Guy-Manuel de Homem-Christo"])
+                .try_to_owned()
+                .unwrap(),
+        );
+        map.insert(
+            "xesam:lyricist".to_string(),
+            Value::from(vec!["Daft Punk"]).try_to_owned().unwrap(),
+        );
+        map.insert(
+            "xesam:asText".to_string(),
+            Value::from("Around the world, around the world")
+                .try_to_owned()
+                .unwrap(),
+        );
+        map.insert(
+            "xesam:audioBPM".to_string(),
+            Value::I32(121).try_to_owned().unwrap(),
+        );
+        map.insert(
+            "xesam:comment".to_string(),
+            Value::from(vec!["Classic track"]).try_to_owned().unwrap(),
+        );
+        map.insert(
+            "xesam:url".to_string(),
+            Value::from("https://example.org/track/42")
+                .try_to_owned()
+                .unwrap(),
+        );
+
+        let full = parse_metadata_map(&map).unwrap();
+        assert_eq!(full.genres, vec!["House", "Electronic"]);
+        assert_eq!(full.composers.len(), 2);
+        assert_eq!(full.lyricists, vec!["Daft Punk"]);
+        assert_eq!(
+            full.lyrics.as_deref(),
+            Some("Around the world, around the world")
+        );
+        assert_eq!(full.bpm, Some(121));
+        assert_eq!(full.comments, vec!["Classic track"]);
+        assert_eq!(full.url.as_deref(), Some("https://example.org/track/42"));
+
+        let mut partial = TrackMetadata {
+            track_id: "/org/player/track/42".to_string(),
+            title: "Around the World".to_string(),
+            ..Default::default()
+        };
+        partial.merge_missing(&full);
+        assert_eq!(partial.genres, full.genres);
+        assert_eq!(partial.bpm, Some(121));
+        assert_eq!(partial.url, full.url);
+    }
+
+    #[test]
+    fn validates_unity_playback_rate() {
+        let mut snap = PlayerSnapshot {
+            bus_name: "org.mpris.MediaPlayer2.player".to_string(),
+            status: PlaybackStatus::Playing,
+            metadata: None,
+            position_us: 0,
+            volume: Some(1.0),
+            rate: None,
+        };
+        assert!(snap.is_unity_rate());
+        snap.rate = Some(1.0);
+        assert!(snap.is_unity_rate());
+        snap.rate = Some(1.5);
+        assert!(!snap.is_unity_rate());
     }
 }
