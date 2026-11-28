@@ -34,6 +34,7 @@ pub enum InvalidationReason {
     SeekDetected { jump_ms: i64 },
     PausedMidTrack,
     VolumeAttenuated,
+    PlaybackRateChanged { rate_milli: u32 },
     TooShort { captured_ms: u64, expected_ms: u64 },
     MissingMetadata,
 }
@@ -56,6 +57,11 @@ impl std::fmt::Display for InvalidationReason {
             }
             Self::PausedMidTrack => write!(f, "playback paused mid-track"),
             Self::VolumeAttenuated => write!(f, "stream or player volume attenuated below 100%"),
+            Self::PlaybackRateChanged { rate_milli } => write!(
+                f,
+                "playback rate changed ({:.2}x != 1.00x)",
+                (*rate_milli as f64) / 1000.0
+            ),
             Self::TooShort {
                 captured_ms,
                 expected_ms,
@@ -930,6 +936,23 @@ async fn run_daemon_inner(
                         }
 
                         if recording_enabled
+                            && !snap.is_unity_rate()
+                            && let Some(ref mut session) = active_session
+                            && !session.skip_buffering
+                        {
+                            let rate = snap.rate.unwrap_or(1.0);
+                            let rate_milli = (rate.max(0.0) * 1000.0).round() as u32;
+                            warn!(
+                                title = %session.meta.title,
+                                rate,
+                                "Invalidating take: MPRIS playback rate != 1.0"
+                            );
+                            session.invalidate(InvalidationReason::PlaybackRateChanged {
+                                rate_milli,
+                            });
+                        }
+
+                        if recording_enabled
                             && let Some(ref mut session) = active_session
                             && snap.status == PlaybackStatus::Playing
                         {
@@ -1218,18 +1241,25 @@ async fn handle_snapshot(
     match snap.status {
         PlaybackStatus::Playing => {
             let was_paused = paused_since.take().is_some();
+            let is_unity_rate = snap.is_unity_rate();
+            let snap_rate = snap.rate;
             let Some(meta) = snap.metadata else {
                 return;
             };
 
             if let Some(current) = active_session.as_mut() {
                 if same_track(&current.meta, &meta) {
-                    // Enrich metadata if e.g. artUrl arrived asynchronously
-                    if current.meta.art_url.is_none() && meta.art_url.is_some() {
-                        current.meta.art_url = meta.art_url;
-                    }
-                    if current.meta.album.is_empty() && !meta.album.is_empty() {
-                        current.meta.album = meta.album;
+                    // Enrich metadata if fields (e.g. artUrl, album, genre, date) arrived asynchronously
+                    current.meta.merge_missing(&meta);
+                    if recording_enabled && !current.skip_buffering && !is_unity_rate {
+                        let rate = snap_rate.unwrap_or(1.0);
+                        let rate_milli = (rate.max(0.0) * 1000.0).round() as u32;
+                        warn!(
+                            title = %current.meta.title,
+                            rate,
+                            "Invalidating take: MPRIS playback rate changed mid-track"
+                        );
+                        current.invalidate(InvalidationReason::PlaybackRateChanged { rate_milli });
                     }
                     if was_paused && recording_enabled && !current.skip_buffering {
                         if (snap.position_us - current.last_known_position_us).abs() > 2_500_000 {
@@ -1284,6 +1314,9 @@ async fn handle_snapshot(
                 None
             } else if meta.is_advertisement() {
                 Some(InvalidationReason::Advertisement)
+            } else if !is_unity_rate {
+                let rate_milli = (snap_rate.unwrap_or(1.0).max(0.0) * 1000.0).round() as u32;
+                Some(InvalidationReason::PlaybackRateChanged { rate_milli })
             } else if let Some(existing) = index.lock().await.find_duplicate(config, &meta) {
                 Some(InvalidationReason::Duplicate(existing))
             } else if offset_ms > config.completeness.max_start_offset_ms {
@@ -1507,6 +1540,7 @@ mod tests {
             content_created: None,
             art_url: None,
             length_us: length_ms * 1000,
+            ..Default::default()
         }
     }
 
@@ -1580,6 +1614,13 @@ mod tests {
         assert_eq!(
             validate_completeness(&attenuated, &cfg),
             Err(InvalidationReason::VolumeAttenuated)
+        );
+
+        let mut fast = make_session_with_duration(test_meta(180_000), 180_000, 0);
+        fast.invalidate(InvalidationReason::PlaybackRateChanged { rate_milli: 1500 });
+        assert_eq!(
+            validate_completeness(&fast, &cfg),
+            Err(InvalidationReason::PlaybackRateChanged { rate_milli: 1500 })
         );
     }
 

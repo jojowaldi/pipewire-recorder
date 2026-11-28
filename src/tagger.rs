@@ -374,6 +374,7 @@ mod tests {
             content_created: Some("2025-01-01".to_string()),
             art_url: Some(cover_url),
             length_us: 200_000,
+            ..Default::default()
         };
 
         encode_and_tag_flac(&samples, &meta, &cfg, &output, Some(&fetched))
