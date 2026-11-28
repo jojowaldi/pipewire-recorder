@@ -168,6 +168,44 @@ in
               description = "Seconds to keep pw-record alive while playback is paused/stopped.";
             };
           };
+
+          enrichment = {
+            enabled = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = "Enable asynchronous external metadata enrichment (disabled by default).";
+            };
+            musicbrainz = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Query MusicBrainz and Cover Art Archive for missing release metadata and cover art.";
+            };
+            lrclib = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Query LRCLIB for plain and synced lyrics.";
+            };
+            deezer_itunes = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = "Enable public Deezer / iTunes catalog search API fallback.";
+            };
+            prefer_high_res_cover = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Prefer higher-resolution cover art from enrichment providers when available.";
+            };
+            write_lrc_sidecar = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = "Write a .lrc sidecar file next to the audio file when synced lyrics are found.";
+            };
+            timeout_secs = lib.mkOption {
+              type = lib.types.ints.positive;
+              default = 10;
+              description = "HTTP timeout in seconds per enrichment provider request.";
+            };
+          };
         };
       };
     };
