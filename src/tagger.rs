@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -423,6 +423,238 @@ async fn write_temp_flac_and_tags(
     if !meta_out.status.success() {
         let stderr = String::from_utf8_lossy(&meta_out.stderr);
         anyhow::bail!("metaflac failed ({}): {}", meta_out.status, stderr.trim());
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExistingFlacInfo {
+    pub tags: HashMap<String, Vec<String>>,
+    pub duration_ms: u64,
+    pub picture_bytes: Option<usize>,
+}
+
+impl ExistingFlacInfo {
+    pub fn first_tag(&self, key: &str) -> Option<&str> {
+        self.tags
+            .get(&key.to_ascii_uppercase())
+            .and_then(|v| v.first())
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn has_tag(&self, key: &str) -> bool {
+        self.first_tag(key).is_some()
+    }
+}
+
+pub fn parse_metaflac_list_output(output: &str) -> ExistingFlacInfo {
+    let mut info = ExistingFlacInfo::default();
+    let mut sample_rate: u64 = 0;
+    let mut total_samples: u64 = 0;
+    let mut in_vorbis = false;
+    let mut in_picture = false;
+    let mut current_tag: Option<(String, String)> = None;
+
+    let flush_tag = |current: &mut Option<(String, String)>,
+                     tags: &mut HashMap<String, Vec<String>>| {
+        if let Some((k, v)) = current.take() {
+            tags.entry(k).or_default().push(v);
+        }
+    };
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("METADATA block #") {
+            flush_tag(&mut current_tag, &mut info.tags);
+            in_vorbis = false;
+            in_picture = false;
+            continue;
+        }
+        if trimmed.starts_with("type: 4 (VORBIS_COMMENT)") {
+            in_vorbis = true;
+            in_picture = false;
+            continue;
+        }
+        if trimmed.starts_with("type: 6 (PICTURE)") {
+            flush_tag(&mut current_tag, &mut info.tags);
+            in_vorbis = false;
+            in_picture = true;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("sample_rate:")
+            && let Some(num) = rest.split_whitespace().next()
+            && let Ok(parsed) = num.parse::<u64>()
+        {
+            sample_rate = parsed;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("total samples:")
+            && let Some(num) = rest.split_whitespace().next()
+            && let Ok(parsed) = num.parse::<u64>()
+        {
+            total_samples = parsed;
+            continue;
+        }
+        if in_picture
+            && let Some(rest) = trimmed.strip_prefix("data length:")
+            && let Ok(len) = rest.trim().parse::<usize>()
+        {
+            info.picture_bytes = Some(info.picture_bytes.unwrap_or(0).max(len));
+            continue;
+        }
+        if in_vorbis {
+            if let Some(after) = trimmed.strip_prefix("comment[")
+                && let Some((_, kv)) = after.split_once("]: ")
+                && let Some((k, v)) = kv.split_once('=')
+            {
+                flush_tag(&mut current_tag, &mut info.tags);
+                current_tag = Some((k.trim().to_ascii_uppercase(), v.to_string()));
+                continue;
+            }
+            if let Some((_, ref mut val)) = current_tag
+                && !trimmed.starts_with("vendor string:")
+                && !trimmed.starts_with("comments:")
+                && !trimmed.starts_with("is last:")
+                && !trimmed.starts_with("length:")
+            {
+                val.push('\n');
+                val.push_str(line);
+            }
+        }
+    }
+    flush_tag(&mut current_tag, &mut info.tags);
+
+    if sample_rate > 0 && total_samples > 0 {
+        info.duration_ms = total_samples.saturating_mul(1000) / sample_rate;
+    }
+
+    info
+}
+
+pub async fn read_flac_info(path: &Path) -> Result<ExistingFlacInfo> {
+    let output = Command::new("metaflac")
+        .args(["--list", "--block-type=STREAMINFO,VORBIS_COMMENT,PICTURE"])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("failed to execute metaflac --list")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "metaflac --list failed for {} ({}): {}",
+            path.display(),
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_metaflac_list_output(&text))
+}
+
+pub async fn retag_flac_in_place(
+    path: &Path,
+    tags_to_set: &[(String, String)],
+    cover_bytes: Option<&[u8]>,
+    replace_cover: bool,
+    add_replay_gain: bool,
+) -> Result<()> {
+    let mut args: Vec<String> = Vec::new();
+    let mut removed_keys: HashSet<String> = HashSet::new();
+
+    for (key, _) in tags_to_set {
+        let upper = key.trim().to_ascii_uppercase();
+        if !upper.is_empty() && removed_keys.insert(upper.clone()) {
+            args.push(format!("--remove-tag={upper}"));
+        }
+    }
+
+    for (key, value) in tags_to_set {
+        let upper = key.trim().to_ascii_uppercase();
+        let clean = if matches!(upper.as_str(), "LYRICS" | "UNSYNCEDLYRICS") {
+            sanitize_multiline_tag_value(value)
+        } else {
+            sanitize_tag_value(value)
+        };
+        if !upper.is_empty() && !clean.is_empty() {
+            args.push(format!("--set-tag={upper}={clean}"));
+        }
+    }
+
+    let mut cover_tmp_path: Option<PathBuf> = None;
+    if let Some(bytes) = cover_bytes
+        && let Some(ext) = detect_image_extension(bytes)
+    {
+        if replace_cover {
+            args.push("--remove".to_string());
+            args.push("--block-type=PICTURE".to_string());
+        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let cover_path = parent.join(format!(".tmp-retag-cover-{unique}.{ext}"));
+        tokio::fs::write(&cover_path, bytes)
+            .await
+            .with_context(|| format!("failed writing temp cover {}", cover_path.display()))?;
+        args.push(format!("--import-picture-from={}", cover_path.display()));
+        cover_tmp_path = Some(cover_path);
+    }
+
+    if !args.is_empty() {
+        let meta_out = Command::new("metaflac")
+            .args(&args)
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await;
+
+        if let Some(ref cp) = cover_tmp_path {
+            let _ = tokio::fs::remove_file(cp).await;
+        }
+
+        let meta_out = meta_out.context("failed to execute metaflac for in-place re-tagging")?;
+        if !meta_out.status.success() {
+            let stderr = String::from_utf8_lossy(&meta_out.stderr);
+            anyhow::bail!(
+                "metaflac re-tag failed for {} ({}): {}",
+                path.display(),
+                meta_out.status,
+                stderr.trim()
+            );
+        }
+    }
+
+    if add_replay_gain {
+        let rg_out = Command::new("metaflac")
+            .arg("--add-replay-gain")
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .context("failed to execute metaflac --add-replay-gain")?;
+        if !rg_out.status.success() {
+            let stderr = String::from_utf8_lossy(&rg_out.stderr);
+            anyhow::bail!(
+                "metaflac --add-replay-gain failed for {} ({}): {}",
+                path.display(),
+                rg_out.status,
+                stderr.trim()
+            );
+        }
     }
 
     Ok(())

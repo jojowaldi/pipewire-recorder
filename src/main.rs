@@ -1,4 +1,5 @@
 mod config;
+mod enrich_cmd;
 mod enrichment;
 mod index;
 mod ipc;
@@ -89,6 +90,37 @@ enum Commands {
         /// Action to perform (on, off, toggle, or status)
         #[arg(value_enum, default_value_t = EnrichmentAction::Status)]
         action: EnrichmentAction,
+    },
+    /// Retroactively enrich and re-tag already recorded FLAC files in place (no re-encoding)
+    #[command(alias = "retag")]
+    Enrich {
+        /// Optional file or directory to process (defaults to all files in recorded_index.json)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Preview planned tag/cover/lyrics/ReplayGain updates without modifying files
+        #[arg(long)]
+        dry_run: bool,
+        /// Only populate missing tags (default; ignored when --force is set)
+        #[arg(long, default_value_t = true)]
+        only_missing: bool,
+        /// Overwrite existing tags/covers/ReplayGain values
+        #[arg(long)]
+        force: bool,
+        /// Add or recalculate ReplayGain tags locally (works offline)
+        #[arg(long)]
+        replay_gain: bool,
+        /// Fetch and embed lyrics (and optional .lrc sidecar) via LRCLIB
+        #[arg(long)]
+        lyrics: bool,
+        /// Fetch or upgrade cover art when missing or higher resolution is available
+        #[arg(long)]
+        cover: bool,
+        /// Fetch missing metadata tags (date, genre, ISRC, track totals, MusicBrainz IDs)
+        #[arg(long)]
+        metadata: bool,
+        /// Process at most N tracks in this run
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// List active MPRIS players and PipeWire Stream/Output/Audio nodes
     ListStreams,
@@ -194,6 +226,30 @@ async fn main() -> Result<()> {
         }
         Commands::Run { ipc: false, .. } => recorder::run_daemon(cfg, cfg_path).await,
         Commands::Enrichment { action } => cmd_enrichment(&mut cfg, &cfg_path, action),
+        Commands::Enrich {
+            path,
+            dry_run,
+            only_missing: _,
+            force,
+            replay_gain,
+            lyrics,
+            cover,
+            metadata,
+            limit,
+        } => {
+            let opts = enrich_cmd::EnrichOptions {
+                path,
+                dry_run,
+                force,
+                replay_gain,
+                lyrics,
+                cover,
+                metadata,
+                limit,
+            };
+            enrich_cmd::run_enrich_command(&cfg, &opts).await?;
+            Ok(())
+        }
         Commands::ListStreams | Commands::InitConfig { .. } => unreachable!(),
         Commands::Status => cmd_status(&cfg, &cfg_path).await,
         Commands::List => cmd_list(&cfg),
