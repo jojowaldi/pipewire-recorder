@@ -13,6 +13,8 @@ use zbus::{Connection, MatchRule, MessageStream};
 use crate::config::Config;
 use crate::enrichment::{EnrichmentClient, TrackLookupQuery, write_lrc_sidecar};
 use crate::index::{RecordedIndex, render_track_path};
+use rust_i18n::t;
+
 use crate::ipc::{
     IpcCommand, IpcEmitter, IpcEvent, IpcMprisPlayerInfo, IpcNodeState, IpcPlaybackStatus,
     IpcPlayerState, IpcRecordedEntry, IpcTrackState, IpcVirtualSinkState, spawn_ipc_io,
@@ -43,33 +45,75 @@ pub enum InvalidationReason {
 
 impl std::fmt::Display for InvalidationReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // logs stay English, the panel gets localized() via IPC
+        f.write_str(&self.localized("en"))
+    }
+}
+
+impl InvalidationReason {
+    pub fn localized(&self, locale: &str) -> String {
+        let secs = |ms: i64| format_seconds(ms, locale);
         match self {
-            Self::Advertisement => write!(f, "advertisement track"),
-            Self::Duplicate(path) => write!(f, "already recorded at {}", path.display()),
+            Self::Advertisement => t!("reason.advertisement", locale = locale),
+            Self::Duplicate(path) => t!("reason.duplicate", locale = locale, path = path.display()),
             Self::IncompleteStart {
                 offset_ms,
                 max_allowed_ms,
-            } => write!(
-                f,
-                "started mid-track at {}ms (max allowed {}ms)",
-                offset_ms, max_allowed_ms
+            } => t!(
+                "reason.incomplete_start",
+                locale = locale,
+                offset = secs(*offset_ms as i64),
+                max = secs(*max_allowed_ms as i64)
             ),
-            Self::SeekDetected { jump_ms } => {
-                write!(f, "user seek detected (jump {}ms)", jump_ms)
-            }
-            Self::PausedMidTrack => write!(f, "playback paused mid-track"),
-            Self::VolumeAttenuated => write!(f, "stream or player volume attenuated below 100%"),
-            Self::PlaybackRateChanged { rate_milli } => write!(
-                f,
-                "playback rate changed ({:.2}x != 1.00x)",
-                (*rate_milli as f64) / 1000.0
+            Self::SeekDetected { jump_ms } if *jump_ms < 0 => t!(
+                "reason.seek_back",
+                locale = locale,
+                amount = secs(jump_ms.abs())
+            ),
+            Self::SeekDetected { jump_ms } => t!(
+                "reason.seek_forward",
+                locale = locale,
+                amount = secs(*jump_ms)
+            ),
+            Self::PausedMidTrack => t!("reason.paused", locale = locale),
+            Self::VolumeAttenuated => t!("reason.volume", locale = locale),
+            Self::PlaybackRateChanged { rate_milli } => t!(
+                "reason.playback_rate",
+                locale = locale,
+                rate = decimal(*rate_milli as f64 / 1000.0, 2, locale)
             ),
             Self::TooShort {
                 captured_ms,
                 expected_ms,
-            } => write!(f, "captured {}ms < expected {}ms", captured_ms, expected_ms),
-            Self::MissingMetadata => write!(f, "missing track title or length metadata"),
+            } => t!(
+                "reason.too_short",
+                locale = locale,
+                captured = secs(*captured_ms as i64),
+                expected = secs(*expected_ms as i64)
+            ),
+            Self::MissingMetadata => t!("reason.missing_metadata", locale = locale),
         }
+        .into_owned()
+    }
+}
+
+/// 1.25 -> "1.25" ("1,25" in German).
+fn decimal(value: f64, places: usize, locale: &str) -> String {
+    let s = format!("{value:.places$}");
+    if locale.starts_with("de") {
+        s.replace('.', ",")
+    } else {
+        s
+    }
+}
+
+/// 3452 -> "3.5 s" ("3,5 s" in German), 186424 -> "3:06".
+fn format_seconds(ms: i64, locale: &str) -> String {
+    if ms < 60_000 {
+        format!("{} s", decimal(ms as f64 / 1000.0, 1, locale))
+    } else {
+        let s = (ms + 500) / 1000;
+        format!("{}:{:02}", s / 60, s % 60)
     }
 }
 
@@ -640,7 +684,7 @@ async fn run_daemon_inner(
                         {
                             warn!(error = %err, "Failed persisting enrichment toggle to config");
                             if let Some(ref em) = emitter {
-                                em.emit_error(format!("failed saving config: {err}"));
+                                em.emit_error(t!("error.save_config", err = format!("{err:#}")));
                             }
                         }
                         info!(enabled, "Updated enrichment setting via IPC");
@@ -652,7 +696,11 @@ async fn run_daemon_inner(
                         if let Err(err) = crate::tagger::check_format_requirements(format) {
                             warn!(error = %err, "Missing encoder dependency for selected format");
                             if let Some(ref em) = emitter {
-                                em.emit_error(err.to_string());
+                                em.emit_error(t!(
+                                    "error.format_unavailable",
+                                    format = format.as_str(),
+                                    err = format!("{err:#}")
+                                ));
                             }
                         } else {
                             config.audio.format = format;
@@ -665,7 +713,7 @@ async fn run_daemon_inner(
                             ) {
                                 warn!(error = %err, "Failed persisting output format to config");
                                 if let Some(ref em) = emitter {
-                                    em.emit_error(format!("failed saving config: {err}"));
+                                    em.emit_error(t!("error.save_config", err = format!("{err:#}")));
                                 }
                             }
                             info!(
@@ -798,7 +846,7 @@ async fn run_daemon_inner(
                             if let Err(err) = guard.save(&index_path)
                                 && let Some(ref em) = emitter
                             {
-                                em.emit_error(format!("failed saving index: {err}"));
+                                em.emit_error(t!("error.save_index", err = format!("{err:#}")));
                             }
                             (removed, guard.entries.len())
                         };
@@ -1164,7 +1212,7 @@ async fn run_daemon_inner(
                                         Err(err) => {
                                             error!("Failed to spawn pw-record: {}", err);
                                             if let Some(ref em) = emitter {
-                                                em.emit_error(format!("failed to spawn pw-record: {err}"));
+                                                em.emit_error(t!("error.start_pw_record", err = format!("{err:#}")));
                                             }
                                         }
                                     }
@@ -1718,7 +1766,11 @@ async fn maybe_finalize_session(
                     "Failed encoding/tagging audio"
                 );
                 if let Some(ref em) = emitter {
-                    em.emit_error(format!("Failed saving \"{}\": {err}", session.meta.title));
+                    em.emit_error(t!(
+                        "error.save_track",
+                        title = session.meta.title,
+                        err = format!("{err:#}")
+                    ));
                 }
             }
         }
@@ -1780,6 +1832,26 @@ mod tests {
         let mut session = make_session_with_duration(test_meta(180_000), 240_000, 0);
         session.truncate_to_track_length();
         assert_eq!(session.captured_ms(), 180_000);
+    }
+
+    #[test]
+    fn reasons_read_as_sentences() {
+        assert_eq!(
+            InvalidationReason::SeekDetected { jump_ms: -186_424 }.localized("en"),
+            "playback jumped back 3:06, only uninterrupted plays are saved"
+        );
+        assert_eq!(
+            InvalidationReason::IncompleteStart {
+                offset_ms: 41_000,
+                max_allowed_ms: 2_500
+            }
+            .localized("en"),
+            "joined at 41.0 s into the track, recording must start within the first 2.5 s"
+        );
+        assert_eq!(
+            InvalidationReason::SeekDetected { jump_ms: -3_452 }.localized("de"),
+            "Wiedergabe ist 3,5 s zurückgesprungen, gespeichert werden nur ununterbrochene Durchläufe"
+        );
     }
 
     #[test]
