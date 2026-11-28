@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::config::{Config, OutputFormat};
+use crate::enrichment::EnrichedMetadata;
 use crate::mpris::TrackMetadata;
 
 pub struct CoverArtCache {
@@ -287,6 +288,13 @@ fn binary_in_path(name: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(name)))
 }
 
+pub fn check_tool_in_path(name: &str) -> Result<()> {
+    if !binary_in_path(name) {
+        anyhow::bail!("required tool '{name}' is not installed or not on PATH");
+    }
+    Ok(())
+}
+
 pub fn check_format_requirements(format: OutputFormat) -> Result<()> {
     match format {
         OutputFormat::Flac => {
@@ -330,21 +338,141 @@ fn sanitize_multiline_tag_value(val: &str) -> String {
         .to_string()
 }
 
-fn push_tag(tag_args: &mut Vec<String>, key: &str, val: &str) -> bool {
-    let clean = sanitize_tag_value(val);
-    if clean.is_empty() {
-        return false;
-    }
-    tag_args.push(format!("--set-tag={key}={clean}"));
-    true
+fn sanitize_opt(val: Option<&str>) -> Option<String> {
+    val.map(sanitize_tag_value).filter(|s| !s.is_empty())
 }
 
-fn push_tags(tag_args: &mut Vec<String>, key: &str, vals: &[String]) -> bool {
-    let mut wrote = false;
-    for val in vals {
-        wrote |= push_tag(tag_args, key, val);
+fn sanitize_list(vals: &[String]) -> Vec<String> {
+    vals.iter()
+        .map(|s| sanitize_tag_value(s))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+struct ResolvedTags {
+    title: Option<String>,
+    artists: Vec<String>,
+    album: Option<String>,
+    album_artists: Vec<String>,
+    track_number: Option<u32>,
+    track_total: Option<u32>,
+    disc_number: Option<u32>,
+    disc_total: Option<u32>,
+    date: Option<String>,
+    original_date: Option<String>,
+    genres: Vec<String>,
+    composers: Vec<String>,
+    lyricists: Vec<String>,
+    lyrics: Option<String>,
+    unsynced_lyrics: Option<String>,
+    bpm: Option<u32>,
+    comments: Vec<String>,
+    source_url: Option<String>,
+    isrc: Option<String>,
+    label: Option<String>,
+    musicbrainz_track_id: Option<String>,
+    musicbrainz_album_id: Option<String>,
+    musicbrainz_artist_id: Option<String>,
+    track_id: Option<String>,
+    spotify_track_id: Option<String>,
+}
+
+impl ResolvedTags {
+    fn from_metadata(meta: &TrackMetadata, enriched: Option<&EnrichedMetadata>) -> Self {
+        let artists = sanitize_list(&meta.artists);
+        let mut album_artists = sanitize_list(&meta.album_artists);
+        if album_artists.is_empty()
+            && !meta.artists.is_empty()
+            && let Some(primary) = sanitize_opt(Some(meta.primary_artist()))
+        {
+            album_artists.push(primary);
+        }
+
+        let mut genres = sanitize_list(&meta.genres);
+        if genres.is_empty()
+            && let Some(en) = enriched
+        {
+            genres = sanitize_list(&en.genres);
+        }
+
+        let (lyrics, unsynced_lyrics) = if let Some(clean) = meta
+            .lyrics
+            .as_deref()
+            .map(sanitize_multiline_tag_value)
+            .filter(|s| !s.is_empty())
+        {
+            (Some(clean), None)
+        } else if let Some(en) = enriched {
+            let synced = en
+                .synced_lyrics
+                .as_deref()
+                .map(sanitize_multiline_tag_value)
+                .filter(|s| !s.is_empty());
+            let plain = en
+                .plain_lyrics
+                .as_deref()
+                .map(sanitize_multiline_tag_value)
+                .filter(|s| !s.is_empty());
+            match (synced, plain) {
+                (Some(s), Some(p)) => (Some(s), Some(p)),
+                (Some(s), None) => (Some(s), None),
+                (None, Some(p)) => (Some(p), None),
+                (None, None) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let track_id = sanitize_opt(Some(&meta.track_id));
+        let spotify_track_id = track_id
+            .as_ref()
+            .filter(|id| id.contains("spotify"))
+            .cloned();
+
+        Self {
+            title: sanitize_opt(Some(&meta.title)),
+            artists,
+            album: sanitize_opt(Some(&meta.album)),
+            album_artists,
+            track_number: meta
+                .track_number
+                .filter(|&n| n > 0)
+                .or_else(|| enriched.and_then(|e| e.track_number).filter(|&n| n > 0)),
+            track_total: enriched.and_then(|e| e.track_total).filter(|&n| n > 0),
+            disc_number: meta
+                .disc_number
+                .filter(|&n| n > 0)
+                .or_else(|| enriched.and_then(|e| e.disc_number).filter(|&n| n > 0)),
+            disc_total: enriched.and_then(|e| e.disc_total).filter(|&n| n > 0),
+            date: sanitize_opt(meta.content_created.as_deref())
+                .or_else(|| sanitize_opt(enriched.and_then(|e| e.date.as_deref()))),
+            original_date: sanitize_opt(enriched.and_then(|e| e.original_date.as_deref())),
+            genres,
+            composers: sanitize_list(&meta.composers),
+            lyricists: sanitize_list(&meta.lyricists),
+            lyrics,
+            unsynced_lyrics,
+            bpm: meta
+                .bpm
+                .filter(|&n| n > 0)
+                .or_else(|| enriched.and_then(|e| e.bpm).filter(|&n| n > 0)),
+            comments: sanitize_list(&meta.comments),
+            source_url: sanitize_opt(meta.url.as_deref()),
+            isrc: sanitize_opt(enriched.and_then(|e| e.isrc.as_deref())),
+            label: sanitize_opt(enriched.and_then(|e| e.label.as_deref())),
+            musicbrainz_track_id: sanitize_opt(
+                enriched.and_then(|e| e.musicbrainz_track_id.as_deref()),
+            ),
+            musicbrainz_album_id: sanitize_opt(
+                enriched.and_then(|e| e.musicbrainz_album_id.as_deref()),
+            ),
+            musicbrainz_artist_id: sanitize_opt(
+                enriched.and_then(|e| e.musicbrainz_artist_id.as_deref()),
+            ),
+            track_id,
+            spotify_track_id,
+        }
     }
-    wrote
 }
 
 fn encode_base64(data: &[u8]) -> String {
@@ -399,6 +527,7 @@ pub async fn encode_and_tag_audio(
     config: &Config,
     output_path: &Path,
     cover_bytes: Option<&[u8]>,
+    enriched: Option<&EnrichedMetadata>,
 ) -> Result<()> {
     check_format_requirements(config.audio.format)?;
 
@@ -427,13 +556,15 @@ pub async fn encode_and_tag_audio(
                 meta,
                 config,
                 &tmp_output,
-                parent,
                 &unique,
                 cover_bytes,
+                enriched,
             )
             .await
         }
-        OutputFormat::Wav => write_temp_wav_and_tags(pcm_samples, meta, config, &tmp_output).await,
+        OutputFormat::Wav => {
+            write_temp_wav_and_tags(pcm_samples, meta, config, &tmp_output, enriched).await
+        }
         OutputFormat::Mp3 | OutputFormat::Opus | OutputFormat::Ogg | OutputFormat::M4a => {
             write_temp_ffmpeg_and_tags(
                 pcm_samples,
@@ -443,6 +574,7 @@ pub async fn encode_and_tag_audio(
                 parent,
                 &unique,
                 cover_bytes,
+                enriched,
             )
             .await
         }
@@ -502,6 +634,7 @@ async fn write_temp_wav_and_tags(
     meta: &TrackMetadata,
     config: &Config,
     tmp_wav: &Path,
+    enriched: Option<&EnrichedMetadata>,
 ) -> Result<()> {
     let channels = config.stream.channels.max(1);
     let sample_rate = config.stream.sample_rate.max(1);
@@ -511,17 +644,25 @@ async fn write_temp_wav_and_tags(
     let data_bytes_len =
         u32::try_from(pcm_samples.len() * 2).context("WAV PCM payload exceeds 4 GiB RIFF limit")?;
 
+    let resolved = ResolvedTags::from_metadata(meta, enriched);
     let mut info_items = Vec::new();
-    push_riff_info_chunk(&mut info_items, b"INAM", &meta.title);
-    if !meta.artists.is_empty() {
-        push_riff_info_chunk(&mut info_items, b"IART", &meta.artists.join("; "));
+    if let Some(ref title) = resolved.title {
+        push_riff_info_chunk(&mut info_items, b"INAM", title);
     }
-    push_riff_info_chunk(&mut info_items, b"IPRD", &meta.album);
-    if let Some(track) = meta.track_number.filter(|&n| n > 0) {
+    if !resolved.artists.is_empty() {
+        push_riff_info_chunk(&mut info_items, b"IART", &resolved.artists.join("; "));
+    }
+    if let Some(ref album) = resolved.album {
+        push_riff_info_chunk(&mut info_items, b"IPRD", album);
+    }
+    if let Some(track) = resolved.track_number {
         push_riff_info_chunk(&mut info_items, b"ITRK", &track.to_string());
     }
-    if let Some(ref created) = meta.content_created {
+    if let Some(ref created) = resolved.date {
         push_riff_info_chunk(&mut info_items, b"ICRD", created);
+    }
+    if !resolved.genres.is_empty() {
+        push_riff_info_chunk(&mut info_items, b"IGNR", &resolved.genres.join("; "));
     }
 
     let list_chunk_len = if info_items.is_empty() {
@@ -594,65 +735,52 @@ async fn write_temp_wav_and_tags(
     Ok(())
 }
 
-fn collect_ffmpeg_tags(meta: &TrackMetadata) -> Vec<(&'static str, String)> {
-    let mut tags = Vec::new();
-    let mut push = |key: &'static str, val: &str| {
-        let clean = sanitize_tag_value(val);
-        if !clean.is_empty() {
-            tags.push((key, clean));
+fn collect_ffmpeg_tags(
+    meta: &TrackMetadata,
+    enriched: Option<&EnrichedMetadata>,
+) -> Vec<(&'static str, String)> {
+    fn push_opt(tags: &mut Vec<(&'static str, String)>, key: &'static str, val: Option<String>) {
+        if let Some(v) = val {
+            tags.push((key, v));
         }
-    };
+    }
+    fn push_joined(tags: &mut Vec<(&'static str, String)>, key: &'static str, vals: &[String]) {
+        if !vals.is_empty() {
+            tags.push((key, vals.join("; ")));
+        }
+    }
 
-    push("title", &meta.title);
-    if !meta.artists.is_empty() {
-        push("artist", &meta.artists.join("; "));
-    }
-    push("album", &meta.album);
-    if !meta.album_artists.is_empty() {
-        push("album_artist", &meta.album_artists.join("; "));
-    } else if !meta.artists.is_empty() {
-        push("album_artist", meta.primary_artist());
-    }
-    if let Some(track_num) = meta.track_number.filter(|&n| n > 0) {
-        push("track", &track_num.to_string());
-    }
-    if let Some(disc_num) = meta.disc_number.filter(|&n| n > 0) {
-        push("disc", &disc_num.to_string());
-    }
-    if let Some(ref created) = meta.content_created {
-        push("date", created);
-    }
-    if !meta.genres.is_empty() {
-        push("genre", &meta.genres.join("; "));
-    }
-    if !meta.composers.is_empty() {
-        push("composer", &meta.composers.join("; "));
-    }
-    if !meta.lyricists.is_empty() {
-        push("lyricist", &meta.lyricists.join("; "));
-    }
-    if let Some(bpm) = meta.bpm.filter(|&n| n > 0) {
-        push("bpm", &bpm.to_string());
-    }
-    if !meta.comments.is_empty() {
-        push("comment", &meta.comments.join("; "));
-    }
-    if let Some(ref url) = meta.url {
-        push("SOURCE_URL", url);
-    }
-    if let Some(ref lyrics) = meta.lyrics {
-        let clean = sanitize_multiline_tag_value(lyrics);
-        if !clean.is_empty() {
-            tags.push(("lyrics", clean));
-        }
-    }
-    let track_id = sanitize_tag_value(&meta.track_id);
-    if !track_id.is_empty() {
-        tags.push(("TRACK_ID", track_id.clone()));
-        if track_id.contains("spotify") {
-            tags.push(("SPOTIFY_TRACK_ID", track_id));
-        }
-    }
+    let t = ResolvedTags::from_metadata(meta, enriched);
+    let mut tags = Vec::new();
+    push_opt(&mut tags, "title", t.title);
+    push_joined(&mut tags, "artist", &t.artists);
+    push_opt(&mut tags, "album", t.album);
+    push_joined(&mut tags, "album_artist", &t.album_artists);
+    push_opt(&mut tags, "track", t.track_number.map(|n| n.to_string()));
+    push_opt(&mut tags, "disc", t.disc_number.map(|n| n.to_string()));
+    push_opt(&mut tags, "date", t.date);
+    push_joined(&mut tags, "genre", &t.genres);
+    push_joined(&mut tags, "composer", &t.composers);
+    push_joined(&mut tags, "lyricist", &t.lyricists);
+    push_opt(&mut tags, "bpm", t.bpm.map(|n| n.to_string()));
+    push_joined(&mut tags, "comment", &t.comments);
+    push_opt(&mut tags, "SOURCE_URL", t.source_url);
+    push_opt(&mut tags, "ORIGINALDATE", t.original_date);
+    push_opt(
+        &mut tags,
+        "TRACKTOTAL",
+        t.track_total.map(|n| n.to_string()),
+    );
+    push_opt(&mut tags, "DISCTOTAL", t.disc_total.map(|n| n.to_string()));
+    push_opt(&mut tags, "ISRC", t.isrc);
+    push_opt(&mut tags, "LABEL", t.label);
+    push_opt(&mut tags, "MUSICBRAINZ_TRACKID", t.musicbrainz_track_id);
+    push_opt(&mut tags, "MUSICBRAINZ_ALBUMID", t.musicbrainz_album_id);
+    push_opt(&mut tags, "MUSICBRAINZ_ARTISTID", t.musicbrainz_artist_id);
+    push_opt(&mut tags, "lyrics", t.lyrics);
+    push_opt(&mut tags, "UNSYNCEDLYRICS", t.unsynced_lyrics);
+    push_opt(&mut tags, "TRACK_ID", t.track_id);
+    push_opt(&mut tags, "SPOTIFY_TRACK_ID", t.spotify_track_id);
     tags
 }
 
@@ -669,10 +797,11 @@ fn escape_ffmetadata_value(val: &str) -> String {
 
 fn build_ffmetadata_content(
     meta: &TrackMetadata,
+    enriched: Option<&EnrichedMetadata>,
     cover_bytes_and_ext: Option<(&[u8], &str)>,
 ) -> String {
     let mut out = String::from(";FFMETADATA1\n");
-    for (key, val) in collect_ffmpeg_tags(meta) {
+    for (key, val) in collect_ffmpeg_tags(meta, enriched) {
         out.push_str(key);
         out.push('=');
         out.push_str(&escape_ffmetadata_value(&val));
@@ -689,6 +818,7 @@ fn build_ffmetadata_content(
 
 fn build_ffmpeg_args(
     meta: &TrackMetadata,
+    enriched: Option<&EnrichedMetadata>,
     config: &Config,
     tmp_output: &Path,
     cover_path: Option<&Path>,
@@ -793,7 +923,7 @@ fn build_ffmpeg_args(
 
     // Opus/Ogg receive all tags (including large METADATA_BLOCK_PICTURE) via ffmetadata file to avoid Linux argv limits.
     if !matches!(format, OutputFormat::Opus | OutputFormat::Ogg) {
-        for (key, val) in collect_ffmpeg_tags(meta) {
+        for (key, val) in collect_ffmpeg_tags(meta, enriched) {
             args.push("-metadata".to_string());
             args.push(format!("{key}={val}"));
         }
@@ -803,6 +933,7 @@ fn build_ffmpeg_args(
     args
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_temp_ffmpeg_and_tags(
     pcm_samples: &[i16],
     meta: &TrackMetadata,
@@ -811,6 +942,7 @@ async fn write_temp_ffmpeg_and_tags(
     parent: &Path,
     unique: &str,
     cover_bytes: Option<&[u8]>,
+    enriched: Option<&EnrichedMetadata>,
 ) -> Result<()> {
     let mut cover_tmp_path: Option<PathBuf> = None;
     let mut meta_tmp_path: Option<PathBuf> = None;
@@ -829,7 +961,7 @@ async fn write_temp_ffmpeg_and_tags(
         cover_tmp_path = Some(cover_path);
     } else if matches!(config.audio.format, OutputFormat::Opus | OutputFormat::Ogg) {
         let meta_path = parent.join(format!(".tmp-meta-{unique}.txt"));
-        let content = build_ffmetadata_content(meta, cover_bytes_and_ext);
+        let content = build_ffmetadata_content(meta, enriched, cover_bytes_and_ext);
         tokio::fs::write(&meta_path, content)
             .await
             .with_context(|| format!("failed writing temp metadata {}", meta_path.display()))?;
@@ -838,6 +970,7 @@ async fn write_temp_ffmpeg_and_tags(
 
     let args = build_ffmpeg_args(
         meta,
+        enriched,
         config,
         tmp_output,
         cover_tmp_path.as_deref(),
@@ -903,9 +1036,9 @@ async fn write_temp_flac_and_tags(
     meta: &TrackMetadata,
     config: &Config,
     tmp_flac: &Path,
-    parent: &Path,
     unique: &str,
     cover_bytes: Option<&[u8]>,
+    enriched: Option<&EnrichedMetadata>,
 ) -> Result<()> {
     let compression = config.audio.flac_compression_level.min(8);
     let compression_flag = format!("-{compression}");
@@ -951,48 +1084,71 @@ async fn write_temp_flac_and_tags(
         );
     }
 
-    let mut tag_args: Vec<String> = vec!["--remove-all-tags".to_string()];
-
-    push_tag(&mut tag_args, "TITLE", &meta.title);
-    push_tags(&mut tag_args, "ARTIST", &meta.artists);
-    push_tag(&mut tag_args, "ALBUM", &meta.album);
-    if !push_tags(&mut tag_args, "ALBUMARTIST", &meta.album_artists) && !meta.artists.is_empty() {
-        push_tag(&mut tag_args, "ALBUMARTIST", meta.primary_artist());
-    }
-    if let Some(track_num) = meta.track_number.filter(|&n| n > 0) {
-        tag_args.push(format!("--set-tag=TRACKNUMBER={track_num}"));
-    }
-    if let Some(disc_num) = meta.disc_number.filter(|&n| n > 0) {
-        tag_args.push(format!("--set-tag=DISCNUMBER={disc_num}"));
-    }
-    if let Some(ref created) = meta.content_created {
-        push_tag(&mut tag_args, "DATE", created);
-    }
-    push_tags(&mut tag_args, "GENRE", &meta.genres);
-    push_tags(&mut tag_args, "COMPOSER", &meta.composers);
-    push_tags(&mut tag_args, "LYRICIST", &meta.lyricists);
-    if let Some(ref lyrics) = meta.lyrics {
-        let clean = sanitize_multiline_tag_value(lyrics);
-        if !clean.is_empty() {
-            tag_args.push(format!("--set-tag=LYRICS={clean}"));
+    fn push_opt(tag_args: &mut Vec<String>, key: &str, val: Option<String>) {
+        if let Some(v) = val {
+            tag_args.push(format!("--set-tag={key}={v}"));
         }
     }
-    if let Some(bpm) = meta.bpm.filter(|&n| n > 0) {
-        tag_args.push(format!("--set-tag=BPM={bpm}"));
+    fn push_many(tag_args: &mut Vec<String>, key: &str, vals: &[String]) {
+        for v in vals {
+            tag_args.push(format!("--set-tag={key}={v}"));
+        }
     }
-    push_tags(&mut tag_args, "COMMENT", &meta.comments);
-    if let Some(ref url) = meta.url {
-        push_tag(&mut tag_args, "SOURCE_URL", url);
-    }
-    if push_tag(&mut tag_args, "TRACK_ID", &meta.track_id) && meta.track_id.contains("spotify") {
-        push_tag(&mut tag_args, "SPOTIFY_TRACK_ID", &meta.track_id);
-    }
+
+    let t = ResolvedTags::from_metadata(meta, enriched);
+    let mut tag_args: Vec<String> = vec!["--remove-all-tags".to_string()];
+    push_opt(&mut tag_args, "TITLE", t.title);
+    push_many(&mut tag_args, "ARTIST", &t.artists);
+    push_opt(&mut tag_args, "ALBUM", t.album);
+    push_many(&mut tag_args, "ALBUMARTIST", &t.album_artists);
+    push_opt(
+        &mut tag_args,
+        "TRACKNUMBER",
+        t.track_number.map(|n| n.to_string()),
+    );
+    push_opt(
+        &mut tag_args,
+        "DISCNUMBER",
+        t.disc_number.map(|n| n.to_string()),
+    );
+    push_opt(&mut tag_args, "DATE", t.date);
+    push_many(&mut tag_args, "GENRE", &t.genres);
+    push_many(&mut tag_args, "COMPOSER", &t.composers);
+    push_many(&mut tag_args, "LYRICIST", &t.lyricists);
+    push_opt(&mut tag_args, "LYRICS", t.lyrics);
+    push_opt(&mut tag_args, "UNSYNCEDLYRICS", t.unsynced_lyrics);
+    push_opt(&mut tag_args, "BPM", t.bpm.map(|n| n.to_string()));
+    push_many(&mut tag_args, "COMMENT", &t.comments);
+    push_opt(&mut tag_args, "SOURCE_URL", t.source_url);
+    push_opt(&mut tag_args, "ORIGINALDATE", t.original_date);
+    push_opt(
+        &mut tag_args,
+        "TRACKTOTAL",
+        t.track_total.map(|n| n.to_string()),
+    );
+    push_opt(
+        &mut tag_args,
+        "DISCTOTAL",
+        t.disc_total.map(|n| n.to_string()),
+    );
+    push_opt(&mut tag_args, "ISRC", t.isrc);
+    push_opt(&mut tag_args, "LABEL", t.label);
+    push_opt(&mut tag_args, "MUSICBRAINZ_TRACKID", t.musicbrainz_track_id);
+    push_opt(&mut tag_args, "MUSICBRAINZ_ALBUMID", t.musicbrainz_album_id);
+    push_opt(
+        &mut tag_args,
+        "MUSICBRAINZ_ARTISTID",
+        t.musicbrainz_artist_id,
+    );
+    push_opt(&mut tag_args, "TRACK_ID", t.track_id);
+    push_opt(&mut tag_args, "SPOTIFY_TRACK_ID", t.spotify_track_id);
 
     let mut cover_tmp_path: Option<PathBuf> = None;
     if let Some(bytes) = cover_bytes
         && let Some(ext @ ("jpg" | "png")) = detect_image_extension(bytes)
     {
-        let cover_path = parent.join(format!(".tmp-cover-{unique}.{ext}"));
+        let cover_path =
+            std::env::temp_dir().join(format!("pipewire-recorder-cover-{unique}.{ext}"));
         tokio::fs::write(&cover_path, bytes)
             .await
             .with_context(|| format!("failed writing temp cover {}", cover_path.display()))?;
@@ -1001,7 +1157,9 @@ async fn write_temp_flac_and_tags(
     }
 
     let meta_out = Command::new("metaflac")
+        .arg("--no-utf8-convert")
         .args(&tag_args)
+        .arg("--")
         .arg(tmp_flac)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1021,6 +1179,7 @@ async fn write_temp_flac_and_tags(
     if config.audio.add_replay_gain {
         let rg_out = Command::new("metaflac")
             .arg("--add-replay-gain")
+            .arg("--")
             .arg(tmp_flac)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -1033,6 +1192,349 @@ async fn write_temp_flac_and_tags(
                 status = %rg_out.status,
                 stderr = %stderr.trim(),
                 "metaflac --add-replay-gain failed; continuing without ReplayGain tags"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExistingFlacInfo {
+    pub tags: HashMap<String, Vec<String>>,
+    pub duration_ms: u64,
+    pub picture_bytes: Option<usize>,
+}
+
+impl ExistingFlacInfo {
+    pub fn first_tag(&self, key: &str) -> Option<&str> {
+        self.tags
+            .get(&key.to_ascii_uppercase())
+            .and_then(|v| v.first())
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn has_tag(&self, key: &str) -> bool {
+        self.first_tag(key).is_some()
+    }
+}
+
+pub fn parse_metaflac_list_output(output: &str) -> ExistingFlacInfo {
+    let mut info = ExistingFlacInfo::default();
+    let mut sample_rate: u64 = 0;
+    let mut total_samples: u64 = 0;
+    let mut in_vorbis = false;
+    let mut current_tag: Option<(String, String)> = None;
+
+    let flush_tag = |current: &mut Option<(String, String)>,
+                     tags: &mut HashMap<String, Vec<String>>| {
+        if let Some((k, v)) = current.take() {
+            tags.entry(k).or_default().push(v);
+        }
+    };
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("METADATA block #") {
+            flush_tag(&mut current_tag, &mut info.tags);
+            in_vorbis = false;
+            continue;
+        }
+        if trimmed.starts_with("type: 4 (VORBIS_COMMENT)") {
+            in_vorbis = true;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("sample_rate:")
+            && let Some(num) = rest.split_whitespace().next()
+            && let Ok(parsed) = num.parse::<u64>()
+        {
+            sample_rate = parsed;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("total samples:")
+            && let Some(num) = rest.split_whitespace().next()
+            && let Ok(parsed) = num.parse::<u64>()
+        {
+            total_samples = parsed;
+            continue;
+        }
+        if in_vorbis {
+            if let Some(after) = trimmed.strip_prefix("comment[")
+                && let Some((_, kv)) = after.split_once("]: ")
+                && let Some((k, v)) = kv.split_once('=')
+            {
+                flush_tag(&mut current_tag, &mut info.tags);
+                current_tag = Some((k.trim().to_ascii_uppercase(), v.to_string()));
+                continue;
+            }
+            if let Some((_, ref mut val)) = current_tag
+                && !trimmed.starts_with("vendor string:")
+                && !trimmed.starts_with("comments:")
+                && !trimmed.starts_with("is last:")
+                && !trimmed.starts_with("length:")
+            {
+                val.push('\n');
+                val.push_str(line);
+            }
+        }
+    }
+    flush_tag(&mut current_tag, &mut info.tags);
+
+    if sample_rate > 0 && total_samples > 0 {
+        info.duration_ms = total_samples.saturating_mul(1000) / sample_rate;
+    }
+
+    info
+}
+
+/// Scans FLAC metadata block headers directly to return `(block_index, picture_data_bytes)`
+/// for every `PICTURE` block without dumping multi-megabyte image payloads through `metaflac --list`.
+fn scan_flac_picture_blocks(path: &Path) -> Result<Vec<(usize, usize)>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("failed opening FLAC file {}", path.display()))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .with_context(|| format!("failed reading FLAC header {}", path.display()))?;
+
+    // Skip an optional prepended ID3v2 tag before the `fLaC` stream marker
+    if &magic[..3] == b"ID3" {
+        let mut rest = [0u8; 6];
+        file.read_exact(&mut rest)
+            .with_context(|| format!("failed reading ID3v2 header in {}", path.display()))?;
+        let flags = rest[1];
+        let id3_len = (((rest[2] & 0x7F) as u64) << 21)
+            | (((rest[3] & 0x7F) as u64) << 14)
+            | (((rest[4] & 0x7F) as u64) << 7)
+            | ((rest[5] & 0x7F) as u64);
+        let footer_len = if flags & 0x10 != 0 { 10 } else { 0 };
+        file.seek(SeekFrom::Current((id3_len + footer_len) as i64))?;
+        file.read_exact(&mut magic).with_context(|| {
+            format!("failed reading FLAC marker after ID3v2 {}", path.display())
+        })?;
+    }
+
+    if &magic != b"fLaC" {
+        return Ok(Vec::new());
+    }
+
+    let mut pictures = Vec::new();
+    let mut block_idx = 0usize;
+    loop {
+        let mut hdr = [0u8; 4];
+        if file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let is_last = (hdr[0] & 0x80) != 0;
+        let block_type = hdr[0] & 0x7F;
+        let block_len = ((hdr[1] as u64) << 16) | ((hdr[2] as u64) << 8) | (hdr[3] as u64);
+        let block_start = file.stream_position()?;
+
+        if block_type == 6 && block_len >= 32 {
+            // PICTURE block layout: type(4) + mime_len(4) + mime + desc_len(4) + desc + dims(16) + data_len(4)
+            let read_u32 = |f: &mut std::fs::File| -> std::io::Result<u32> {
+                let mut b = [0u8; 4];
+                f.read_exact(&mut b)?;
+                Ok(u32::from_be_bytes(b))
+            };
+            let parsed = (|| -> std::io::Result<Option<usize>> {
+                let _pic_type = read_u32(&mut file)?;
+                let mime_len = read_u32(&mut file)? as u64;
+                if 8 + mime_len + 4 > block_len {
+                    return Ok(None);
+                }
+                file.seek(SeekFrom::Current(mime_len as i64))?;
+                let desc_len = read_u32(&mut file)? as u64;
+                if 12 + mime_len + desc_len + 20 > block_len {
+                    return Ok(None);
+                }
+                file.seek(SeekFrom::Current((desc_len + 16) as i64))?;
+                let data_len = read_u32(&mut file)? as usize;
+                Ok(Some(data_len))
+            })();
+            if let Ok(Some(data_len)) = parsed {
+                pictures.push((block_idx, data_len));
+            }
+        }
+
+        if is_last {
+            break;
+        }
+        file.seek(SeekFrom::Start(block_start + block_len))?;
+        block_idx += 1;
+    }
+
+    Ok(pictures)
+}
+
+pub async fn read_flac_info(path: &Path) -> Result<ExistingFlacInfo> {
+    let output = Command::new("metaflac")
+        .args([
+            "--no-utf8-convert",
+            "--list",
+            "--block-type=STREAMINFO,VORBIS_COMMENT",
+            "--",
+        ])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("failed to execute metaflac --list")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "metaflac --list failed for {} ({}): {}",
+            path.display(),
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut info = parse_metaflac_list_output(&text);
+    let pictures = scan_flac_picture_blocks(path)?;
+    info.picture_bytes = pictures.into_iter().map(|(_, len)| len).max();
+    Ok(info)
+}
+
+pub async fn retag_flac_in_place(
+    path: &Path,
+    tags_to_set: &[(String, String)],
+    cover_bytes: Option<&[u8]>,
+    replace_cover: bool,
+    add_replay_gain: bool,
+) -> Result<()> {
+    let cleaned_tags: Vec<(String, String)> = tags_to_set
+        .iter()
+        .filter_map(|(key, value)| {
+            let upper = key.trim().to_ascii_uppercase();
+            if upper.is_empty() {
+                return None;
+            }
+            let clean = if matches!(upper.as_str(), "LYRICS" | "UNSYNCEDLYRICS") {
+                sanitize_multiline_tag_value(value)
+            } else {
+                sanitize_tag_value(value)
+            };
+            (!clean.is_empty()).then_some((upper, clean))
+        })
+        .collect();
+
+    let mut args: Vec<String> = Vec::new();
+    let mut removed_keys: HashSet<String> = HashSet::new();
+
+    for (upper, _) in &cleaned_tags {
+        if removed_keys.insert(upper.clone()) {
+            args.push(format!("--remove-tag={upper}"));
+        }
+    }
+
+    for (upper, clean) in &cleaned_tags {
+        args.push(format!("--set-tag={upper}={clean}"));
+    }
+
+    let mut cover_tmp_path: Option<PathBuf> = None;
+    if let Some(bytes) = cover_bytes
+        && let Some(ext @ ("jpg" | "png")) = detect_image_extension(bytes)
+    {
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let cover_path =
+            std::env::temp_dir().join(format!("pipewire-recorder-retag-cover-{unique}.{ext}"));
+        tokio::fs::write(&cover_path, bytes)
+            .await
+            .with_context(|| format!("failed writing temp cover {}", cover_path.display()))?;
+        args.push(format!("--import-picture-from={}", cover_path.display()));
+        cover_tmp_path = Some(cover_path);
+    }
+
+    if !args.is_empty() {
+        let meta_out = Command::new("metaflac")
+            .arg("--no-utf8-convert")
+            .args(&args)
+            .arg("--")
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await;
+
+        if let Some(ref cp) = cover_tmp_path {
+            let _ = tokio::fs::remove_file(cp).await;
+        }
+
+        let meta_out = meta_out.context("failed to execute metaflac for in-place re-tagging")?;
+        if !meta_out.status.success() {
+            let stderr = String::from_utf8_lossy(&meta_out.stderr);
+            anyhow::bail!(
+                "metaflac re-tag failed for {} ({}): {}",
+                path.display(),
+                meta_out.status,
+                stderr.trim()
+            );
+        }
+    }
+
+    // Remove superseded PICTURE blocks only AFTER importing the new cover succeeded,
+    // using a separate major operation so metaflac does not reject mixed operations
+    // and existing artwork is never lost if importing the new cover fails.
+    if replace_cover && cover_tmp_path.is_some() {
+        let picture_blocks = scan_flac_picture_blocks(path)?;
+        if picture_blocks.len() > 1 {
+            let old_numbers: Vec<String> = picture_blocks[..picture_blocks.len() - 1]
+                .iter()
+                .map(|(idx, _)| idx.to_string())
+                .collect();
+            let rm_out = Command::new("metaflac")
+                .arg("--remove")
+                .arg(format!("--block-number={}", old_numbers.join(",")))
+                .arg("--")
+                .arg(path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .await
+                .context("failed to execute metaflac --remove for replaced cover")?;
+            if !rm_out.status.success() {
+                let stderr = String::from_utf8_lossy(&rm_out.stderr);
+                anyhow::bail!(
+                    "metaflac failed removing previous cover for {} ({}): {}",
+                    path.display(),
+                    rm_out.status,
+                    stderr.trim()
+                );
+            }
+        }
+    }
+
+    if add_replay_gain {
+        let rg_out = Command::new("metaflac")
+            .arg("--add-replay-gain")
+            .arg("--")
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .context("failed to execute metaflac --add-replay-gain")?;
+        if !rg_out.status.success() {
+            let stderr = String::from_utf8_lossy(&rg_out.stderr);
+            anyhow::bail!(
+                "metaflac --add-replay-gain failed for {} ({}): {}",
+                path.display(),
+                rg_out.status,
+                stderr.trim()
             );
         }
     }
@@ -1101,9 +1603,33 @@ mod tests {
             url: Some("https://example.org/track/test123".to_string()),
         };
 
-        encode_and_tag_audio(&samples, &meta, &cfg, &output, Some(&fetched))
-            .await
-            .unwrap();
+        let enriched = EnrichedMetadata {
+            date: Some("1999-01-01".to_string()), // should NOT overwrite MPRIS date 2025-01-01
+            original_date: Some("2024-12-01".to_string()),
+            genres: vec!["Pop".to_string()], // should NOT overwrite MPRIS genre Electronic
+            track_total: Some(10),
+            disc_total: Some(1),
+            isrc: Some("USRC17607839".to_string()),
+            label: Some("Test Label".to_string()),
+            bpm: Some(124), // should NOT overwrite MPRIS BPM 128
+            musicbrainz_track_id: Some("mb-track-1".to_string()),
+            musicbrainz_album_id: Some("mb-album-1".to_string()),
+            musicbrainz_artist_id: Some("mb-artist-1".to_string()),
+            synced_lyrics: Some("[00:00.00] Hello\n[00:01.00] World".to_string()),
+            plain_lyrics: Some("Hello\nWorld".to_string()),
+            ..Default::default()
+        };
+
+        encode_and_tag_audio(
+            &samples,
+            &meta,
+            &cfg,
+            &output,
+            Some(&fetched),
+            Some(&enriched),
+        )
+        .await
+        .unwrap();
 
         assert!(output.exists());
 
@@ -1119,17 +1645,58 @@ mod tests {
         assert!(list_text.contains("ALBUM=Test Album"));
         assert!(list_text.contains("ALBUMARTIST=Test Artist"));
         assert!(list_text.contains("TRACKNUMBER=1"));
+        assert!(list_text.contains("DATE=2025-01-01"));
+        assert!(list_text.contains("ORIGINALDATE=2024-12-01"));
         assert!(list_text.contains("GENRE=Electronic"));
+        assert!(!list_text.contains("GENRE=Pop"));
         assert!(list_text.contains("COMPOSER=Test Composer"));
         assert!(list_text.contains("LYRICIST=Test Lyricist"));
         assert!(list_text.contains("LYRICS=Line 1\nLine 2"));
         assert!(list_text.contains("BPM=128"));
+        assert!(!list_text.contains("BPM=124"));
         assert!(list_text.contains("COMMENT=Test Comment"));
         assert!(list_text.contains("SOURCE_URL=https://example.org/track/test123"));
+        assert!(list_text.contains("TRACKTOTAL=10"));
+        assert!(list_text.contains("ISRC=USRC17607839"));
+        assert!(list_text.contains("LABEL=Test Label"));
+        assert!(list_text.contains("MUSICBRAINZ_TRACKID=mb-track-1"));
         assert!(list_text.contains("SPOTIFY_TRACK_ID=/com/spotify/track/test123"));
         assert!(list_text.contains("REPLAYGAIN_TRACK_GAIN="));
         assert!(list_text.contains("REPLAYGAIN_TRACK_PEAK="));
         assert!(list_text.contains("type: 6 (PICTURE)"));
+
+        // Verify enriched fallback populates missing MPRIS fields including synced + plain lyrics
+        let fallback_output = dir.path().join("Artist/Album/02 - Fallback.flac");
+        let sparse_meta = TrackMetadata {
+            track_id: "/com/spotify/track/sparse".to_string(),
+            title: "Sparse Track".to_string(),
+            artists: vec!["Test Artist".to_string()],
+            album: "Test Album".to_string(),
+            length_us: 200_000,
+            ..Default::default()
+        };
+        encode_and_tag_audio(
+            &samples,
+            &sparse_meta,
+            &cfg,
+            &fallback_output,
+            None,
+            Some(&enriched),
+        )
+        .await
+        .unwrap();
+        let fallback_inspect = std::process::Command::new("metaflac")
+            .arg("--list")
+            .arg(&fallback_output)
+            .output()
+            .unwrap();
+        assert!(fallback_inspect.status.success());
+        let fallback_text = String::from_utf8_lossy(&fallback_inspect.stdout);
+        assert!(fallback_text.contains("DATE=1999-01-01"));
+        assert!(fallback_text.contains("GENRE=Pop"));
+        assert!(fallback_text.contains("BPM=124"));
+        assert!(fallback_text.contains("LYRICS=[00:00.00] Hello\n[00:01.00] World"));
+        assert!(fallback_text.contains("UNSYNCEDLYRICS=Hello\nWorld"));
     }
 
     #[tokio::test]
@@ -1154,7 +1721,7 @@ mod tests {
             ..Default::default()
         };
 
-        encode_and_tag_audio(&samples, &meta, &cfg, &output, None)
+        encode_and_tag_audio(&samples, &meta, &cfg, &output, None, None)
             .await
             .unwrap();
         let bytes = std::fs::read(&output).unwrap();
@@ -1164,6 +1731,83 @@ mod tests {
         assert_eq!(&bytes[8..12], b"WAVE");
         assert!(bytes.windows(9).any(|w| w == b"Wave Song"));
         assert!(bytes.windows(11).any(|w| w == b"Wave Artist"));
+
+        // Verify WAV uses enriched fallbacks even when MPRIS genres contain only whitespace
+        let enriched_out = dir.path().join("Artist/Album/02 - Enriched.wav");
+        let sparse_meta = TrackMetadata {
+            track_id: "/track/wav2".to_string(),
+            title: "Enriched Wave".to_string(),
+            artists: vec!["Wave Artist".to_string()],
+            album: "Wave Album".to_string(),
+            genres: vec!["   ".to_string()],
+            length_us: 100_000,
+            ..Default::default()
+        };
+        let enriched = EnrichedMetadata {
+            date: Some("2001-03-12".to_string()),
+            genres: vec!["French House".to_string()],
+            track_number: Some(7),
+            ..Default::default()
+        };
+        encode_and_tag_audio(
+            &samples,
+            &sparse_meta,
+            &cfg,
+            &enriched_out,
+            None,
+            Some(&enriched),
+        )
+        .await
+        .unwrap();
+        let enriched_bytes = std::fs::read(&enriched_out).unwrap();
+        assert!(enriched_bytes.windows(12).any(|w| w == b"French House"));
+        assert!(enriched_bytes.windows(10).any(|w| w == b"2001-03-12"));
+    }
+
+    #[test]
+    fn ffmpeg_tags_respect_mpris_priority_and_apply_enriched_fallbacks() {
+        let enriched = EnrichedMetadata {
+            date: Some("2001-03-12".to_string()),
+            original_date: Some("2001-02-26".to_string()),
+            genres: vec!["Electronic".to_string()],
+            track_number: Some(3),
+            track_total: Some(14),
+            disc_number: Some(1),
+            disc_total: Some(2),
+            isrc: Some("GBDUW0000059".to_string()),
+            label: Some("Virgin".to_string()),
+            bpm: Some(125),
+            musicbrainz_track_id: Some("mb-track-1".to_string()),
+            synced_lyrics: Some("[00:01.00] Hello".to_string()),
+            plain_lyrics: Some("Hello".to_string()),
+            ..Default::default()
+        };
+        let sparse = TrackMetadata {
+            track_id: "/com/spotify/track/abc".to_string(),
+            title: "Digital Love".to_string(),
+            artists: vec!["Daft Punk".to_string()],
+            album: "Discovery".to_string(),
+            ..Default::default()
+        };
+        let tags = collect_ffmpeg_tags(&sparse, Some(&enriched));
+        assert!(tags.contains(&("date", "2001-03-12".to_string())));
+        assert!(tags.contains(&("genre", "Electronic".to_string())));
+        assert!(tags.contains(&("track", "3".to_string())));
+        assert!(tags.contains(&("TRACKTOTAL", "14".to_string())));
+        assert!(tags.contains(&("DISCTOTAL", "2".to_string())));
+        assert!(tags.contains(&("ISRC", "GBDUW0000059".to_string())));
+        assert!(tags.contains(&("bpm", "125".to_string())));
+        assert!(tags.contains(&("lyrics", "[00:01.00] Hello".to_string())));
+        assert!(tags.contains(&("UNSYNCEDLYRICS", "Hello".to_string())));
+
+        let mut with_mpris = sparse;
+        with_mpris.content_created = Some("2025-01-01".to_string());
+        with_mpris.genres = vec!["House".to_string()];
+        let tags_mpris = collect_ffmpeg_tags(&with_mpris, Some(&enriched));
+        assert!(tags_mpris.contains(&("date", "2025-01-01".to_string())));
+        assert!(!tags_mpris.contains(&("date", "2001-03-12".to_string())));
+        assert!(tags_mpris.contains(&("genre", "House".to_string())));
+        assert!(!tags_mpris.contains(&("genre", "Electronic".to_string())));
     }
 
     #[cfg(unix)]
@@ -1203,6 +1847,7 @@ mod tests {
 
         let mp3_args = build_ffmpeg_args(
             &meta,
+            None,
             &cfg,
             Path::new("/tmp/out.mp3"),
             Some(Path::new("/tmp/cover.png")),
@@ -1217,6 +1862,7 @@ mod tests {
         cfg.audio.bitrate_kbps = 1024;
         let opus_args = build_ffmpeg_args(
             &meta,
+            None,
             &cfg,
             Path::new("/tmp/out.opus"),
             None,
@@ -1227,7 +1873,7 @@ mod tests {
         assert!(opus_args.contains(&"ffmetadata".to_string()));
         assert!(opus_args.contains(&"-map_metadata:s:a:0".to_string()));
 
-        let ffmeta = build_ffmetadata_content(&meta, Some((TINY_PNG, "png")));
+        let ffmeta = build_ffmetadata_content(&meta, None, Some((TINY_PNG, "png")));
         assert!(ffmeta.contains("title=Song\n"));
         assert!(ffmeta.contains("METADATA_BLOCK_PICTURE="));
 
@@ -1235,6 +1881,7 @@ mod tests {
         cfg.audio.bitrate_kbps = 32;
         let ogg_args = build_ffmpeg_args(
             &meta,
+            None,
             &cfg,
             Path::new("/tmp/out.ogg"),
             None,
@@ -1294,7 +1941,7 @@ mod tests {
             } else {
                 TINY_PNG
             };
-            encode_and_tag_audio(&samples, &meta, &cfg, &out, Some(cover))
+            encode_and_tag_audio(&samples, &meta, &cfg, &out, Some(cover), None)
                 .await
                 .unwrap();
             let file_meta = std::fs::metadata(&out).unwrap();

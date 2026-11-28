@@ -75,6 +75,16 @@ audio:
   silence_threshold_db: -60.0
   max_trim_ms: 1500
   idle_timeout_secs: 15
+
+# Optional external metadata enrichment (disabled by default; toggle with `pipewire-recorder enrichment on|off|toggle`)
+enrichment:
+  enabled: false
+  musicbrainz: true
+  lrclib: true
+  deezer_itunes: false
+  prefer_high_res_cover: true
+  write_lrc_sidecar: false
+  timeout_secs: 10
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +154,7 @@ pub struct Config {
     pub stream: StreamConfig,
     pub completeness: CompletenessConfig,
     pub audio: AudioConfig,
+    pub enrichment: EnrichmentConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -196,6 +207,32 @@ pub struct AudioConfig {
     pub idle_timeout_secs: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EnrichmentConfig {
+    pub enabled: bool,
+    pub musicbrainz: bool,
+    pub lrclib: bool,
+    pub deezer_itunes: bool,
+    pub prefer_high_res_cover: bool,
+    pub write_lrc_sidecar: bool,
+    pub timeout_secs: u64,
+}
+
+impl Default for EnrichmentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            musicbrainz: true,
+            lrclib: true,
+            deezer_itunes: false,
+            prefer_high_res_cover: true,
+            write_lrc_sidecar: false,
+            timeout_secs: 10,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -205,6 +242,7 @@ impl Default for Config {
             stream: StreamConfig::default(),
             completeness: CompletenessConfig::default(),
             audio: AudioConfig::default(),
+            enrichment: EnrichmentConfig::default(),
         }
     }
 }
@@ -375,24 +413,41 @@ impl Config {
         Ok(())
     }
 
+    fn update_on_disk<T>(path: &Path, f: impl FnOnce(&mut Self) -> T) -> Result<T> {
+        let mut disk_cfg = if path.exists() {
+            Self::load_from_path(path)?
+        } else {
+            Self::default()
+        };
+        let out = f(&mut disk_cfg);
+        disk_cfg.save(path)?;
+        Ok(out)
+    }
+
     /// Persist only audio format/bitrate to disk without overwriting other fields from in-memory overrides.
     pub fn persist_audio_format(
         path: &Path,
         new_format: Option<OutputFormat>,
         new_bitrate: Option<u32>,
     ) -> Result<AudioConfig> {
-        let mut disk_cfg = if path.exists() {
-            Self::load_from_path(path)?
-        } else {
-            Self::default()
-        };
-        if let Some(fmt) = new_format {
-            disk_cfg.audio.format = fmt;
-        }
-        let target_bitrate = new_bitrate.unwrap_or(disk_cfg.audio.bitrate_kbps);
-        disk_cfg.audio.bitrate_kbps = disk_cfg.audio.format.clamp_bitrate(target_bitrate);
-        disk_cfg.save(path)?;
-        Ok(disk_cfg.audio)
+        Self::update_on_disk(path, |disk_cfg| {
+            if let Some(fmt) = new_format {
+                disk_cfg.audio.format = fmt;
+            }
+            let target_bitrate = new_bitrate.unwrap_or(disk_cfg.audio.bitrate_kbps);
+            disk_cfg.audio.bitrate_kbps = disk_cfg.audio.format.clamp_bitrate(target_bitrate);
+            disk_cfg.audio.clone()
+        })
+    }
+
+    /// Persist only `enrichment.enabled` to disk (`None` toggles the on-disk value)
+    /// without overwriting other fields from CLI or runtime overrides.
+    pub fn persist_enrichment_enabled(path: &Path, enabled: Option<bool>) -> Result<bool> {
+        Self::update_on_disk(path, |disk_cfg| {
+            let next = enabled.unwrap_or(!disk_cfg.enrichment.enabled);
+            disk_cfg.enrichment.enabled = next;
+            next
+        })
     }
 
     pub fn resolved_output_dir(&self) -> PathBuf {
@@ -438,6 +493,10 @@ mod tests {
         assert!(!cfg.audio.trim_silence);
         assert!(cfg.audio.add_replay_gain);
         assert!(cfg.stream.enforce_unity_volume);
+        assert!(!cfg.enrichment.enabled);
+        assert!(cfg.enrichment.musicbrainz);
+        assert!(cfg.enrichment.lrclib);
+        assert!(!cfg.enrichment.deezer_itunes);
         assert!(!cfg.stream.virtual_sink.enabled);
         assert!(cfg.stream.virtual_sink.auto_route);
         assert_eq!(
@@ -491,6 +550,10 @@ mod tests {
         assert_eq!(cfg.stream.pipewire_target, "spotify");
         assert!(!cfg.audio.trim_silence);
         assert!(cfg.stream.enforce_unity_volume);
+        assert!(!cfg.enrichment.enabled);
+        assert!(cfg.enrichment.musicbrainz);
+        assert!(cfg.enrichment.lrclib);
+        assert!(!cfg.enrichment.deezer_itunes);
     }
 
     #[test]
@@ -538,6 +601,27 @@ mod tests {
             expand_path_with_home("/var/music", Some(home)),
             PathBuf::from("/var/music")
         );
+    }
+
+    #[test]
+    fn saves_and_reloads_enrichment_toggle_in_yaml_and_json() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let yaml_path = dir.path().join("config.yaml");
+        let mut cfg = Config::default();
+        assert!(!cfg.enrichment.enabled);
+        cfg.enrichment.enabled = true;
+        cfg.enrichment.deezer_itunes = true;
+        cfg.save(&yaml_path).unwrap();
+        let reloaded_yaml = Config::load_from_path(&yaml_path).unwrap();
+        assert!(reloaded_yaml.enrichment.enabled);
+        assert!(reloaded_yaml.enrichment.deezer_itunes);
+
+        let json_path = dir.path().join("config.json");
+        cfg.enrichment.enabled = false;
+        cfg.save(&json_path).unwrap();
+        let reloaded_json = Config::load_from_path(&json_path).unwrap();
+        assert!(!reloaded_json.enrichment.enabled);
     }
 
     #[test]
@@ -604,5 +688,26 @@ mod tests {
             Config::persist_audio_format(&path, Some(OutputFormat::Ogg), None).unwrap();
         assert_eq!(ogg_clamped.format, OutputFormat::Ogg);
         assert_eq!(ogg_clamped.bitrate_kbps, 48);
+    }
+
+    #[test]
+    fn persist_enrichment_enabled_preserves_other_disk_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let on_disk = Config {
+            output_dir: "/kept/music".to_string(),
+            ..Default::default()
+        };
+        on_disk.save(&path).unwrap();
+
+        assert!(Config::persist_enrichment_enabled(&path, None).unwrap());
+        let after_toggle = Config::load_from_path(&path).unwrap();
+        assert!(after_toggle.enrichment.enabled);
+        assert_eq!(after_toggle.output_dir, "/kept/music");
+
+        assert!(!Config::persist_enrichment_enabled(&path, Some(false)).unwrap());
+        let after_off = Config::load_from_path(&path).unwrap();
+        assert!(!after_off.enrichment.enabled);
+        assert_eq!(after_off.output_dir, "/kept/music");
     }
 }

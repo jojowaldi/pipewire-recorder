@@ -25,6 +25,9 @@ pub enum IpcCommand {
     SetEnforceUnityVolume {
         enabled: bool,
     },
+    SetEnrichment {
+        enabled: bool,
+    },
     SetOutputFormat {
         format: OutputFormat,
         #[serde(default)]
@@ -229,6 +232,7 @@ pub enum IpcEvent {
         mpris_player: String,
         pipewire_target: String,
         enforce_unity_volume: bool,
+        enrichment_enabled: bool,
         player: Option<IpcPlayerState>,
         pw_node: Option<IpcNodeState>,
         virtual_sink: IpcVirtualSinkState,
@@ -354,6 +358,10 @@ mod tests {
 
         let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"verify_index"}"#).expect("verify");
         assert_eq!(cmd, IpcCommand::VerifyIndex);
+
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_enrichment","enabled":true}"#).expect("enrichment");
+        assert_eq!(cmd, IpcCommand::SetEnrichment { enabled: true });
 
         let cmd: IpcCommand = serde_json::from_str(
             r#"{"cmd":"set_output_format","format":"opus","bitrate_kbps":192}"#,

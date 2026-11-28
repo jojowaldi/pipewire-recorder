@@ -70,3 +70,13 @@ audio:
   silence_threshold_db: -60.0
   max_trim_ms: 1500
   idle_timeout_secs: 15
+
+# Optional external metadata enrichment (disabled by default; toggle with `pipewire-recorder enrichment on|off|toggle`)
+enrichment:
+  enabled: false
+  musicbrainz: true
+  lrclib: true
+  deezer_itunes: false
+  prefer_high_res_cover: true
+  write_lrc_sidecar: false
+  timeout_secs: 10
