@@ -436,6 +436,20 @@ pub async fn query_player_snapshot(conn: &Connection, bus_name: &str) -> Result<
     })
 }
 
+/// Pause the player; used before the capture sink goes away so playback does not jump to the
+/// default output at full volume.
+pub async fn pause_player(conn: &Connection, bus_name: &str) -> Result<()> {
+    conn.call_method(
+        Some(bus_name),
+        MPRIS_PATH,
+        Some(MPRIS_PLAYER_IFACE),
+        "Pause",
+        &(),
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn set_mpris_volume(conn: &Connection, bus_name: &str, volume: f64) -> Result<()> {
     let dest = BusName::try_from(bus_name.to_string())?;
     let props = zbus::fdo::PropertiesProxy::builder(conn)

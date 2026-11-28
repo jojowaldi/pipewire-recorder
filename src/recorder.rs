@@ -19,7 +19,7 @@ use crate::ipc::{
 };
 use crate::mpris::{
     PlaybackStatus, PlayerSnapshot, TrackMetadata, find_active_player_bus, list_mpris_players,
-    query_player_snapshot, resolve_name_owner, set_mpris_volume,
+    pause_player, query_player_snapshot, resolve_name_owner, set_mpris_volume,
 };
 use crate::pipewire::{
     PipeWireNode, PipeWireSink, PwLoopbackProcess, PwRecorderProcess, PwStreamEvent,
@@ -380,6 +380,8 @@ async fn run_daemon_inner(
 
     if config.stream.virtual_sink.enabled {
         ensure_virtual_sink_running(
+            &conn,
+            active_bus.as_deref(),
             &config,
             &mut active_loopback,
             &mut active_virtual_sink,
@@ -446,12 +448,16 @@ async fn run_daemon_inner(
         let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]
         {
-            if let Ok(mut term) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
+            use tokio::signal::unix::{SignalKind, signal};
+            // SIGHUP too: pw-loopback has its own process group, so a closed terminal would orphan it
+            if let (Ok(mut term), Ok(mut hup)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::hangup()),
+            ) {
                 tokio::select! {
                     _ = ctrl_c => {}
                     _ = term.recv() => {}
+                    _ = hup.recv() => {}
                 }
                 return;
             }
@@ -466,6 +472,7 @@ async fn run_daemon_inner(
         tokio::select! {
             _ = &mut shutdown => {
                 info!("Received shutdown signal; stopping recorder");
+                pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
                 if let Some((pw, _)) = active_pw.take() {
                     pw.stop().await;
                 }
@@ -503,6 +510,7 @@ async fn run_daemon_inner(
                 match ipc_cmd {
                     IpcCommand::Shutdown => {
                         info!("Received IPC shutdown command; stopping recorder");
+                        pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
                         if let Some((pw, _)) = active_pw.take() {
                             pw.stop().await;
                         }
@@ -574,6 +582,8 @@ async fn run_daemon_inner(
                         info!(enabled, "Updated virtual sink setting via IPC");
                         if enabled {
                             ensure_virtual_sink_running(
+                                &conn,
+                                active_bus.as_deref(),
                                 &config,
                                 &mut active_loopback,
                                 &mut active_virtual_sink,
@@ -593,6 +603,7 @@ async fn run_daemon_inner(
                                 current_pw_node = Some(node);
                             }
                         } else {
+                            pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
                             if let Some((node_id, _)) = routed_stream.take()
                                 && let Err(err) = clear_stream_route(node_id).await
                             {
@@ -671,6 +682,7 @@ async fn run_daemon_inner(
                             )
                             .await;
                         }
+                        pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
                         if let Some((node_id, _)) = routed_stream.take() {
                             let _ = clear_stream_route(node_id).await;
                         }
@@ -1055,6 +1067,8 @@ async fn run_daemon_inner(
                 // Keep virtual capture sink + playback loopback alive when enabled
                 if config.stream.virtual_sink.enabled {
                     ensure_virtual_sink_running(
+                        &conn,
+                        active_bus.as_deref(),
                         &config,
                         &mut active_loopback,
                         &mut active_virtual_sink,
@@ -1190,7 +1204,25 @@ async fn run_daemon_inner(
     Ok(())
 }
 
+/// Playback leaves the capture sink right after this. The stream is held at 100% for recording,
+/// so pause first instead of letting it jump to the default output at full volume.
+async fn pause_if_routed(conn: &Connection, bus: Option<&str>, routed: bool) {
+    let (true, Some(bus)) = (routed, bus) else {
+        return;
+    };
+    // a hung player must not stall shutdown
+    match tokio::time::timeout(Duration::from_millis(500), pause_player(conn, bus)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            debug!(error = %err, "Player did not pause before leaving the capture sink")
+        }
+        Err(_) => debug!("Player did not answer the pause within 500 ms"),
+    }
+}
+
 async fn ensure_virtual_sink_running(
+    conn: &Connection,
+    active_bus: Option<&str>,
     config: &Config,
     active_loopback: &mut Option<PwLoopbackProcess>,
     active_virtual_sink: &mut Option<PipeWireSink>,
@@ -1219,6 +1251,8 @@ async fn ensure_virtual_sink_running(
             sink_name = %old_lb.sink_name,
             "pw-loopback virtual sink exited unexpectedly; respawning"
         );
+        // the sink is already gone; pause before the player plays on at 100% until the reroute
+        pause_if_routed(conn, active_bus, routed_stream.is_some()).await;
         old_lb.stop().await;
     }
     *active_virtual_sink = None;

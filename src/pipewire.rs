@@ -509,6 +509,8 @@ impl PwLoopbackProcess {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
+            // own process group, so Ctrl+C does not take the sink down before the recorder pauses the player
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .context("failed to spawn pw-loopback")?;
