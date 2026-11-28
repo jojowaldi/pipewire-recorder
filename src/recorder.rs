@@ -448,12 +448,16 @@ async fn run_daemon_inner(
         let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]
         {
-            if let Ok(mut term) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
+            use tokio::signal::unix::{SignalKind, signal};
+            // SIGHUP too: pw-loopback has its own process group, so a closed terminal would orphan it
+            if let (Ok(mut term), Ok(mut hup)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::hangup()),
+            ) {
                 tokio::select! {
                     _ = ctrl_c => {}
                     _ = term.recv() => {}
+                    _ = hup.recv() => {}
                 }
                 return;
             }
@@ -1247,9 +1251,9 @@ async fn ensure_virtual_sink_running(
             sink_name = %old_lb.sink_name,
             "pw-loopback virtual sink exited unexpectedly; respawning"
         );
-        old_lb.stop().await;
         // the sink is already gone; pause before the player plays on at 100% until the reroute
         pause_if_routed(conn, active_bus, routed_stream.is_some()).await;
+        old_lb.stop().await;
     }
     *active_virtual_sink = None;
     *routed_stream = None;
