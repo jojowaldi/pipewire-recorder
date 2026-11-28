@@ -11,13 +11,14 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::config::{Config, ConfigFormat};
+use crate::config::{Config, ConfigFormat, OutputFormat};
 use crate::index::RecordedIndex;
 use crate::mpris::{find_active_player_bus, list_mpris_players, query_player_snapshot};
 use crate::pipewire::{
     CAPTURE_SINK_ROLE, find_matching_node, find_sink_by_name, list_audio_output_streams,
     list_audio_sinks, list_loopback_playback_nodes,
 };
+use crate::tagger::check_format_requirements;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -50,6 +51,10 @@ struct Cli {
     #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
     enforce_unity_volume: Option<bool>,
 
+    /// Override audio output format for this invocation (flac, mp3, opus, ogg, m4a, wav)
+    #[arg(long, global = true, value_enum)]
+    format: Option<CliOutputFormat>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -58,6 +63,29 @@ struct Cli {
 enum CliConfigFormat {
     Yaml,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliOutputFormat {
+    Flac,
+    Mp3,
+    Opus,
+    Ogg,
+    M4a,
+    Wav,
+}
+
+impl From<CliOutputFormat> for OutputFormat {
+    fn from(value: CliOutputFormat) -> Self {
+        match value {
+            CliOutputFormat::Flac => Self::Flac,
+            CliOutputFormat::Mp3 => Self::Mp3,
+            CliOutputFormat::Opus => Self::Opus,
+            CliOutputFormat::Ogg => Self::Ogg,
+            CliOutputFormat::M4a => Self::M4a,
+            CliOutputFormat::Wav => Self::Wav,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -70,6 +98,15 @@ enum Commands {
         /// Start with recording paused (can be enabled later via IPC)
         #[arg(long)]
         paused: bool,
+    },
+    /// Show or persist the audio output format (flac, mp3, opus, ogg, m4a, wav) in config
+    Format {
+        /// New output format to persist in the active config file (omit to print current setting)
+        #[arg(value_enum)]
+        format: Option<CliOutputFormat>,
+        /// Optional target bitrate in kbps for lossy formats (32-1024), persisted in config
+        #[arg(long)]
+        bitrate: Option<u32>,
     },
     /// List active MPRIS players and PipeWire Stream/Output/Audio nodes
     ListStreams,
@@ -162,20 +199,73 @@ async fn main() -> Result<()> {
     if let Some(unity) = cli.enforce_unity_volume {
         cfg.stream.enforce_unity_volume = unity;
     }
+    if let Some(fmt) = cli.format {
+        cfg.audio.format = fmt.into();
+    }
 
     match cli.command.unwrap_or(Commands::Run {
         ipc: false,
         paused: false,
     }) {
         Commands::Run { ipc: true, paused } => {
+            check_format_requirements(cfg.audio.format)?;
             recorder::run_daemon_ipc(cfg, cfg_path, !paused).await
         }
-        Commands::Run { ipc: false, .. } => recorder::run_daemon(cfg, cfg_path).await,
+        Commands::Run { ipc: false, .. } => {
+            check_format_requirements(cfg.audio.format)?;
+            recorder::run_daemon(cfg, cfg_path).await
+        }
+        Commands::Format { format, bitrate } => {
+            cmd_format(&mut cfg, &cfg_path, format.map(Into::into), bitrate)
+        }
         Commands::ListStreams | Commands::InitConfig { .. } => unreachable!(),
         Commands::Status => cmd_status(&cfg, &cfg_path).await,
         Commands::List => cmd_list(&cfg),
         Commands::VerifyIndex => cmd_verify_index(&cfg),
     }
+}
+
+fn cmd_format(
+    cfg: &mut Config,
+    cfg_path: &Path,
+    new_format: Option<OutputFormat>,
+    new_bitrate: Option<u32>,
+) -> Result<()> {
+    if new_format.is_none() && new_bitrate.is_none() {
+        println!("Output format : {}", cfg.audio.format);
+        match cfg.audio.format {
+            OutputFormat::Flac => {
+                println!("Compression   : level {}", cfg.audio.flac_compression_level);
+            }
+            OutputFormat::Wav => {
+                println!("Encoding      : PCM 16-bit LE (lossless)");
+            }
+            OutputFormat::Mp3 | OutputFormat::Opus | OutputFormat::Ogg | OutputFormat::M4a => {
+                println!("Bitrate       : {} kbps", cfg.audio.bitrate_kbps);
+            }
+        }
+        println!("Config path   : {}", cfg_path.display());
+        return Ok(());
+    }
+
+    if let Some(fmt) = new_format {
+        cfg.audio.format = fmt;
+    }
+    if let Some(br) = new_bitrate {
+        cfg.audio.bitrate_kbps = br.clamp(32, 1024);
+    }
+
+    cfg.save(cfg_path)?;
+    println!(
+        "Saved output format '{}' (bitrate: {} kbps) to {}",
+        cfg.audio.format,
+        cfg.audio.bitrate_kbps,
+        cfg_path.display()
+    );
+    if let Err(err) = check_format_requirements(cfg.audio.format) {
+        eprintln!("Warning: {err}");
+    }
+    Ok(())
 }
 
 async fn cmd_list_streams() -> Result<()> {
@@ -284,6 +374,17 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
     );
     println!("Target MPRIS player : {}", cfg.stream.mpris_player);
     println!("Target PW stream    : {}", cfg.stream.pipewire_target);
+    match cfg.audio.format {
+        OutputFormat::Flac => println!(
+            "Output format       : flac (compression level {})",
+            cfg.audio.flac_compression_level
+        ),
+        OutputFormat::Wav => println!("Output format       : wav (PCM 16-bit lossless)"),
+        fmt => println!(
+            "Output format       : {} ({} kbps)",
+            fmt, cfg.audio.bitrate_kbps
+        ),
+    }
     println!("Trim silence        : {}", cfg.audio.trim_silence);
     println!("Enforce 100% volume : {}", cfg.stream.enforce_unity_volume);
     if cfg.stream.virtual_sink.enabled {

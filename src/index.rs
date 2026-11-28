@@ -177,13 +177,15 @@ pub fn render_track_path(config: &Config, meta: &TrackMetadata) -> PathBuf {
         }
     }
 
+    let ext = config.audio.format.extension();
     rendered = rendered
         .replace("{artist}", &artist)
         .replace("{album_artist}", &album_artist)
         .replace("{album}", &album)
         .replace("{disc_number}", &disc_number)
         .replace("{title}", &title)
-        .replace("{year}", &year);
+        .replace("{year}", &year)
+        .replace("{ext}", ext);
 
     let mut path = config.resolved_output_dir();
     for segment in rendered.split(['/', '\\']) {
@@ -194,8 +196,17 @@ pub fn render_track_path(config: &Config, meta: &TrackMetadata) -> PathBuf {
         path.push(clean_seg);
     }
 
-    if path.extension().is_none() {
-        path.set_extension("flac");
+    match path.extension().and_then(|e| e.to_str()) {
+        None => {
+            path.set_extension(ext);
+        }
+        Some(existing)
+            if existing.eq_ignore_ascii_case("flac")
+                && config.audio.format != crate::config::OutputFormat::Flac =>
+        {
+            path.set_extension(ext);
+        }
+        _ => {}
     }
 
     path
@@ -273,5 +284,36 @@ mod tests {
         // Delete the file from disk -> should no longer count as duplicate
         std::fs::remove_file(&target).unwrap();
         assert_eq!(index.find_duplicate(&cfg, &meta), None);
+    }
+
+    #[test]
+    fn renders_extension_dynamically_for_configured_output_format() {
+        let meta = sample_meta();
+
+        let mut cfg = Config {
+            output_dir: "/music/out".to_string(),
+            ..Default::default()
+        };
+        cfg.audio.format = crate::config::OutputFormat::Mp3;
+        assert_eq!(
+            render_track_path(&cfg, &meta),
+            PathBuf::from(
+                "/music/out/Pink Floyd/The Dark Side of the Moon/04 - Time_ Pink_Floyd_.mp3"
+            )
+        );
+
+        cfg.path_template = "{artist}/{title}.{ext}".to_string();
+        cfg.audio.format = crate::config::OutputFormat::Opus;
+        assert_eq!(
+            render_track_path(&cfg, &meta),
+            PathBuf::from("/music/out/Pink Floyd/Time_ Pink_Floyd_.opus")
+        );
+
+        cfg.path_template = "{artist}/{title}".to_string();
+        cfg.audio.format = crate::config::OutputFormat::Wav;
+        assert_eq!(
+            render_track_path(&cfg, &meta),
+            PathBuf::from("/music/out/Pink Floyd/Time_ Pink_Floyd_.wav")
+        );
     }
 }
