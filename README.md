@@ -7,9 +7,9 @@ Automatic background daemon for Linux / PipeWire that captures isolated audio st
 - **Isolated PipeWire capture**: Captures only the targeted application's `Stream/Output/Audio` node — no desktop notifications, voice chat, or browser audio mixed in.
 - **Optional virtual capture sink + playback loopback**: Lets you lower or mute the listening volume of Spotify (or your target player) independently in your desktop mixer while recording remains bit-exact at 100%.
 - **Gapless track transitions**: Keeps `pw-record` running across track boundaries and swaps the in-memory PCM buffer on the exact track change so song intros are never clipped.
-- **Strict completeness validation**: Saves only tracks that started near `0:00`, played through to full length without seeking/scrubbing or mid-track pauses (`allow_pause: false`), and stayed at unity volume. Advertisements are discarded automatically.
+- **Strict completeness validation**: Saves only tracks that started near `0:00`, played through to full length without seeking/scrubbing, playback speed changes (`Rate != 1.0`), or mid-track pauses (`allow_pause: false`), and stayed at unity volume. Advertisements are discarded automatically.
 - **Two-stage deduplication**: Checks both a persistent JSON index (`~/.local/share/pipewire-recorder/recorded_index.json`) and whether the target file still exists on disk. If you manually delete a file, playing the track again will re-record it.
-- **Lossless FLAC + tags + cover art**: Embeds Vorbis comments (`TITLE`, `ARTIST`, `ALBUM`, `ALBUMARTIST`, `TRACKNUMBER`, `DISCNUMBER`, `DATE`, `TRACK_ID`, `SPOTIFY_TRACK_ID`) and `COVER_FRONT` artwork (`METADATA_BLOCK_PICTURE`).
+- **Configurable output formats + tags + cover art + ReplayGain**: Defaults to lossless **FLAC**, with CLI-switchable & config-persisted support for `flac`, `mp3`, `opus`, `ogg`, `m4a`, and `wav` — embedding metadata tags (`TITLE`, `ARTIST`, `ALBUM`, `ALBUMARTIST` with artist fallback, `TRACKNUMBER`, `DISCNUMBER`, `DATE`, `GENRE`, `COMPOSER`, `LYRICIST`, `LYRICS`, `BPM`, `COMMENT`, `SOURCE_URL`, `TRACK_ID`, `SPOTIFY_TRACK_ID`), cover art (JPEG/PNG, WebP conversion via `ffmpeg`, and `data:` URIs), and optional bit-exact FLAC ReplayGain tags (`audio.add_replay_gain: true`).
 - **Optional external metadata enrichment (disabled by default)**: Toggleable via CLI (`pipewire-recorder enrichment on|off|toggle`) and persisted in `config.yaml`/`config.json`. Fetches missing release dates, genres, track/disc totals, ISRCs, labels, MusicBrainz IDs, synced/plain lyrics (`.lrc` sidecar optional), and high-resolution cover art asynchronously via MusicBrainz + Cover Art Archive, LRCLIB, and optional public Deezer/iTunes search APIs.
 - **YAML or JSON configuration**: Auto-generates defaults at `~/.config/pipewire-recorder/config.yaml` (also supports `config.json`).
 - **Multi-player support**: Preconfigured for Spotify, but configurable for any MPRIS2 player (Firefox, Chromium, VLC, Amberol, Cider, MPD, etc.).
@@ -23,8 +23,10 @@ Runtime tools expected in `PATH` (automatically bundled when installed via the N
 
 - **PipeWire**: `pw-record`, `pw-dump`, `pw-loopback`, `pw-metadata`, `pw-cli`
 - **WirePlumber**: `wpctl`
-- **FLAC**: `flac`, `metaflac`
+- **FLAC**: `flac`, `metaflac` (default format)
+- **Other output formats (`mp3`, `opus`, `ogg`, `m4a`)**: `ffmpeg`
 - **HTTP cover art**: `curl`
+- **WebP cover art (optional)**: `ffmpeg` (only needed to convert WebP artwork to PNG)
 
 ---
 
@@ -198,7 +200,7 @@ output_dir: "~/Music/Spotify"
 path_template: "{artist}/{album}/{track_number} - {title}.flac"
 ```
 
-Supported placeholders: `{artist}`, `{album}`, `{album_artist}`, `{track_number}`, `{disc_number}`, `{title}`, `{year}`.
+Supported placeholders: `{artist}`, `{album}`, `{album_artist}`, `{track_number}`, `{disc_number}`, `{title}`, `{year}`, `{ext}`. When using the default `.flac` template with another `audio.format`, the file extension is automatically adjusted.
 
 ---
 
@@ -208,6 +210,8 @@ Supported placeholders: `{artist}`, `{album}`, `{album_artist}`, `{track_number}
 pipewire-recorder run                  # Run the background recorder daemon (default)
 pipewire-recorder run --ipc            # Run with NDJSON IPC on stdout/stdin (logs go to stderr)
 pipewire-recorder run --ipc --paused   # Start in IPC mode with recording initially paused
+pipewire-recorder format               # Show active audio output format & bitrate/compression
+pipewire-recorder format mp3 --bitrate 320  # Persist audio output format (flac|mp3|opus|ogg|m4a|wav) in config
 pipewire-recorder enrichment status    # Show external metadata enrichment state (disabled by default)
 pipewire-recorder enrichment on        # Persistently enable external metadata enrichment in config
 pipewire-recorder enrichment off       # Persistently disable external metadata enrichment in config
@@ -229,6 +233,7 @@ pipewire-recorder verify-index         # Prune entries whose FLAC files no longe
 | `--pipewire-target <TARGET>` | Override `stream.pipewire_target` |
 | `--virtual-sink[=true\|false]` | Override `stream.virtual_sink.enabled` |
 | `--enforce-unity-volume[=true\|false]` | Override `stream.enforce_unity_volume` |
+| `--output-format <FMT>` | One-shot override for `audio.format` (`flac`, `mp3`, `opus`, `ogg`, `m4a`, `wav`) |
 | `--enrichment[=true\|false]` | One-shot override for `enrichment.enabled` |
 
 ---
@@ -251,6 +256,7 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 - `{"cmd":"set_enabled","enabled":true|false}` — Pause or resume recording without stopping the virtual sink.
 - `{"cmd":"set_virtual_sink","enabled":true|false}` — Toggle the virtual capture sink and auto-routing at runtime.
 - `{"cmd":"set_enforce_unity_volume","enabled":true|false}` — Toggle 100% unity volume enforcement at runtime.
+- `{"cmd":"set_output_format","format":"opus","bitrate_kbps":192}` — Switch and persist audio output format (`flac`, `mp3`, `opus`, `ogg`, `m4a`, `wav`) and optional bitrate.
 - `{"cmd":"set_enrichment","enabled":true|false}` — Toggle and persist external metadata enrichment (`enrichment.enabled`).
 - `{"cmd":"set_target","mpris_player":"spotify","pipewire_target":"spotify"}` — Switch target player and PipeWire stream live.
 - `{"cmd":"get_recent","limit":20}` — Request recent recorded entries from the index.
