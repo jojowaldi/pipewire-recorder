@@ -413,24 +413,41 @@ impl Config {
         Ok(())
     }
 
+    fn update_on_disk<T>(path: &Path, f: impl FnOnce(&mut Self) -> T) -> Result<T> {
+        let mut disk_cfg = if path.exists() {
+            Self::load_from_path(path)?
+        } else {
+            Self::default()
+        };
+        let out = f(&mut disk_cfg);
+        disk_cfg.save(path)?;
+        Ok(out)
+    }
+
     /// Persist only audio format/bitrate to disk without overwriting other fields from in-memory overrides.
     pub fn persist_audio_format(
         path: &Path,
         new_format: Option<OutputFormat>,
         new_bitrate: Option<u32>,
     ) -> Result<AudioConfig> {
-        let mut disk_cfg = if path.exists() {
-            Self::load_from_path(path)?
-        } else {
-            Self::default()
-        };
-        if let Some(fmt) = new_format {
-            disk_cfg.audio.format = fmt;
-        }
-        let target_bitrate = new_bitrate.unwrap_or(disk_cfg.audio.bitrate_kbps);
-        disk_cfg.audio.bitrate_kbps = disk_cfg.audio.format.clamp_bitrate(target_bitrate);
-        disk_cfg.save(path)?;
-        Ok(disk_cfg.audio)
+        Self::update_on_disk(path, |disk_cfg| {
+            if let Some(fmt) = new_format {
+                disk_cfg.audio.format = fmt;
+            }
+            let target_bitrate = new_bitrate.unwrap_or(disk_cfg.audio.bitrate_kbps);
+            disk_cfg.audio.bitrate_kbps = disk_cfg.audio.format.clamp_bitrate(target_bitrate);
+            disk_cfg.audio.clone()
+        })
+    }
+
+    /// Persist only `enrichment.enabled` to disk (`None` toggles the on-disk value)
+    /// without overwriting other fields from CLI or runtime overrides.
+    pub fn persist_enrichment_enabled(path: &Path, enabled: Option<bool>) -> Result<bool> {
+        Self::update_on_disk(path, |disk_cfg| {
+            let next = enabled.unwrap_or(!disk_cfg.enrichment.enabled);
+            disk_cfg.enrichment.enabled = next;
+            next
+        })
     }
 
     pub fn resolved_output_dir(&self) -> PathBuf {
@@ -671,5 +688,26 @@ mod tests {
             Config::persist_audio_format(&path, Some(OutputFormat::Ogg), None).unwrap();
         assert_eq!(ogg_clamped.format, OutputFormat::Ogg);
         assert_eq!(ogg_clamped.bitrate_kbps, 48);
+    }
+
+    #[test]
+    fn persist_enrichment_enabled_preserves_other_disk_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let on_disk = Config {
+            output_dir: "/kept/music".to_string(),
+            ..Default::default()
+        };
+        on_disk.save(&path).unwrap();
+
+        assert!(Config::persist_enrichment_enabled(&path, None).unwrap());
+        let after_toggle = Config::load_from_path(&path).unwrap();
+        assert!(after_toggle.enrichment.enabled);
+        assert_eq!(after_toggle.output_dir, "/kept/music");
+
+        assert!(!Config::persist_enrichment_enabled(&path, Some(false)).unwrap());
+        let after_off = Config::load_from_path(&path).unwrap();
+        assert!(!after_off.enrichment.enabled);
+        assert_eq!(after_off.output_dir, "/kept/music");
     }
 }

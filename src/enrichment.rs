@@ -17,6 +17,9 @@ const USER_AGENT: &str = concat!(
     " (https://github.com/jojowaldi/pipewire-recorder)"
 );
 const MUSICBRAINZ_MIN_INTERVAL: Duration = Duration::from_millis(1100);
+const MAX_DURATION_DIFF_MS: u64 = 10_000;
+const MIN_MUSICBRAINZ_SCORE: i64 = 80;
+const CAA_PREFIX: &str = "https://coverartarchive.org/";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackLookupQuery {
@@ -54,7 +57,7 @@ pub struct EnrichedMetadata {
     pub musicbrainz_artist_id: Option<String>,
     pub synced_lyrics: Option<String>,
     pub plain_lyrics: Option<String>,
-    pub cover_url: Option<String>,
+    pub cover_urls: Vec<String>,
 }
 
 impl EnrichedMetadata {
@@ -104,8 +107,10 @@ impl EnrichedMetadata {
         if self.plain_lyrics.is_none() {
             self.plain_lyrics = other.plain_lyrics;
         }
-        if self.cover_url.is_none() {
-            self.cover_url = other.cover_url;
+        for url in other.cover_urls {
+            if is_http_url(&url) && !self.cover_urls.contains(&url) {
+                self.cover_urls.push(url);
+            }
         }
     }
 }
@@ -172,8 +177,25 @@ impl EnrichmentClient {
             return merged;
         }
 
-        if cfg.musicbrainz {
-            match self.query_musicbrainz(query, cfg.timeout_secs).await {
+        let mb_fut = async {
+            if cfg.musicbrainz {
+                Some(self.query_musicbrainz(query, cfg.timeout_secs).await)
+            } else {
+                None
+            }
+        };
+        let lrc_fut = async {
+            if cfg.lrclib {
+                Some(self.query_lrclib(query, cfg.timeout_secs).await)
+            } else {
+                None
+            }
+        };
+
+        let (mb_res, lrc_res) = tokio::join!(mb_fut, lrc_fut);
+
+        if let Some(res) = mb_res {
+            match res {
                 Ok(mb) => merged.merge_missing(mb),
                 Err(err) => warn!(
                     title = %query.title,
@@ -183,8 +205,8 @@ impl EnrichmentClient {
             }
         }
 
-        if cfg.lrclib {
-            match self.query_lrclib(query, cfg.timeout_secs).await {
+        if let Some(res) = lrc_res {
+            match res {
                 Ok((synced, plain)) => {
                     if merged.synced_lyrics.is_none() {
                         merged.synced_lyrics = synced;
@@ -202,11 +224,12 @@ impl EnrichmentClient {
         }
 
         if cfg.deezer_itunes {
+            let has_catalog_cover = merged.cover_urls.iter().any(|u| !u.starts_with(CAA_PREFIX));
             let needs_fallback = merged.date.is_none()
                 || merged.genres.is_empty()
                 || merged.isrc.is_none()
                 || merged.bpm.is_none()
-                || merged.cover_url.is_none();
+                || !has_catalog_cover;
 
             if needs_fallback {
                 match self.query_deezer(query, cfg.timeout_secs).await {
@@ -219,10 +242,11 @@ impl EnrichmentClient {
                 }
             }
 
+            let has_catalog_cover = merged.cover_urls.iter().any(|u| !u.starts_with(CAA_PREFIX));
             let still_needs = merged.date.is_none()
                 || merged.genres.is_empty()
                 || merged.track_total.is_none()
-                || merged.cover_url.is_none();
+                || !has_catalog_cover;
 
             if still_needs {
                 match self.query_itunes(query, cfg.timeout_secs).await {
@@ -247,7 +271,7 @@ impl EnrichmentClient {
         self.wait_musicbrainz_rate_limit().await;
 
         let mut lucene = format!("recording:\"{}\"", escape_lucene(&query.title));
-        if !query.artist.is_empty() && query.artist != "Unknown Artist" {
+        if has_query_artist(query) {
             lucene.push_str(&format!(" AND artist:\"{}\"", escape_lucene(&query.artist)));
         }
         if !query.album.is_empty() {
@@ -268,7 +292,7 @@ impl EnrichmentClient {
         timeout_secs: u64,
     ) -> Result<(Option<String>, Option<String>)> {
         let mut params = vec![format!("track_name={}", percent_encode(&query.title))];
-        if !query.artist.is_empty() && query.artist != "Unknown Artist" {
+        if has_query_artist(query) {
             params.push(format!("artist_name={}", percent_encode(&query.artist)));
         }
         if !query.album.is_empty() {
@@ -280,19 +304,20 @@ impl EnrichmentClient {
 
         let exact_url = format!("https://lrclib.net/api/get?{}", params.join("&"));
         if let Ok(json) = self.http_get_json(&exact_url, timeout_secs).await {
-            let res = parse_lrclib_object(&json);
-            if res.0.is_some() || res.1.is_some() {
-                return Ok(res);
+            match resolve_lrclib_exact_response(&json) {
+                LrclibExact::Instrumental => return Ok((None, None)),
+                LrclibExact::Found(synced, plain) => return Ok((synced, plain)),
+                LrclibExact::Miss => {}
             }
         }
 
         let mut search_params = vec![format!("track_name={}", percent_encode(&query.title))];
-        if !query.artist.is_empty() && query.artist != "Unknown Artist" {
+        if has_query_artist(query) {
             search_params.push(format!("artist_name={}", percent_encode(&query.artist)));
         }
         let search_url = format!("https://lrclib.net/api/search?{}", search_params.join("&"));
         let json = self.http_get_json(&search_url, timeout_secs).await?;
-        Ok(parse_lrclib_search_response(&json, query.duration_ms))
+        Ok(parse_lrclib_search_response(&json, query))
     }
 
     async fn query_deezer(
@@ -401,8 +426,71 @@ fn non_empty_str(val: Option<&Value>) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+fn non_empty_http_url(val: Option<&Value>) -> Option<String> {
+    non_empty_str(val).filter(|u| is_http_url(u))
+}
+
+fn has_query_artist(query: &TrackLookupQuery) -> bool {
+    let artist = query.artist.trim();
+    !artist.is_empty() && artist != "Unknown Artist"
+}
+
 fn normalize_text(s: &str) -> String {
-    s.trim().to_ascii_lowercase()
+    let mut out = String::with_capacity(s.len());
+    let mut last_space = true;
+    for ch in s.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn texts_compatible(candidate: &str, expected: &str) -> bool {
+    let a = normalize_text(candidate);
+    let b = normalize_text(expected);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    short.chars().count() >= 3
+        && ((long.starts_with(short.as_str()) && long[short.len()..].starts_with(' '))
+            || (long.ends_with(short.as_str()) && long[..long.len() - short.len()].ends_with(' '))
+            || long.contains(&format!(" {short} ")))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LrclibExact {
+    Instrumental,
+    Found(Option<String>, Option<String>),
+    Miss,
+}
+
+fn resolve_lrclib_exact_response(obj: &Value) -> LrclibExact {
+    if obj.get("instrumental").and_then(Value::as_bool) == Some(true) {
+        return LrclibExact::Instrumental;
+    }
+    let (synced, plain) = parse_lrclib_object(obj);
+    if synced.is_some() || plain.is_some() {
+        LrclibExact::Found(synced, plain)
+    } else {
+        LrclibExact::Miss
+    }
 }
 
 pub fn parse_musicbrainz_response(json: &Value, query: &TrackLookupQuery) -> EnrichedMetadata {
@@ -414,36 +502,75 @@ pub fn parse_musicbrainz_response(json: &Value, query: &TrackLookupQuery) -> Enr
     }
 
     let album_lc = normalize_text(&query.album);
-    let best = recordings.iter().max_by_key(|rec| {
-        let mut score: i64 = rec.get("score").and_then(Value::as_i64).unwrap_or(0);
-        if query.duration_ms > 0
-            && let Some(len) = rec.get("length").and_then(Value::as_u64)
-        {
-            let diff = len.abs_diff(query.duration_ms);
-            if diff <= 3_000 {
-                score += 40;
-            } else if diff <= 10_000 {
-                score += 15;
-            } else {
-                score -= 25;
+    let title_lc = normalize_text(&query.title);
+    let check_artist = has_query_artist(query);
+
+    let best = recordings
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, rec)| {
+            let mut score: i64 = rec.get("score").and_then(Value::as_i64).unwrap_or(0);
+            if score < MIN_MUSICBRAINZ_SCORE {
+                return None;
             }
-        }
-        if !album_lc.is_empty()
-            && rec
-                .get("releases")
-                .and_then(Value::as_array)
-                .is_some_and(|rels| {
-                    rels.iter().any(|r| {
-                        r.get("title")
-                            .and_then(Value::as_str)
-                            .is_some_and(|t| normalize_text(t) == album_lc)
+            let rec_title = rec.get("title").and_then(Value::as_str)?;
+            if !texts_compatible(rec_title, &query.title) {
+                return None;
+            }
+            if check_artist {
+                let artist_ok = rec
+                    .get("artist-credit")
+                    .and_then(Value::as_array)
+                    .is_some_and(|credits| {
+                        credits.iter().any(|ac| {
+                            ac.get("name")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    ac.get("artist")
+                                        .and_then(|a| a.get("name"))
+                                        .and_then(Value::as_str)
+                                })
+                                .is_some_and(|name| texts_compatible(name, &query.artist))
+                        })
+                    });
+                if !artist_ok {
+                    return None;
+                }
+            }
+            if query.duration_ms > 0
+                && let Some(len) = rec.get("length").and_then(Value::as_u64)
+            {
+                let diff = len.abs_diff(query.duration_ms);
+                if diff > MAX_DURATION_DIFF_MS {
+                    return None;
+                }
+                if diff <= 3_000 {
+                    score += 40;
+                } else {
+                    score += 15;
+                }
+            }
+            if normalize_text(rec_title) == title_lc {
+                score += 20;
+            }
+            if !album_lc.is_empty()
+                && rec
+                    .get("releases")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rels| {
+                        rels.iter().any(|r| {
+                            r.get("title")
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| normalize_text(t) == album_lc)
+                        })
                     })
-                })
-        {
-            score += 35;
-        }
-        score
-    });
+            {
+                score += 35;
+            }
+            Some((idx, score, rec))
+        })
+        .max_by_key(|&(idx, score, _)| (score, std::cmp::Reverse(idx)))
+        .map(|(_, _, rec)| rec);
 
     let Some(rec) = best else {
         return EnrichedMetadata::default();
@@ -454,11 +581,7 @@ pub fn parse_musicbrainz_response(json: &Value, query: &TrackLookupQuery) -> Enr
     let isrc = rec
         .get("isrcs")
         .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+        .and_then(|arr| non_empty_str(arr.first()));
 
     let musicbrainz_artist_id = rec
         .get("artist-credit")
@@ -503,19 +626,16 @@ pub fn parse_musicbrainz_response(json: &Value, query: &TrackLookupQuery) -> Enr
     let mut date = None;
     let mut musicbrainz_album_id = None;
     let mut track_total = None;
-    let mut disc_total = None;
     let mut track_number = None;
     let mut disc_number = None;
     let mut label = None;
-    let mut cover_url = None;
+    let mut cover_urls = Vec::new();
 
     if let Some(rel) = matched_release {
         date = non_empty_str(rel.get("date"));
         musicbrainz_album_id = non_empty_str(rel.get("id"));
         if let Some(ref rel_id) = musicbrainz_album_id {
-            cover_url = Some(format!(
-                "https://coverartarchive.org/release/{rel_id}/front-1200"
-            ));
+            cover_urls.push(format!("{CAA_PREFIX}release/{rel_id}/front-1200"));
         }
         label = rel
             .get("label-info")
@@ -524,27 +644,26 @@ pub fn parse_musicbrainz_response(json: &Value, query: &TrackLookupQuery) -> Enr
             .and_then(|li| li.get("label"))
             .and_then(|l| non_empty_str(l.get("name")));
 
-        if let Some(media) = rel.get("media").and_then(Value::as_array) {
-            if !media.is_empty() {
-                disc_total = u32::try_from(media.len()).ok();
-            }
-            if let Some(first_medium) = media.first() {
-                disc_number = first_medium
-                    .get("position")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| u32::try_from(n).ok());
-                track_total = first_medium
-                    .get("track-count")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| u32::try_from(n).ok());
-                track_number = first_medium
-                    .get("track")
-                    .and_then(Value::as_array)
-                    .and_then(|tracks| tracks.first())
-                    .and_then(|t| t.get("number"))
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<u32>().ok());
-            }
+        if let Some(first_medium) = rel
+            .get("media")
+            .and_then(Value::as_array)
+            .and_then(|media| media.first())
+        {
+            disc_number = first_medium
+                .get("position")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            track_total = first_medium
+                .get("track-count")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            track_number = first_medium
+                .get("track")
+                .and_then(Value::as_array)
+                .and_then(|tracks| tracks.first())
+                .and_then(|t| t.get("number"))
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u32>().ok());
         }
     }
 
@@ -559,7 +678,7 @@ pub fn parse_musicbrainz_response(json: &Value, query: &TrackLookupQuery) -> Enr
         track_number,
         track_total,
         disc_number,
-        disc_total,
+        disc_total: None,
         isrc,
         label,
         bpm: None,
@@ -568,7 +687,7 @@ pub fn parse_musicbrainz_response(json: &Value, query: &TrackLookupQuery) -> Enr
         musicbrainz_artist_id,
         synced_lyrics: None,
         plain_lyrics: None,
-        cover_url,
+        cover_urls,
     }
 }
 
@@ -583,33 +702,49 @@ fn parse_lrclib_object(obj: &Value) -> (Option<String>, Option<String>) {
 
 pub fn parse_lrclib_search_response(
     json: &Value,
-    duration_ms: u64,
+    query: &TrackLookupQuery,
 ) -> (Option<String>, Option<String>) {
     let Some(items) = json.as_array() else {
         return (None, None);
     };
-    let duration_secs = (duration_ms as f64) / 1000.0;
+    let duration_secs = (query.duration_ms as f64) / 1000.0;
+    let check_artist = has_query_artist(query);
+
     let best = items
         .iter()
-        .filter(|item| {
+        .enumerate()
+        .filter_map(|(idx, item)| {
             let (s, p) = parse_lrclib_object(item);
-            s.is_some() || p.is_some()
-        })
-        .min_by_key(|item| {
-            let dur_diff = item
-                .get("duration")
-                .and_then(Value::as_f64)
-                .map(|d| ((d - duration_secs).abs() * 1000.0) as u64)
-                .unwrap_or(u64::MAX / 2);
-            let synced_penalty = if non_empty_str(item.get("syncedLyrics")).is_some() {
-                0
+            if s.is_none() && p.is_none() {
+                return None;
+            }
+            let track_name = item.get("trackName").and_then(Value::as_str)?;
+            if !texts_compatible(track_name, &query.title) {
+                return None;
+            }
+            if check_artist {
+                let artist_name = item.get("artistName").and_then(Value::as_str)?;
+                if !texts_compatible(artist_name, &query.artist) {
+                    return None;
+                }
+            }
+            let dur_diff = if query.duration_ms > 0 {
+                let d = item.get("duration").and_then(Value::as_f64)?;
+                let diff = ((d - duration_secs).abs() * 1000.0) as u64;
+                if diff > MAX_DURATION_DIFF_MS {
+                    return None;
+                }
+                diff
             } else {
-                5_000
+                0
             };
-            dur_diff.saturating_add(synced_penalty)
-        });
+            let synced_penalty = if s.is_some() { 0 } else { 5_000 };
+            Some((dur_diff.saturating_add(synced_penalty), idx, (s, p)))
+        })
+        .min_by_key(|&(cost, idx, _)| (cost, idx))
+        .map(|(_, _, lyrics)| lyrics);
 
-    best.map(parse_lrclib_object).unwrap_or((None, None))
+    best.unwrap_or((None, None))
 }
 
 pub fn parse_deezer_search_response(
@@ -620,43 +755,77 @@ pub fn parse_deezer_search_response(
         return (EnrichedMetadata::default(), None);
     };
     let album_lc = normalize_text(&query.album);
-    let best = items.iter().max_by_key(|item| {
-        let mut score: i64 = 0;
-        if query.duration_ms > 0
-            && let Some(secs) = item.get("duration").and_then(Value::as_u64)
-        {
-            let diff = (secs * 1000).abs_diff(query.duration_ms);
-            if diff <= 3_000 {
-                score += 40;
-            } else if diff <= 10_000 {
-                score += 15;
-            }
-        }
-        if !album_lc.is_empty()
-            && item
-                .get("album")
-                .and_then(|a| a.get("title"))
+    let title_lc = normalize_text(&query.title);
+    let check_artist = has_query_artist(query);
+
+    let best = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let item_title = item
+                .get("title")
                 .and_then(Value::as_str)
-                .is_some_and(|t| normalize_text(t) == album_lc)
-        {
-            score += 30;
-        }
-        score
-    });
+                .or_else(|| item.get("title_short").and_then(Value::as_str))?;
+            if !texts_compatible(item_title, &query.title) {
+                return None;
+            }
+            if check_artist {
+                let artist_name = item
+                    .get("artist")
+                    .and_then(|a| a.get("name"))
+                    .and_then(Value::as_str)?;
+                if !texts_compatible(artist_name, &query.artist) {
+                    return None;
+                }
+            }
+            let mut score: i64 = 0;
+            if normalize_text(item_title) == title_lc {
+                score += 20;
+            }
+            if query.duration_ms > 0
+                && let Some(secs) = item.get("duration").and_then(Value::as_u64)
+            {
+                let diff = (secs * 1000).abs_diff(query.duration_ms);
+                if diff > MAX_DURATION_DIFF_MS {
+                    return None;
+                }
+                if diff <= 3_000 {
+                    score += 40;
+                } else {
+                    score += 15;
+                }
+            }
+            if !album_lc.is_empty()
+                && item
+                    .get("album")
+                    .and_then(|a| a.get("title"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| normalize_text(t) == album_lc)
+            {
+                score += 30;
+            }
+            Some((idx, score, item))
+        })
+        .max_by_key(|&(idx, score, _)| (score, std::cmp::Reverse(idx)))
+        .map(|(_, _, item)| item);
 
     let Some(item) = best else {
         return (EnrichedMetadata::default(), None);
     };
     let track_id = item.get("id").and_then(Value::as_u64);
-    let cover_url = item.get("album").and_then(|a| {
-        non_empty_str(a.get("cover_xl"))
-            .or_else(|| non_empty_str(a.get("cover_big")))
-            .or_else(|| non_empty_str(a.get("cover_medium")))
-    });
+    let cover_urls = item
+        .get("album")
+        .and_then(|a| {
+            non_empty_http_url(a.get("cover_xl"))
+                .or_else(|| non_empty_http_url(a.get("cover_big")))
+                .or_else(|| non_empty_http_url(a.get("cover_medium")))
+        })
+        .into_iter()
+        .collect();
 
     (
         EnrichedMetadata {
-            cover_url,
+            cover_urls,
             ..Default::default()
         },
         track_id,
@@ -679,9 +848,13 @@ pub fn parse_deezer_track_response(json: &Value) -> EnrichedMetadata {
         .get("disk_number")
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok());
-    let cover_url = json.get("album").and_then(|a| {
-        non_empty_str(a.get("cover_xl")).or_else(|| non_empty_str(a.get("cover_big")))
-    });
+    let cover_urls = json
+        .get("album")
+        .and_then(|a| {
+            non_empty_http_url(a.get("cover_xl")).or_else(|| non_empty_http_url(a.get("cover_big")))
+        })
+        .into_iter()
+        .collect();
 
     EnrichedMetadata {
         date,
@@ -689,7 +862,7 @@ pub fn parse_deezer_track_response(json: &Value) -> EnrichedMetadata {
         bpm,
         track_number,
         disc_number,
-        cover_url,
+        cover_urls,
         ..Default::default()
     }
 }
@@ -699,28 +872,52 @@ pub fn parse_itunes_response(json: &Value, query: &TrackLookupQuery) -> Enriched
         return EnrichedMetadata::default();
     };
     let album_lc = normalize_text(&query.album);
-    let best = results.iter().max_by_key(|item| {
-        let mut score: i64 = 0;
-        if query.duration_ms > 0
-            && let Some(ms) = item.get("trackTimeMillis").and_then(Value::as_u64)
-        {
-            let diff = ms.abs_diff(query.duration_ms);
-            if diff <= 3_000 {
-                score += 40;
-            } else if diff <= 10_000 {
-                score += 15;
+    let title_lc = normalize_text(&query.title);
+    let check_artist = has_query_artist(query);
+
+    let best = results
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let item_title = item.get("trackName").and_then(Value::as_str)?;
+            if !texts_compatible(item_title, &query.title) {
+                return None;
             }
-        }
-        if !album_lc.is_empty()
-            && item
-                .get("collectionName")
-                .and_then(Value::as_str)
-                .is_some_and(|t| normalize_text(t) == album_lc)
-        {
-            score += 30;
-        }
-        score
-    });
+            if check_artist {
+                let artist_name = item.get("artistName").and_then(Value::as_str)?;
+                if !texts_compatible(artist_name, &query.artist) {
+                    return None;
+                }
+            }
+            let mut score: i64 = 0;
+            if normalize_text(item_title) == title_lc {
+                score += 20;
+            }
+            if query.duration_ms > 0
+                && let Some(ms) = item.get("trackTimeMillis").and_then(Value::as_u64)
+            {
+                let diff = ms.abs_diff(query.duration_ms);
+                if diff > MAX_DURATION_DIFF_MS {
+                    return None;
+                }
+                if diff <= 3_000 {
+                    score += 40;
+                } else {
+                    score += 15;
+                }
+            }
+            if !album_lc.is_empty()
+                && item
+                    .get("collectionName")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| normalize_text(t) == album_lc)
+            {
+                score += 30;
+            }
+            Some((idx, score, item))
+        })
+        .max_by_key(|&(idx, score, _)| (score, std::cmp::Reverse(idx)))
+        .map(|(_, _, item)| item);
 
     let Some(item) = best else {
         return EnrichedMetadata::default();
@@ -747,8 +944,10 @@ pub fn parse_itunes_response(json: &Value, query: &TrackLookupQuery) -> Enriched
         .get("discCount")
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok());
-    let cover_url =
-        non_empty_str(item.get("artworkUrl100")).map(|u| u.replace("100x100bb", "1000x1000bb"));
+    let cover_urls = non_empty_http_url(item.get("artworkUrl100"))
+        .map(|u| u.replace("100x100bb", "1000x1000bb"))
+        .into_iter()
+        .collect();
 
     EnrichedMetadata {
         date,
@@ -757,7 +956,7 @@ pub fn parse_itunes_response(json: &Value, query: &TrackLookupQuery) -> Enriched
         track_total,
         disc_number,
         disc_total,
-        cover_url,
+        cover_urls,
         ..Default::default()
     }
 }
@@ -818,53 +1017,155 @@ mod tests {
         assert_eq!(meta.track_number, Some(3));
         assert_eq!(meta.track_total, Some(14));
         assert_eq!(meta.disc_number, Some(1));
-        assert_eq!(meta.disc_total, Some(1));
+        assert_eq!(meta.disc_total, None);
         assert_eq!(meta.musicbrainz_track_id.as_deref(), Some("mb-rec-123"));
         assert_eq!(meta.musicbrainz_album_id.as_deref(), Some("mb-rel-456"));
         assert_eq!(meta.musicbrainz_artist_id.as_deref(), Some("mb-art-99"));
         assert_eq!(
-            meta.cover_url.as_deref(),
-            Some("https://coverartarchive.org/release/mb-rel-456/front-1200")
+            meta.cover_urls,
+            vec!["https://coverartarchive.org/release/mb-rel-456/front-1200"]
         );
     }
 
     #[test]
-    fn parses_lrclib_search_and_prefers_synced_duration_match() {
+    fn musicbrainz_omits_disc_total_on_multidisc_and_rejects_mismatches() {
+        let multidisc: Value = serde_json::from_str(
+            r#"{
+              "recordings": [
+                {
+                  "id": "mb-rec-disc2",
+                  "score": 98,
+                  "title": "Digital Love",
+                  "length": 298000,
+                  "artist-credit": [{ "artist": { "id": "mb-art-99", "name": "Daft Punk" } }],
+                  "releases": [
+                    {
+                      "id": "mb-rel-2cd",
+                      "title": "Discovery",
+                      "media": [{ "position": 2, "track-count": 10, "track": [{ "number": "5" }] }]
+                    }
+                  ]
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let meta = parse_musicbrainz_response(&multidisc, &sample_query());
+        assert_eq!(meta.disc_number, Some(2));
+        assert_eq!(meta.disc_total, None);
+
+        let mismatch: Value = serde_json::from_str(
+            r#"{
+              "recordings": [
+                {
+                  "id": "mb-wrong-score",
+                  "score": 55,
+                  "title": "Digital Love",
+                  "length": 298000,
+                  "artist-credit": [{ "artist": { "name": "Daft Punk" } }]
+                },
+                {
+                  "id": "mb-wrong-artist",
+                  "score": 100,
+                  "title": "Digital Love",
+                  "length": 298000,
+                  "artist-credit": [{ "artist": { "name": "Cover Band" } }]
+                },
+                {
+                  "id": "mb-wrong-duration",
+                  "score": 100,
+                  "title": "Digital Love",
+                  "length": 180000,
+                  "artist-credit": [{ "artist": { "name": "Daft Punk" } }]
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_musicbrainz_response(&mismatch, &sample_query()),
+            EnrichedMetadata::default()
+        );
+    }
+
+    #[test]
+    fn parses_lrclib_search_prefers_synced_and_stops_on_instrumental() {
+        let exact_instrumental: Value = serde_json::from_str(
+            r#"{"instrumental": true, "plainLyrics": null, "syncedLyrics": null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_lrclib_exact_response(&exact_instrumental),
+            LrclibExact::Instrumental
+        );
+
         let json: Value = serde_json::from_str(
             r#"[
               {
+                "trackName": "Digital Love",
+                "artistName": "Daft Punk",
                 "duration": 298.0,
                 "instrumental": false,
                 "plainLyrics": "Last night I had a dream",
                 "syncedLyrics": "[00:12.00] Last night I had a dream"
               },
               {
+                "trackName": "Digital Love",
+                "artistName": "Daft Punk",
                 "duration": 210.0,
                 "instrumental": false,
                 "plainLyrics": "Wrong edit",
                 "syncedLyrics": null
+              },
+              {
+                "trackName": "Unrelated Song",
+                "artistName": "Other Artist",
+                "duration": 298.0,
+                "instrumental": false,
+                "plainLyrics": "Wrong song",
+                "syncedLyrics": "[00:01.00] Wrong song"
               }
             ]"#,
         )
         .unwrap();
 
-        let (synced, plain) = parse_lrclib_search_response(&json, 298_000);
+        let (synced, plain) = parse_lrclib_search_response(&json, &sample_query());
         assert_eq!(
             synced.as_deref(),
             Some("[00:12.00] Last night I had a dream")
         );
         assert_eq!(plain.as_deref(), Some("Last night I had a dream"));
+
+        let only_wrong: Value = serde_json::from_str(
+            r#"[{"trackName": "Other Song", "artistName": "Other", "duration": 298.0, "plainLyrics": "Nope"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_lrclib_search_response(&only_wrong, &sample_query()),
+            (None, None)
+        );
     }
 
     #[test]
-    fn parses_deezer_and_itunes_responses_and_merges_missing_only() {
+    fn parses_deezer_and_itunes_breaks_ties_early_and_keeps_http_cover_fallbacks() {
         let dz_search: Value = serde_json::from_str(
             r#"{
-              "data": [{
-                "id": 999,
-                "duration": 298,
-                "album": { "title": "Discovery", "cover_xl": "https://cdn.example/1000.jpg" }
-              }]
+              "data": [
+                {
+                  "id": 999,
+                  "title": "Digital Love",
+                  "artist": { "name": "Daft Punk" },
+                  "duration": 298,
+                  "album": { "title": "Discovery", "cover_xl": "https://cdn.example/1000.jpg" }
+                },
+                {
+                  "id": 888,
+                  "title": "Digital Love",
+                  "artist": { "name": "Daft Punk" },
+                  "duration": 298,
+                  "album": { "title": "Discovery", "cover_xl": "https://cdn.example/worse.jpg" }
+                }
+              ]
             }"#,
         )
         .unwrap();
@@ -877,31 +1178,41 @@ mod tests {
               "isrc": "GBDUW0000059",
               "bpm": 124.6,
               "track_position": 3,
-              "disk_number": 1
+              "disk_number": 1,
+              "album": { "cover_xl": "file:///etc/passwd" }
             }"#,
         )
         .unwrap();
         dz.merge_missing(parse_deezer_track_response(&dz_track));
         assert_eq!(dz.bpm, Some(125));
         assert_eq!(dz.isrc.as_deref(), Some("GBDUW0000059"));
-        assert_eq!(
-            dz.cover_url.as_deref(),
-            Some("https://cdn.example/1000.jpg")
-        );
+        assert_eq!(dz.cover_urls, vec!["https://cdn.example/1000.jpg"]);
 
         let itunes: Value = serde_json::from_str(
             r#"{
-              "results": [{
-                "collectionName": "Discovery",
-                "trackTimeMillis": 298000,
-                "releaseDate": "2001-03-12T08:00:00Z",
-                "primaryGenreName": "Dance",
-                "trackNumber": 3,
-                "trackCount": 14,
-                "discNumber": 1,
-                "discCount": 1,
-                "artworkUrl100": "https://is1.example/100x100bb.jpg"
-              }]
+              "results": [
+                {
+                  "trackName": "Digital Love",
+                  "artistName": "Daft Punk",
+                  "collectionName": "Discovery",
+                  "trackTimeMillis": 298000,
+                  "releaseDate": "2001-03-12T08:00:00Z",
+                  "primaryGenreName": "Dance",
+                  "trackNumber": 3,
+                  "trackCount": 14,
+                  "discNumber": 1,
+                  "discCount": 1,
+                  "artworkUrl100": "https://is1.example/100x100bb.jpg"
+                },
+                {
+                  "trackName": "Digital Love",
+                  "artistName": "Daft Punk",
+                  "collectionName": "Discovery",
+                  "trackTimeMillis": 298000,
+                  "primaryGenreName": "Karaoke",
+                  "artworkUrl100": "https://is1.example/karaoke.jpg"
+                }
+              ]
             }"#,
         )
         .unwrap();
@@ -909,16 +1220,29 @@ mod tests {
         assert_eq!(it.date.as_deref(), Some("2001-03-12"));
         assert_eq!(it.genres, vec!["Dance"]);
         assert_eq!(it.track_total, Some(14));
-        assert_eq!(
-            it.cover_url.as_deref(),
-            Some("https://is1.example/1000x1000bb.jpg")
-        );
+        assert_eq!(it.cover_urls, vec!["https://is1.example/1000x1000bb.jpg"]);
 
-        // Merge iTunes into Deezer: Deezer date stays, missing genre/track_total filled
+        // Merge iTunes into Deezer: Deezer date stays, missing genre/track_total filled, fallback cover preserved
         dz.merge_missing(it);
         assert_eq!(dz.date.as_deref(), Some("2001-03-07"));
         assert_eq!(dz.genres, vec!["Dance"]);
         assert_eq!(dz.track_total, Some(14));
+        assert_eq!(
+            dz.cover_urls,
+            vec![
+                "https://cdn.example/1000.jpg",
+                "https://is1.example/1000x1000bb.jpg"
+            ]
+        );
+
+        let wrong_itunes: Value = serde_json::from_str(
+            r#"{"results": [{"trackName": "Completely Different", "artistName": "Nobody", "trackTimeMillis": 298000}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_itunes_response(&wrong_itunes, &sample_query()),
+            EnrichedMetadata::default()
+        );
     }
 
     #[tokio::test]

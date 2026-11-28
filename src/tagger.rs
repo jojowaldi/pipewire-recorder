@@ -331,21 +331,141 @@ fn sanitize_multiline_tag_value(val: &str) -> String {
         .to_string()
 }
 
-fn push_tag(tag_args: &mut Vec<String>, key: &str, val: &str) -> bool {
-    let clean = sanitize_tag_value(val);
-    if clean.is_empty() {
-        return false;
-    }
-    tag_args.push(format!("--set-tag={key}={clean}"));
-    true
+fn sanitize_opt(val: Option<&str>) -> Option<String> {
+    val.map(sanitize_tag_value).filter(|s| !s.is_empty())
 }
 
-fn push_tags(tag_args: &mut Vec<String>, key: &str, vals: &[String]) -> bool {
-    let mut wrote = false;
-    for val in vals {
-        wrote |= push_tag(tag_args, key, val);
+fn sanitize_list(vals: &[String]) -> Vec<String> {
+    vals.iter()
+        .map(|s| sanitize_tag_value(s))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+struct ResolvedTags {
+    title: Option<String>,
+    artists: Vec<String>,
+    album: Option<String>,
+    album_artists: Vec<String>,
+    track_number: Option<u32>,
+    track_total: Option<u32>,
+    disc_number: Option<u32>,
+    disc_total: Option<u32>,
+    date: Option<String>,
+    original_date: Option<String>,
+    genres: Vec<String>,
+    composers: Vec<String>,
+    lyricists: Vec<String>,
+    lyrics: Option<String>,
+    unsynced_lyrics: Option<String>,
+    bpm: Option<u32>,
+    comments: Vec<String>,
+    source_url: Option<String>,
+    isrc: Option<String>,
+    label: Option<String>,
+    musicbrainz_track_id: Option<String>,
+    musicbrainz_album_id: Option<String>,
+    musicbrainz_artist_id: Option<String>,
+    track_id: Option<String>,
+    spotify_track_id: Option<String>,
+}
+
+impl ResolvedTags {
+    fn from_metadata(meta: &TrackMetadata, enriched: Option<&EnrichedMetadata>) -> Self {
+        let artists = sanitize_list(&meta.artists);
+        let mut album_artists = sanitize_list(&meta.album_artists);
+        if album_artists.is_empty()
+            && !meta.artists.is_empty()
+            && let Some(primary) = sanitize_opt(Some(meta.primary_artist()))
+        {
+            album_artists.push(primary);
+        }
+
+        let mut genres = sanitize_list(&meta.genres);
+        if genres.is_empty()
+            && let Some(en) = enriched
+        {
+            genres = sanitize_list(&en.genres);
+        }
+
+        let (lyrics, unsynced_lyrics) = if let Some(clean) = meta
+            .lyrics
+            .as_deref()
+            .map(sanitize_multiline_tag_value)
+            .filter(|s| !s.is_empty())
+        {
+            (Some(clean), None)
+        } else if let Some(en) = enriched {
+            let synced = en
+                .synced_lyrics
+                .as_deref()
+                .map(sanitize_multiline_tag_value)
+                .filter(|s| !s.is_empty());
+            let plain = en
+                .plain_lyrics
+                .as_deref()
+                .map(sanitize_multiline_tag_value)
+                .filter(|s| !s.is_empty());
+            match (synced, plain) {
+                (Some(s), Some(p)) => (Some(s), Some(p)),
+                (Some(s), None) => (Some(s), None),
+                (None, Some(p)) => (Some(p), None),
+                (None, None) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let track_id = sanitize_opt(Some(&meta.track_id));
+        let spotify_track_id = track_id
+            .as_ref()
+            .filter(|id| id.contains("spotify"))
+            .cloned();
+
+        Self {
+            title: sanitize_opt(Some(&meta.title)),
+            artists,
+            album: sanitize_opt(Some(&meta.album)),
+            album_artists,
+            track_number: meta
+                .track_number
+                .filter(|&n| n > 0)
+                .or_else(|| enriched.and_then(|e| e.track_number).filter(|&n| n > 0)),
+            track_total: enriched.and_then(|e| e.track_total).filter(|&n| n > 0),
+            disc_number: meta
+                .disc_number
+                .filter(|&n| n > 0)
+                .or_else(|| enriched.and_then(|e| e.disc_number).filter(|&n| n > 0)),
+            disc_total: enriched.and_then(|e| e.disc_total).filter(|&n| n > 0),
+            date: sanitize_opt(meta.content_created.as_deref())
+                .or_else(|| sanitize_opt(enriched.and_then(|e| e.date.as_deref()))),
+            original_date: sanitize_opt(enriched.and_then(|e| e.original_date.as_deref())),
+            genres,
+            composers: sanitize_list(&meta.composers),
+            lyricists: sanitize_list(&meta.lyricists),
+            lyrics,
+            unsynced_lyrics,
+            bpm: meta
+                .bpm
+                .filter(|&n| n > 0)
+                .or_else(|| enriched.and_then(|e| e.bpm).filter(|&n| n > 0)),
+            comments: sanitize_list(&meta.comments),
+            source_url: sanitize_opt(meta.url.as_deref()),
+            isrc: sanitize_opt(enriched.and_then(|e| e.isrc.as_deref())),
+            label: sanitize_opt(enriched.and_then(|e| e.label.as_deref())),
+            musicbrainz_track_id: sanitize_opt(
+                enriched.and_then(|e| e.musicbrainz_track_id.as_deref()),
+            ),
+            musicbrainz_album_id: sanitize_opt(
+                enriched.and_then(|e| e.musicbrainz_album_id.as_deref()),
+            ),
+            musicbrainz_artist_id: sanitize_opt(
+                enriched.and_then(|e| e.musicbrainz_artist_id.as_deref()),
+            ),
+            track_id,
+            spotify_track_id,
+        }
     }
-    wrote
 }
 
 fn encode_base64(data: &[u8]) -> String {
@@ -518,36 +638,25 @@ async fn write_temp_wav_and_tags(
     let data_bytes_len =
         u32::try_from(pcm_samples.len() * 2).context("WAV PCM payload exceeds 4 GiB RIFF limit")?;
 
+    let resolved = ResolvedTags::from_metadata(meta, enriched);
     let mut info_items = Vec::new();
-    push_riff_info_chunk(&mut info_items, b"INAM", &meta.title);
-    if !meta.artists.is_empty() {
-        push_riff_info_chunk(&mut info_items, b"IART", &meta.artists.join("; "));
+    if let Some(ref title) = resolved.title {
+        push_riff_info_chunk(&mut info_items, b"INAM", title);
     }
-    push_riff_info_chunk(&mut info_items, b"IPRD", &meta.album);
-    let track_num = meta
-        .track_number
-        .filter(|&n| n > 0)
-        .or_else(|| enriched.and_then(|e| e.track_number).filter(|&n| n > 0));
-    if let Some(track) = track_num {
+    if !resolved.artists.is_empty() {
+        push_riff_info_chunk(&mut info_items, b"IART", &resolved.artists.join("; "));
+    }
+    if let Some(ref album) = resolved.album {
+        push_riff_info_chunk(&mut info_items, b"IPRD", album);
+    }
+    if let Some(track) = resolved.track_number {
         push_riff_info_chunk(&mut info_items, b"ITRK", &track.to_string());
     }
-    let date = meta
-        .content_created
-        .as_deref()
-        .filter(|s| !sanitize_tag_value(s).is_empty())
-        .or_else(|| enriched.and_then(|e| e.date.as_deref()));
-    if let Some(created) = date {
+    if let Some(ref created) = resolved.date {
         push_riff_info_chunk(&mut info_items, b"ICRD", created);
     }
-    let genres: &[String] = if !meta.genres.is_empty() {
-        &meta.genres
-    } else if let Some(en) = enriched {
-        &en.genres
-    } else {
-        &[]
-    };
-    if !genres.is_empty() {
-        push_riff_info_chunk(&mut info_items, b"IGNR", &genres.join("; "));
+    if !resolved.genres.is_empty() {
+        push_riff_info_chunk(&mut info_items, b"IGNR", &resolved.genres.join("; "));
     }
 
     let list_chunk_len = if info_items.is_empty() {
@@ -624,148 +733,48 @@ fn collect_ffmpeg_tags(
     meta: &TrackMetadata,
     enriched: Option<&EnrichedMetadata>,
 ) -> Vec<(&'static str, String)> {
+    fn push_opt(tags: &mut Vec<(&'static str, String)>, key: &'static str, val: Option<String>) {
+        if let Some(v) = val {
+            tags.push((key, v));
+        }
+    }
+    fn push_joined(tags: &mut Vec<(&'static str, String)>, key: &'static str, vals: &[String]) {
+        if !vals.is_empty() {
+            tags.push((key, vals.join("; ")));
+        }
+    }
+
+    let t = ResolvedTags::from_metadata(meta, enriched);
     let mut tags = Vec::new();
-    let mut push = |key: &'static str, val: &str| {
-        let clean = sanitize_tag_value(val);
-        if !clean.is_empty() {
-            tags.push((key, clean));
-        }
-    };
-
-    push("title", &meta.title);
-    if !meta.artists.is_empty() {
-        push("artist", &meta.artists.join("; "));
-    }
-    push("album", &meta.album);
-    if !meta.album_artists.is_empty() {
-        push("album_artist", &meta.album_artists.join("; "));
-    } else if !meta.artists.is_empty() {
-        push("album_artist", meta.primary_artist());
-    }
-    let track_num = meta
-        .track_number
-        .filter(|&n| n > 0)
-        .or_else(|| enriched.and_then(|e| e.track_number).filter(|&n| n > 0));
-    if let Some(track_num) = track_num {
-        push("track", &track_num.to_string());
-    }
-    let disc_num = meta
-        .disc_number
-        .filter(|&n| n > 0)
-        .or_else(|| enriched.and_then(|e| e.disc_number).filter(|&n| n > 0));
-    if let Some(disc_num) = disc_num {
-        push("disc", &disc_num.to_string());
-    }
-    let date = meta
-        .content_created
-        .as_deref()
-        .map(sanitize_tag_value)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            enriched
-                .and_then(|e| e.date.as_deref())
-                .map(sanitize_tag_value)
-                .filter(|s| !s.is_empty())
-        });
-    if let Some(created) = date {
-        push("date", &created);
-    }
-    let genres: &[String] = if meta
-        .genres
-        .iter()
-        .any(|g| !sanitize_tag_value(g).is_empty())
-    {
-        &meta.genres
-    } else if let Some(en) = enriched {
-        &en.genres
-    } else {
-        &[]
-    };
-    if !genres.is_empty() {
-        push("genre", &genres.join("; "));
-    }
-    if !meta.composers.is_empty() {
-        push("composer", &meta.composers.join("; "));
-    }
-    if !meta.lyricists.is_empty() {
-        push("lyricist", &meta.lyricists.join("; "));
-    }
-    let bpm = meta
-        .bpm
-        .filter(|&n| n > 0)
-        .or_else(|| enriched.and_then(|e| e.bpm).filter(|&n| n > 0));
-    if let Some(bpm) = bpm {
-        push("bpm", &bpm.to_string());
-    }
-    if !meta.comments.is_empty() {
-        push("comment", &meta.comments.join("; "));
-    }
-    if let Some(ref url) = meta.url {
-        push("SOURCE_URL", url);
-    }
-    if let Some(en) = enriched {
-        if let Some(ref orig_date) = en.original_date {
-            push("ORIGINALDATE", orig_date);
-        }
-        if let Some(total) = en.track_total.filter(|&n| n > 0) {
-            push("TRACKTOTAL", &total.to_string());
-        }
-        if let Some(total) = en.disc_total.filter(|&n| n > 0) {
-            push("DISCTOTAL", &total.to_string());
-        }
-        if let Some(ref isrc) = en.isrc {
-            push("ISRC", isrc);
-        }
-        if let Some(ref label) = en.label {
-            push("LABEL", label);
-        }
-        if let Some(ref id) = en.musicbrainz_track_id {
-            push("MUSICBRAINZ_TRACKID", id);
-        }
-        if let Some(ref id) = en.musicbrainz_album_id {
-            push("MUSICBRAINZ_ALBUMID", id);
-        }
-        if let Some(ref id) = en.musicbrainz_artist_id {
-            push("MUSICBRAINZ_ARTISTID", id);
-        }
-    }
-
-    let mpris_lyrics = meta
-        .lyrics
-        .as_deref()
-        .map(sanitize_multiline_tag_value)
-        .filter(|s| !s.is_empty());
-    if let Some(clean) = mpris_lyrics {
-        tags.push(("lyrics", clean));
-    } else if let Some(en) = enriched {
-        let synced = en
-            .synced_lyrics
-            .as_deref()
-            .map(sanitize_multiline_tag_value)
-            .filter(|s| !s.is_empty());
-        let plain = en
-            .plain_lyrics
-            .as_deref()
-            .map(sanitize_multiline_tag_value)
-            .filter(|s| !s.is_empty());
-        match (synced, plain) {
-            (Some(s), Some(p)) => {
-                tags.push(("lyrics", s));
-                tags.push(("UNSYNCEDLYRICS", p));
-            }
-            (Some(s), None) => tags.push(("lyrics", s)),
-            (None, Some(p)) => tags.push(("lyrics", p)),
-            (None, None) => {}
-        }
-    }
-
-    let track_id = sanitize_tag_value(&meta.track_id);
-    if !track_id.is_empty() {
-        tags.push(("TRACK_ID", track_id.clone()));
-        if track_id.contains("spotify") {
-            tags.push(("SPOTIFY_TRACK_ID", track_id));
-        }
-    }
+    push_opt(&mut tags, "title", t.title);
+    push_joined(&mut tags, "artist", &t.artists);
+    push_opt(&mut tags, "album", t.album);
+    push_joined(&mut tags, "album_artist", &t.album_artists);
+    push_opt(&mut tags, "track", t.track_number.map(|n| n.to_string()));
+    push_opt(&mut tags, "disc", t.disc_number.map(|n| n.to_string()));
+    push_opt(&mut tags, "date", t.date);
+    push_joined(&mut tags, "genre", &t.genres);
+    push_joined(&mut tags, "composer", &t.composers);
+    push_joined(&mut tags, "lyricist", &t.lyricists);
+    push_opt(&mut tags, "bpm", t.bpm.map(|n| n.to_string()));
+    push_joined(&mut tags, "comment", &t.comments);
+    push_opt(&mut tags, "SOURCE_URL", t.source_url);
+    push_opt(&mut tags, "ORIGINALDATE", t.original_date);
+    push_opt(
+        &mut tags,
+        "TRACKTOTAL",
+        t.track_total.map(|n| n.to_string()),
+    );
+    push_opt(&mut tags, "DISCTOTAL", t.disc_total.map(|n| n.to_string()));
+    push_opt(&mut tags, "ISRC", t.isrc);
+    push_opt(&mut tags, "LABEL", t.label);
+    push_opt(&mut tags, "MUSICBRAINZ_TRACKID", t.musicbrainz_track_id);
+    push_opt(&mut tags, "MUSICBRAINZ_ALBUMID", t.musicbrainz_album_id);
+    push_opt(&mut tags, "MUSICBRAINZ_ARTISTID", t.musicbrainz_artist_id);
+    push_opt(&mut tags, "lyrics", t.lyrics);
+    push_opt(&mut tags, "UNSYNCEDLYRICS", t.unsynced_lyrics);
+    push_opt(&mut tags, "TRACK_ID", t.track_id);
+    push_opt(&mut tags, "SPOTIFY_TRACK_ID", t.spotify_track_id);
     tags
 }
 
@@ -1071,119 +1080,64 @@ async fn write_temp_flac_and_tags(
         );
     }
 
+    fn push_opt(tag_args: &mut Vec<String>, key: &str, val: Option<String>) {
+        if let Some(v) = val {
+            tag_args.push(format!("--set-tag={key}={v}"));
+        }
+    }
+    fn push_many(tag_args: &mut Vec<String>, key: &str, vals: &[String]) {
+        for v in vals {
+            tag_args.push(format!("--set-tag={key}={v}"));
+        }
+    }
+
+    let t = ResolvedTags::from_metadata(meta, enriched);
     let mut tag_args: Vec<String> = vec!["--remove-all-tags".to_string()];
-
-    push_tag(&mut tag_args, "TITLE", &meta.title);
-    push_tags(&mut tag_args, "ARTIST", &meta.artists);
-    push_tag(&mut tag_args, "ALBUM", &meta.album);
-    if !push_tags(&mut tag_args, "ALBUMARTIST", &meta.album_artists) && !meta.artists.is_empty() {
-        push_tag(&mut tag_args, "ALBUMARTIST", meta.primary_artist());
-    }
-    let track_num = meta
-        .track_number
-        .filter(|&n| n > 0)
-        .or_else(|| enriched.and_then(|e| e.track_number).filter(|&n| n > 0));
-    if let Some(track_num) = track_num {
-        tag_args.push(format!("--set-tag=TRACKNUMBER={track_num}"));
-    }
-    let disc_num = meta
-        .disc_number
-        .filter(|&n| n > 0)
-        .or_else(|| enriched.and_then(|e| e.disc_number).filter(|&n| n > 0));
-    if let Some(disc_num) = disc_num {
-        tag_args.push(format!("--set-tag=DISCNUMBER={disc_num}"));
-    }
-    let date = meta
-        .content_created
-        .as_deref()
-        .map(sanitize_tag_value)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            enriched
-                .and_then(|e| e.date.as_deref())
-                .map(sanitize_tag_value)
-                .filter(|s| !s.is_empty())
-        });
-    if let Some(clean_date) = date {
-        tag_args.push(format!("--set-tag=DATE={clean_date}"));
-    }
-    if !push_tags(&mut tag_args, "GENRE", &meta.genres)
-        && let Some(en) = enriched
-    {
-        push_tags(&mut tag_args, "GENRE", &en.genres);
-    }
-    push_tags(&mut tag_args, "COMPOSER", &meta.composers);
-    push_tags(&mut tag_args, "LYRICIST", &meta.lyricists);
-
-    let mpris_lyrics = meta
-        .lyrics
-        .as_deref()
-        .map(sanitize_multiline_tag_value)
-        .filter(|s| !s.is_empty());
-    if let Some(clean) = mpris_lyrics {
-        tag_args.push(format!("--set-tag=LYRICS={clean}"));
-    } else if let Some(en) = enriched {
-        let synced = en
-            .synced_lyrics
-            .as_deref()
-            .map(sanitize_multiline_tag_value)
-            .filter(|s| !s.is_empty());
-        let plain = en
-            .plain_lyrics
-            .as_deref()
-            .map(sanitize_multiline_tag_value)
-            .filter(|s| !s.is_empty());
-        match (synced, plain) {
-            (Some(s), Some(p)) => {
-                tag_args.push(format!("--set-tag=LYRICS={s}"));
-                tag_args.push(format!("--set-tag=UNSYNCEDLYRICS={p}"));
-            }
-            (Some(s), None) => tag_args.push(format!("--set-tag=LYRICS={s}")),
-            (None, Some(p)) => tag_args.push(format!("--set-tag=LYRICS={p}")),
-            (None, None) => {}
-        }
-    }
-
-    let bpm = meta
-        .bpm
-        .filter(|&n| n > 0)
-        .or_else(|| enriched.and_then(|e| e.bpm).filter(|&n| n > 0));
-    if let Some(bpm) = bpm {
-        tag_args.push(format!("--set-tag=BPM={bpm}"));
-    }
-    push_tags(&mut tag_args, "COMMENT", &meta.comments);
-    if let Some(ref url) = meta.url {
-        push_tag(&mut tag_args, "SOURCE_URL", url);
-    }
-    if let Some(en) = enriched {
-        if let Some(ref orig_date) = en.original_date {
-            push_tag(&mut tag_args, "ORIGINALDATE", orig_date);
-        }
-        if let Some(total) = en.track_total.filter(|&n| n > 0) {
-            tag_args.push(format!("--set-tag=TRACKTOTAL={total}"));
-        }
-        if let Some(total) = en.disc_total.filter(|&n| n > 0) {
-            tag_args.push(format!("--set-tag=DISCTOTAL={total}"));
-        }
-        if let Some(ref isrc) = en.isrc {
-            push_tag(&mut tag_args, "ISRC", isrc);
-        }
-        if let Some(ref label) = en.label {
-            push_tag(&mut tag_args, "LABEL", label);
-        }
-        if let Some(ref id) = en.musicbrainz_track_id {
-            push_tag(&mut tag_args, "MUSICBRAINZ_TRACKID", id);
-        }
-        if let Some(ref id) = en.musicbrainz_album_id {
-            push_tag(&mut tag_args, "MUSICBRAINZ_ALBUMID", id);
-        }
-        if let Some(ref id) = en.musicbrainz_artist_id {
-            push_tag(&mut tag_args, "MUSICBRAINZ_ARTISTID", id);
-        }
-    }
-    if push_tag(&mut tag_args, "TRACK_ID", &meta.track_id) && meta.track_id.contains("spotify") {
-        push_tag(&mut tag_args, "SPOTIFY_TRACK_ID", &meta.track_id);
-    }
+    push_opt(&mut tag_args, "TITLE", t.title);
+    push_many(&mut tag_args, "ARTIST", &t.artists);
+    push_opt(&mut tag_args, "ALBUM", t.album);
+    push_many(&mut tag_args, "ALBUMARTIST", &t.album_artists);
+    push_opt(
+        &mut tag_args,
+        "TRACKNUMBER",
+        t.track_number.map(|n| n.to_string()),
+    );
+    push_opt(
+        &mut tag_args,
+        "DISCNUMBER",
+        t.disc_number.map(|n| n.to_string()),
+    );
+    push_opt(&mut tag_args, "DATE", t.date);
+    push_many(&mut tag_args, "GENRE", &t.genres);
+    push_many(&mut tag_args, "COMPOSER", &t.composers);
+    push_many(&mut tag_args, "LYRICIST", &t.lyricists);
+    push_opt(&mut tag_args, "LYRICS", t.lyrics);
+    push_opt(&mut tag_args, "UNSYNCEDLYRICS", t.unsynced_lyrics);
+    push_opt(&mut tag_args, "BPM", t.bpm.map(|n| n.to_string()));
+    push_many(&mut tag_args, "COMMENT", &t.comments);
+    push_opt(&mut tag_args, "SOURCE_URL", t.source_url);
+    push_opt(&mut tag_args, "ORIGINALDATE", t.original_date);
+    push_opt(
+        &mut tag_args,
+        "TRACKTOTAL",
+        t.track_total.map(|n| n.to_string()),
+    );
+    push_opt(
+        &mut tag_args,
+        "DISCTOTAL",
+        t.disc_total.map(|n| n.to_string()),
+    );
+    push_opt(&mut tag_args, "ISRC", t.isrc);
+    push_opt(&mut tag_args, "LABEL", t.label);
+    push_opt(&mut tag_args, "MUSICBRAINZ_TRACKID", t.musicbrainz_track_id);
+    push_opt(&mut tag_args, "MUSICBRAINZ_ALBUMID", t.musicbrainz_album_id);
+    push_opt(
+        &mut tag_args,
+        "MUSICBRAINZ_ARTISTID",
+        t.musicbrainz_artist_id,
+    );
+    push_opt(&mut tag_args, "TRACK_ID", t.track_id);
+    push_opt(&mut tag_args, "SPOTIFY_TRACK_ID", t.spotify_track_id);
 
     let mut cover_tmp_path: Option<PathBuf> = None;
     if let Some(bytes) = cover_bytes
@@ -1426,6 +1380,83 @@ mod tests {
         assert_eq!(&bytes[8..12], b"WAVE");
         assert!(bytes.windows(9).any(|w| w == b"Wave Song"));
         assert!(bytes.windows(11).any(|w| w == b"Wave Artist"));
+
+        // Verify WAV uses enriched fallbacks even when MPRIS genres contain only whitespace
+        let enriched_out = dir.path().join("Artist/Album/02 - Enriched.wav");
+        let sparse_meta = TrackMetadata {
+            track_id: "/track/wav2".to_string(),
+            title: "Enriched Wave".to_string(),
+            artists: vec!["Wave Artist".to_string()],
+            album: "Wave Album".to_string(),
+            genres: vec!["   ".to_string()],
+            length_us: 100_000,
+            ..Default::default()
+        };
+        let enriched = EnrichedMetadata {
+            date: Some("2001-03-12".to_string()),
+            genres: vec!["French House".to_string()],
+            track_number: Some(7),
+            ..Default::default()
+        };
+        encode_and_tag_audio(
+            &samples,
+            &sparse_meta,
+            &cfg,
+            &enriched_out,
+            None,
+            Some(&enriched),
+        )
+        .await
+        .unwrap();
+        let enriched_bytes = std::fs::read(&enriched_out).unwrap();
+        assert!(enriched_bytes.windows(12).any(|w| w == b"French House"));
+        assert!(enriched_bytes.windows(10).any(|w| w == b"2001-03-12"));
+    }
+
+    #[test]
+    fn ffmpeg_tags_respect_mpris_priority_and_apply_enriched_fallbacks() {
+        let enriched = EnrichedMetadata {
+            date: Some("2001-03-12".to_string()),
+            original_date: Some("2001-02-26".to_string()),
+            genres: vec!["Electronic".to_string()],
+            track_number: Some(3),
+            track_total: Some(14),
+            disc_number: Some(1),
+            disc_total: Some(2),
+            isrc: Some("GBDUW0000059".to_string()),
+            label: Some("Virgin".to_string()),
+            bpm: Some(125),
+            musicbrainz_track_id: Some("mb-track-1".to_string()),
+            synced_lyrics: Some("[00:01.00] Hello".to_string()),
+            plain_lyrics: Some("Hello".to_string()),
+            ..Default::default()
+        };
+        let sparse = TrackMetadata {
+            track_id: "/com/spotify/track/abc".to_string(),
+            title: "Digital Love".to_string(),
+            artists: vec!["Daft Punk".to_string()],
+            album: "Discovery".to_string(),
+            ..Default::default()
+        };
+        let tags = collect_ffmpeg_tags(&sparse, Some(&enriched));
+        assert!(tags.contains(&("date", "2001-03-12".to_string())));
+        assert!(tags.contains(&("genre", "Electronic".to_string())));
+        assert!(tags.contains(&("track", "3".to_string())));
+        assert!(tags.contains(&("TRACKTOTAL", "14".to_string())));
+        assert!(tags.contains(&("DISCTOTAL", "2".to_string())));
+        assert!(tags.contains(&("ISRC", "GBDUW0000059".to_string())));
+        assert!(tags.contains(&("bpm", "125".to_string())));
+        assert!(tags.contains(&("lyrics", "[00:01.00] Hello".to_string())));
+        assert!(tags.contains(&("UNSYNCEDLYRICS", "Hello".to_string())));
+
+        let mut with_mpris = sparse;
+        with_mpris.content_created = Some("2025-01-01".to_string());
+        with_mpris.genres = vec!["House".to_string()];
+        let tags_mpris = collect_ffmpeg_tags(&with_mpris, Some(&enriched));
+        assert!(tags_mpris.contains(&("date", "2025-01-01".to_string())));
+        assert!(!tags_mpris.contains(&("date", "2001-03-12".to_string())));
+        assert!(tags_mpris.contains(&("genre", "House".to_string())));
+        assert!(!tags_mpris.contains(&("genre", "Electronic".to_string())));
     }
 
     #[cfg(unix)]

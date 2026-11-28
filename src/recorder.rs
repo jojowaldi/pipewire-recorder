@@ -602,7 +602,9 @@ async fn run_daemon_inner(
                     }
                     IpcCommand::SetEnrichment { enabled } => {
                         config.enrichment.enabled = enabled;
-                        if let Err(err) = config.save(&config_path) {
+                        if let Err(err) =
+                            Config::persist_enrichment_enabled(&config_path, Some(enabled))
+                        {
                             warn!(error = %err, "Failed persisting enrichment toggle to config");
                             if let Some(ref em) = emitter {
                                 em.emit_error(format!("failed saving config: {err}"));
@@ -1528,15 +1530,24 @@ async fn maybe_finalize_session(
         };
 
         if let Some(ref en) = enriched
-            && let Some(ref enriched_cover_url) = en.cover_url
             && (cover_bytes.is_none() || cfg.enrichment.prefer_high_res_cover)
-            && let Ok(Some(enriched_bytes)) = fetch_cover_art(enriched_cover_url, &cache).await
         {
-            let should_use = cover_bytes
-                .as_ref()
-                .is_none_or(|orig| enriched_bytes.len() > orig.len());
-            if should_use {
-                cover_bytes = Some(enriched_bytes);
+            for enriched_cover_url in &en.cover_urls {
+                if !enriched_cover_url.starts_with("http://")
+                    && !enriched_cover_url.starts_with("https://")
+                {
+                    continue;
+                }
+                if let Ok(Some(enriched_bytes)) = fetch_cover_art(enriched_cover_url, &cache).await
+                {
+                    let should_use = cover_bytes
+                        .as_ref()
+                        .is_none_or(|orig| enriched_bytes.len() > orig.len());
+                    if should_use {
+                        cover_bytes = Some(enriched_bytes);
+                    }
+                    break;
+                }
             }
         }
 

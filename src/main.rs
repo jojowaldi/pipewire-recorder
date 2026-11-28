@@ -45,15 +45,33 @@ struct Cli {
     pipewire_target: Option<String>,
 
     /// Override virtual PipeWire capture sink + playback loopback (`--virtual-sink` or `--virtual-sink=false`)
-    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
     virtual_sink: Option<bool>,
 
     /// Override 100% unity volume enforcement (`--enforce-unity-volume=true|false`)
-    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
     enforce_unity_volume: Option<bool>,
 
     /// One-shot override for external metadata enrichment (`--enrichment` or `--enrichment=false`)
-    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
     enrichment: Option<bool>,
 
     /// Override audio output format for this invocation (flac, mp3, opus, ogg, m4a, wav)
@@ -214,7 +232,7 @@ async fn main() -> Result<()> {
             check_format_requirements(cfg.audio.format)?;
             recorder::run_daemon(cfg, cfg_path).await
         }
-        Commands::Enrichment { action } => cmd_enrichment(&mut cfg, &cfg_path, action),
+        Commands::Enrichment { action } => cmd_enrichment(&cfg, &cfg_path, action),
         Commands::Format { format, bitrate } => cmd_format(&cfg, &cfg_path, format, bitrate),
         Commands::ListStreams | Commands::InitConfig { .. } => unreachable!(),
         Commands::Status => cmd_status(&cfg, &cfg_path).await,
@@ -241,8 +259,8 @@ fn format_enrichment_providers(cfg: &Config) -> String {
     }
 }
 
-fn cmd_enrichment(cfg: &mut Config, cfg_path: &Path, action: EnrichmentAction) -> Result<()> {
-    match action {
+fn cmd_enrichment(cfg: &Config, cfg_path: &Path, action: EnrichmentAction) -> Result<()> {
+    let new_state = match action {
         EnrichmentAction::Status => {
             println!(
                 "Metadata enrichment : {} (providers: {})",
@@ -256,19 +274,14 @@ fn cmd_enrichment(cfg: &mut Config, cfg_path: &Path, action: EnrichmentAction) -
             println!("Config path         : {}", cfg_path.display());
             return Ok(());
         }
-        EnrichmentAction::On => cfg.enrichment.enabled = true,
-        EnrichmentAction::Off => cfg.enrichment.enabled = false,
-        EnrichmentAction::Toggle => cfg.enrichment.enabled = !cfg.enrichment.enabled,
-    }
+        EnrichmentAction::On => Config::persist_enrichment_enabled(cfg_path, Some(true))?,
+        EnrichmentAction::Off => Config::persist_enrichment_enabled(cfg_path, Some(false))?,
+        EnrichmentAction::Toggle => Config::persist_enrichment_enabled(cfg_path, None)?,
+    };
 
-    cfg.save(cfg_path)?;
     println!(
         "Metadata enrichment {} (persisted to {})",
-        if cfg.enrichment.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        },
+        if new_state { "enabled" } else { "disabled" },
         cfg_path.display()
     );
     Ok(())
@@ -570,6 +583,30 @@ mod tests {
             Some(Commands::Format {
                 format: Some(OutputFormat::Mp3),
                 bitrate: Some(192),
+            })
+        ));
+
+        let enr_run = Cli::try_parse_from(["pipewire-recorder", "--enrichment", "run"])
+            .expect("--enrichment run");
+        assert_eq!(enr_run.enrichment, Some(true));
+        assert!(matches!(enr_run.command, Some(Commands::Run { .. })));
+
+        let enr_false = Cli::try_parse_from(["pipewire-recorder", "--enrichment=false", "run"])
+            .expect("--enrichment=false run");
+        assert_eq!(enr_false.enrichment, Some(false));
+        assert!(matches!(enr_false.command, Some(Commands::Run { .. })));
+
+        let vs_run = Cli::try_parse_from(["pipewire-recorder", "--virtual-sink", "run"])
+            .expect("--virtual-sink run");
+        assert_eq!(vs_run.virtual_sink, Some(true));
+        assert!(matches!(vs_run.command, Some(Commands::Run { .. })));
+
+        let enr_toggle = Cli::try_parse_from(["pipewire-recorder", "enrichment", "toggle"])
+            .expect("enrichment toggle");
+        assert!(matches!(
+            enr_toggle.command,
+            Some(Commands::Enrichment {
+                action: EnrichmentAction::Toggle
             })
         ));
     }
