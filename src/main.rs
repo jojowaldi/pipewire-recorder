@@ -123,9 +123,6 @@ enum Commands {
         /// Preview planned tag/cover/lyrics/ReplayGain updates without modifying files
         #[arg(long)]
         dry_run: bool,
-        /// Only populate missing tags (default; ignored when --force is set)
-        #[arg(long, default_value_t = true)]
-        only_missing: bool,
         /// Overwrite existing tags/covers/ReplayGain values
         #[arg(long)]
         force: bool,
@@ -268,7 +265,6 @@ async fn main() -> Result<()> {
         Commands::Enrich {
             path,
             dry_run,
-            only_missing: _,
             force,
             replay_gain,
             lyrics,
@@ -286,7 +282,10 @@ async fn main() -> Result<()> {
                 metadata,
                 limit,
             };
-            enrich_cmd::run_enrich_command(&cfg, &opts).await?;
+            let summary = enrich_cmd::run_enrich_command(&cfg, &opts).await?;
+            if summary.failed > 0 {
+                anyhow::bail!("enrich completed with {} failed file(s)", summary.failed);
+            }
             Ok(())
         }
         Commands::Format { format, bitrate } => cmd_format(&cfg, &cfg_path, format, bitrate),
@@ -663,6 +662,33 @@ mod tests {
             enr_toggle.command,
             Some(Commands::Enrichment {
                 action: EnrichmentAction::Toggle
+            })
+        ));
+
+        let enrich = Cli::try_parse_from([
+            "pipewire-recorder",
+            "retag",
+            "--path",
+            "/tmp/music",
+            "--dry-run",
+            "--force",
+            "--lyrics",
+            "--cover",
+            "--limit",
+            "5",
+        ])
+        .expect("retag alias with flags");
+        assert!(matches!(
+            enrich.command,
+            Some(Commands::Enrich {
+                path: Some(_),
+                dry_run: true,
+                force: true,
+                lyrics: true,
+                cover: true,
+                metadata: false,
+                replay_gain: false,
+                limit: Some(5),
             })
         ));
     }

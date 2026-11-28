@@ -288,6 +288,13 @@ fn binary_in_path(name: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(name)))
 }
 
+pub fn check_tool_in_path(name: &str) -> Result<()> {
+    if !binary_in_path(name) {
+        anyhow::bail!("required tool '{name}' is not installed or not on PATH");
+    }
+    Ok(())
+}
+
 pub fn check_format_requirements(format: OutputFormat) -> Result<()> {
     match format {
         OutputFormat::Flac => {
@@ -549,7 +556,6 @@ pub async fn encode_and_tag_audio(
                 meta,
                 config,
                 &tmp_output,
-                parent,
                 &unique,
                 cover_bytes,
                 enriched,
@@ -1025,13 +1031,11 @@ async fn write_temp_ffmpeg_and_tags(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn write_temp_flac_and_tags(
     pcm_samples: &[i16],
     meta: &TrackMetadata,
     config: &Config,
     tmp_flac: &Path,
-    parent: &Path,
     unique: &str,
     cover_bytes: Option<&[u8]>,
     enriched: Option<&EnrichedMetadata>,
@@ -1143,7 +1147,8 @@ async fn write_temp_flac_and_tags(
     if let Some(bytes) = cover_bytes
         && let Some(ext @ ("jpg" | "png")) = detect_image_extension(bytes)
     {
-        let cover_path = parent.join(format!(".tmp-cover-{unique}.{ext}"));
+        let cover_path =
+            std::env::temp_dir().join(format!("pipewire-recorder-cover-{unique}.{ext}"));
         tokio::fs::write(&cover_path, bytes)
             .await
             .with_context(|| format!("failed writing temp cover {}", cover_path.display()))?;
@@ -1152,7 +1157,9 @@ async fn write_temp_flac_and_tags(
     }
 
     let meta_out = Command::new("metaflac")
+        .arg("--no-utf8-convert")
         .args(&tag_args)
+        .arg("--")
         .arg(tmp_flac)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1172,6 +1179,7 @@ async fn write_temp_flac_and_tags(
     if config.audio.add_replay_gain {
         let rg_out = Command::new("metaflac")
             .arg("--add-replay-gain")
+            .arg("--")
             .arg(tmp_flac)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -1297,9 +1305,95 @@ pub fn parse_metaflac_list_output(output: &str) -> ExistingFlacInfo {
     info
 }
 
+/// Scans FLAC metadata block headers directly to return `(block_index, picture_data_bytes)`
+/// for every `PICTURE` block without dumping multi-megabyte image payloads through `metaflac --list`.
+fn scan_flac_picture_blocks(path: &Path) -> Result<Vec<(usize, usize)>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("failed opening FLAC file {}", path.display()))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .with_context(|| format!("failed reading FLAC header {}", path.display()))?;
+
+    // Skip an optional prepended ID3v2 tag before the `fLaC` stream marker
+    if &magic[..3] == b"ID3" {
+        let mut rest = [0u8; 6];
+        file.read_exact(&mut rest)
+            .with_context(|| format!("failed reading ID3v2 header in {}", path.display()))?;
+        let flags = rest[1];
+        let id3_len = (((rest[2] & 0x7F) as u64) << 21)
+            | (((rest[3] & 0x7F) as u64) << 14)
+            | (((rest[4] & 0x7F) as u64) << 7)
+            | ((rest[5] & 0x7F) as u64);
+        let footer_len = if flags & 0x10 != 0 { 10 } else { 0 };
+        file.seek(SeekFrom::Current((id3_len + footer_len) as i64))?;
+        file.read_exact(&mut magic).with_context(|| {
+            format!("failed reading FLAC marker after ID3v2 {}", path.display())
+        })?;
+    }
+
+    if &magic != b"fLaC" {
+        return Ok(Vec::new());
+    }
+
+    let mut pictures = Vec::new();
+    let mut block_idx = 0usize;
+    loop {
+        let mut hdr = [0u8; 4];
+        if file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let is_last = (hdr[0] & 0x80) != 0;
+        let block_type = hdr[0] & 0x7F;
+        let block_len = ((hdr[1] as u64) << 16) | ((hdr[2] as u64) << 8) | (hdr[3] as u64);
+        let block_start = file.stream_position()?;
+
+        if block_type == 6 && block_len >= 32 {
+            // PICTURE block layout: type(4) + mime_len(4) + mime + desc_len(4) + desc + dims(16) + data_len(4)
+            let read_u32 = |f: &mut std::fs::File| -> std::io::Result<u32> {
+                let mut b = [0u8; 4];
+                f.read_exact(&mut b)?;
+                Ok(u32::from_be_bytes(b))
+            };
+            let parsed = (|| -> std::io::Result<Option<usize>> {
+                let _pic_type = read_u32(&mut file)?;
+                let mime_len = read_u32(&mut file)? as u64;
+                if 8 + mime_len + 4 > block_len {
+                    return Ok(None);
+                }
+                file.seek(SeekFrom::Current(mime_len as i64))?;
+                let desc_len = read_u32(&mut file)? as u64;
+                if 12 + mime_len + desc_len + 20 > block_len {
+                    return Ok(None);
+                }
+                file.seek(SeekFrom::Current((desc_len + 16) as i64))?;
+                let data_len = read_u32(&mut file)? as usize;
+                Ok(Some(data_len))
+            })();
+            if let Ok(Some(data_len)) = parsed {
+                pictures.push((block_idx, data_len));
+            }
+        }
+
+        if is_last {
+            break;
+        }
+        file.seek(SeekFrom::Start(block_start + block_len))?;
+        block_idx += 1;
+    }
+
+    Ok(pictures)
+}
+
 pub async fn read_flac_info(path: &Path) -> Result<ExistingFlacInfo> {
     let output = Command::new("metaflac")
-        .args(["--list", "--block-type=STREAMINFO,VORBIS_COMMENT,PICTURE"])
+        .args([
+            "--no-utf8-convert",
+            "--list",
+            "--block-type=STREAMINFO,VORBIS_COMMENT",
+            "--",
+        ])
         .arg(path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1318,7 +1412,10 @@ pub async fn read_flac_info(path: &Path) -> Result<ExistingFlacInfo> {
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_metaflac_list_output(&text))
+    let mut info = parse_metaflac_list_output(&text);
+    let pictures = scan_flac_picture_blocks(path)?;
+    info.picture_bytes = pictures.into_iter().map(|(_, len)| len).max();
+    Ok(info)
 }
 
 pub async fn retag_flac_in_place(
@@ -1328,37 +1425,39 @@ pub async fn retag_flac_in_place(
     replace_cover: bool,
     add_replay_gain: bool,
 ) -> Result<()> {
+    let cleaned_tags: Vec<(String, String)> = tags_to_set
+        .iter()
+        .filter_map(|(key, value)| {
+            let upper = key.trim().to_ascii_uppercase();
+            if upper.is_empty() {
+                return None;
+            }
+            let clean = if matches!(upper.as_str(), "LYRICS" | "UNSYNCEDLYRICS") {
+                sanitize_multiline_tag_value(value)
+            } else {
+                sanitize_tag_value(value)
+            };
+            (!clean.is_empty()).then_some((upper, clean))
+        })
+        .collect();
+
     let mut args: Vec<String> = Vec::new();
     let mut removed_keys: HashSet<String> = HashSet::new();
 
-    for (key, _) in tags_to_set {
-        let upper = key.trim().to_ascii_uppercase();
-        if !upper.is_empty() && removed_keys.insert(upper.clone()) {
+    for (upper, _) in &cleaned_tags {
+        if removed_keys.insert(upper.clone()) {
             args.push(format!("--remove-tag={upper}"));
         }
     }
 
-    for (key, value) in tags_to_set {
-        let upper = key.trim().to_ascii_uppercase();
-        let clean = if matches!(upper.as_str(), "LYRICS" | "UNSYNCEDLYRICS") {
-            sanitize_multiline_tag_value(value)
-        } else {
-            sanitize_tag_value(value)
-        };
-        if !upper.is_empty() && !clean.is_empty() {
-            args.push(format!("--set-tag={upper}={clean}"));
-        }
+    for (upper, clean) in &cleaned_tags {
+        args.push(format!("--set-tag={upper}={clean}"));
     }
 
     let mut cover_tmp_path: Option<PathBuf> = None;
     if let Some(bytes) = cover_bytes
         && let Some(ext @ ("jpg" | "png")) = detect_image_extension(bytes)
     {
-        if replace_cover {
-            args.push("--remove".to_string());
-            args.push("--block-type=PICTURE".to_string());
-        }
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let unique = format!(
             "{}-{}",
             std::process::id(),
@@ -1367,7 +1466,8 @@ pub async fn retag_flac_in_place(
                 .unwrap_or_default()
                 .as_nanos()
         );
-        let cover_path = parent.join(format!(".tmp-retag-cover-{unique}.{ext}"));
+        let cover_path =
+            std::env::temp_dir().join(format!("pipewire-recorder-retag-cover-{unique}.{ext}"));
         tokio::fs::write(&cover_path, bytes)
             .await
             .with_context(|| format!("failed writing temp cover {}", cover_path.display()))?;
@@ -1377,7 +1477,9 @@ pub async fn retag_flac_in_place(
 
     if !args.is_empty() {
         let meta_out = Command::new("metaflac")
+            .arg("--no-utf8-convert")
             .args(&args)
+            .arg("--")
             .arg(path)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -1400,9 +1502,42 @@ pub async fn retag_flac_in_place(
         }
     }
 
+    // Remove superseded PICTURE blocks only AFTER importing the new cover succeeded,
+    // using a separate major operation so metaflac does not reject mixed operations
+    // and existing artwork is never lost if importing the new cover fails.
+    if replace_cover && cover_tmp_path.is_some() {
+        let picture_blocks = scan_flac_picture_blocks(path)?;
+        if picture_blocks.len() > 1 {
+            let old_numbers: Vec<String> = picture_blocks[..picture_blocks.len() - 1]
+                .iter()
+                .map(|(idx, _)| idx.to_string())
+                .collect();
+            let rm_out = Command::new("metaflac")
+                .arg("--remove")
+                .arg(format!("--block-number={}", old_numbers.join(",")))
+                .arg("--")
+                .arg(path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .await
+                .context("failed to execute metaflac --remove for replaced cover")?;
+            if !rm_out.status.success() {
+                let stderr = String::from_utf8_lossy(&rm_out.stderr);
+                anyhow::bail!(
+                    "metaflac failed removing previous cover for {} ({}): {}",
+                    path.display(),
+                    rm_out.status,
+                    stderr.trim()
+                );
+            }
+        }
+    }
+
     if add_replay_gain {
         let rg_out = Command::new("metaflac")
             .arg("--add-replay-gain")
+            .arg("--")
             .arg(path)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

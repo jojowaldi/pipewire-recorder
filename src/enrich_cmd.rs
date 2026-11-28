@@ -4,11 +4,12 @@ use anyhow::{Context, Result};
 use tokio::sync::Mutex;
 use tracing::warn;
 
-use crate::config::Config;
+use crate::config::{Config, EnrichmentConfig};
 use crate::enrichment::{EnrichedMetadata, EnrichmentClient, TrackLookupQuery, write_lrc_sidecar};
 use crate::index::RecordedIndex;
 use crate::tagger::{
-    CoverArtCache, ExistingFlacInfo, fetch_cover_art, read_flac_info, retag_flac_in_place,
+    CoverArtCache, ExistingFlacInfo, check_tool_in_path, fetch_cover_art, read_flac_info,
+    retag_flac_in_place,
 };
 
 #[derive(Debug, Clone)]
@@ -61,10 +62,13 @@ pub fn discover_flac_files(path: &Path) -> Result<Vec<PathBuf>> {
         let entries = std::fs::read_dir(&dir)
             .with_context(|| format!("failed reading directory {}", dir.display()))?;
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
             let p = entry.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 stack.push(p);
-            } else if is_flac_file(&p) {
+            } else if ft.is_file() && is_flac_file(&p) {
                 files.push(p);
             }
         }
@@ -184,9 +188,65 @@ pub fn plan_tag_updates(
     updates
 }
 
+fn per_file_enrichment_config(
+    base_cfg: &EnrichmentConfig,
+    existing: &ExistingFlacInfo,
+    lrc_path: &Path,
+    want_metadata: bool,
+    want_lyrics: bool,
+    want_cover: bool,
+    force: bool,
+) -> Option<EnrichmentConfig> {
+    let file_needs_lyrics = want_lyrics
+        && (force
+            || !existing.has_tag("LYRICS")
+            || !existing.has_tag("UNSYNCEDLYRICS")
+            || (base_cfg.write_lrc_sidecar && !lrc_path.exists()));
+
+    let file_needs_cover =
+        want_cover && (force || existing.picture_bytes.is_none() || base_cfg.prefer_high_res_cover);
+
+    let file_needs_metadata = want_metadata
+        && (force
+            || [
+                "DATE",
+                "ORIGINALDATE",
+                "GENRE",
+                "TRACKNUMBER",
+                "TRACKTOTAL",
+                "DISCNUMBER",
+                "ISRC",
+                "LABEL",
+                "MUSICBRAINZ_TRACKID",
+                "MUSICBRAINZ_ALBUMID",
+                "MUSICBRAINZ_ARTISTID",
+            ]
+            .iter()
+            .any(|k| !existing.has_tag(k))
+            || (base_cfg.deezer_itunes
+                && (!existing.has_tag("DISCTOTAL") || !existing.has_tag("BPM"))));
+
+    let need_catalog = file_needs_metadata || file_needs_cover;
+    let mut cfg = base_cfg.clone();
+    cfg.musicbrainz = base_cfg.musicbrainz && need_catalog;
+    cfg.deezer_itunes = base_cfg.deezer_itunes && need_catalog;
+    cfg.lrclib = base_cfg.lrclib && file_needs_lyrics;
+
+    if cfg.musicbrainz || cfg.deezer_itunes || cfg.lrclib {
+        Some(cfg)
+    } else {
+        None
+    }
+}
+
 pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<EnrichSummary> {
     let (want_metadata, want_lyrics, want_cover, want_replay_gain) = opts.effective_tasks();
     let needs_network = want_metadata || want_lyrics || want_cover;
+
+    check_tool_in_path("metaflac")?;
+    if needs_network {
+        check_tool_in_path("curl")?;
+    }
 
     let mut summary = EnrichSummary::default();
     let targets: Vec<PathBuf> = if let Some(ref custom_path) = opts.path {
@@ -253,15 +313,26 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
         let title = existing.first_tag("TITLE").unwrap_or("").to_string();
         let artist = existing.first_tag("ARTIST").unwrap_or("").to_string();
         let album = existing.first_tag("ALBUM").unwrap_or("").to_string();
+        let lrc_path = file_path.with_extension("lrc");
 
-        let enriched = if needs_network && !title.is_empty() {
+        let enriched = if needs_network
+            && !title.is_empty()
+            && let Some(file_cfg) = per_file_enrichment_config(
+                &effective_enrichment_cfg,
+                &existing,
+                &lrc_path,
+                want_metadata,
+                want_lyrics,
+                want_cover,
+                opts.force,
+            ) {
             let query = TrackLookupQuery {
                 title: title.clone(),
                 artist: artist.clone(),
                 album: album.clone(),
                 duration_ms: existing.duration_ms,
             };
-            client.enrich_query(&query, &effective_enrichment_cfg).await
+            client.enrich_query(&query, &file_cfg).await
         } else {
             EnrichedMetadata::default()
         };
@@ -305,7 +376,6 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
                 || !existing.has_tag("REPLAYGAIN_TRACK_GAIN")
                 || !existing.has_tag("REPLAYGAIN_TRACK_PEAK"));
 
-        let lrc_path = file_path.with_extension("lrc");
         let needs_lrc_sidecar = want_lyrics
             && cfg.enrichment.write_lrc_sidecar
             && enriched.synced_lyrics.is_some()
@@ -365,6 +435,12 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
             && let Err(err) = write_lrc_sidecar(&file_path, synced).await
         {
             warn!(path = %file_path.display(), error = %err, "Failed writing .lrc sidecar");
+            eprintln!(
+                "{step} FAIL  {} (failed writing .lrc sidecar: {err})",
+                file_path.display()
+            );
+            summary.failed += 1;
+            continue;
         }
 
         println!(
@@ -497,25 +573,44 @@ mod tests {
         assert!(after.has_tag("REPLAYGAIN_TRACK_GAIN"));
         assert!(after.has_tag("REPLAYGAIN_TRACK_PEAK"));
 
-        // Re-running with --only-missing skips the track
+        // Re-running without --force skips the track
         let second = run_enrich_command(&cfg, &real_opts).await.unwrap();
         assert_eq!(second.skipped, 1);
         assert_eq!(second.updated, 0);
     }
 
+    // Minimal valid 1x1 red PNG (69 bytes) and 2x1 PNG (72 bytes)
+    const TINY_PNG_1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    const TINY_PNG_2: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x7D,
+        0x1D, 0x26, 0x88, 0x00, 0x00, 0x00, 0x0F, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0xC0, 0xF0, 0x9F, 0x01, 0x00, 0x05, 0xFE, 0x02, 0xFE, 0x88, 0x29, 0xCE, 0x4B,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
     #[tokio::test]
-    async fn retag_in_place_preserves_untouched_tags() {
+    async fn retag_in_place_preserves_untouched_tags_and_replaces_cover_safely() {
         let dir = tempfile::tempdir().unwrap();
-        let flac_path = dir.path().join("track.flac");
+        // Include a `|` in directory name to verify metaflac picture import isn't broken by path chars
+        let flac_path = dir.path().join("Artist | Guest/-track.flac");
         create_sample_flac(&flac_path).await;
 
+        // First add tags + initial cover
         retag_flac_in_place(
             &flac_path,
             &[
                 ("GENRE".to_string(), "Electronic".to_string()),
                 ("LYRICS".to_string(), "Line 1\nLine 2".to_string()),
+                ("ARTIST".to_string(), "Björk".to_string()),
             ],
-            None,
+            Some(TINY_PNG_1),
             false,
             false,
         )
@@ -524,8 +619,110 @@ mod tests {
 
         let info = read_flac_info(&flac_path).await.unwrap();
         assert_eq!(info.first_tag("TITLE"), Some("Retro Track"));
-        assert_eq!(info.first_tag("ARTIST"), Some("Retro Artist"));
+        assert_eq!(info.first_tag("ARTIST"), Some("Björk"));
         assert_eq!(info.first_tag("GENRE"), Some("Electronic"));
         assert_eq!(info.first_tag("LYRICS"), Some("Line 1\nLine 2"));
+        assert_eq!(info.picture_bytes, Some(TINY_PNG_1.len()));
+
+        // Replace existing cover together with tag updates (previously failed with mixed metaflac ops)
+        retag_flac_in_place(
+            &flac_path,
+            &[
+                ("LABEL".to_string(), "Warp".to_string()),
+                // Blank / control-only value must NOT remove existing DATE tag
+                ("DATE".to_string(), " \0\n ".to_string()),
+            ],
+            Some(TINY_PNG_2),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let after_replace = read_flac_info(&flac_path).await.unwrap();
+        assert_eq!(after_replace.first_tag("TITLE"), Some("Retro Track"));
+        assert_eq!(after_replace.first_tag("DATE"), Some("2020-01-01"));
+        assert_eq!(after_replace.first_tag("LABEL"), Some("Warp"));
+        assert_eq!(after_replace.picture_bytes, Some(TINY_PNG_2.len()));
+
+        // Verify only 1 PICTURE block remains (old one removed, not duplicated)
+        let pic_list = std::process::Command::new("metaflac")
+            .args(["--list", "--block-type=PICTURE", "--"])
+            .arg(&flac_path)
+            .output()
+            .unwrap();
+        let pic_text = String::from_utf8_lossy(&pic_list.stdout);
+        assert_eq!(pic_text.matches("type: 6 (PICTURE)").count(), 1);
+
+        // Corrupt replacement cover must fail WITHOUT deleting the existing valid cover
+        let corrupt_jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x00];
+        assert!(
+            retag_flac_in_place(&flac_path, &[], Some(&corrupt_jpg), true, false)
+                .await
+                .is_err()
+        );
+        let after_corrupt = read_flac_info(&flac_path).await.unwrap();
+        assert_eq!(after_corrupt.picture_bytes, Some(TINY_PNG_2.len()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_flac_files_ignores_symlink_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("Artist");
+        std::fs::create_dir_all(&sub).unwrap();
+        let track = sub.join("01.flac");
+        std::fs::write(&track, b"stub").unwrap();
+        std::os::unix::fs::symlink(dir.path(), sub.join("loop")).unwrap();
+
+        let found = discover_flac_files(dir.path()).unwrap();
+        assert_eq!(found, vec![track]);
+    }
+
+    #[test]
+    fn per_file_enrichment_config_skips_complete_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let lrc_path = dir.path().join("song.lrc");
+        let mut base = EnrichmentConfig {
+            enabled: true,
+            musicbrainz: true,
+            lrclib: true,
+            deezer_itunes: false,
+            prefer_high_res_cover: false,
+            write_lrc_sidecar: false,
+            timeout_secs: 10,
+        };
+
+        let mut complete = ExistingFlacInfo {
+            picture_bytes: Some(50_000),
+            ..Default::default()
+        };
+        complete
+            .tags
+            .insert("LYRICS".to_string(), vec!["[00:01.00] Hi".to_string()]);
+        complete
+            .tags
+            .insert("UNSYNCEDLYRICS".to_string(), vec!["Hi".to_string()]);
+
+        // Already has lyrics -> lyrics-only run skips network completely
+        assert!(
+            per_file_enrichment_config(&base, &complete, &lrc_path, false, true, false, false)
+                .is_none()
+        );
+        // Already has cover & prefer_high_res_cover=false -> cover-only run skips network completely
+        assert!(
+            per_file_enrichment_config(&base, &complete, &lrc_path, false, false, true, false)
+                .is_none()
+        );
+        // Force or prefer_high_res_cover enables catalog lookup
+        assert!(
+            per_file_enrichment_config(&base, &complete, &lrc_path, false, false, true, true)
+                .is_some()
+        );
+        base.prefer_high_res_cover = true;
+        assert!(
+            per_file_enrichment_config(&base, &complete, &lrc_path, false, false, true, false)
+                .is_some()
+        );
     }
 }
