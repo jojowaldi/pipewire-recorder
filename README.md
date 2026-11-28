@@ -224,6 +224,7 @@ pipewire-recorder verify-index         # Prune entries whose FLAC files no longe
 | `--pipewire-target <TARGET>` | Override `stream.pipewire_target` |
 | `--virtual-sink[=true\|false]` | Override `stream.virtual_sink.enabled` |
 | `--enforce-unity-volume[=true\|false]` | Override `stream.enforce_unity_volume` |
+| `--track-end-grace-ms <MS>` | Override `completeness.track_end_grace_ms` (0 = off) |
 
 ---
 

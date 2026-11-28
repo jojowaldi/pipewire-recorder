@@ -50,6 +50,10 @@ struct Cli {
     #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
     enforce_unity_volume: Option<bool>,
 
+    /// Override how close to the end of a track a jump back counts as the track ending, in ms (0 = off)
+    #[arg(long, global = true)]
+    track_end_grace_ms: Option<u64>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -161,6 +165,9 @@ async fn main() -> Result<()> {
     }
     if let Some(unity) = cli.enforce_unity_volume {
         cfg.stream.enforce_unity_volume = unity;
+    }
+    if let Some(grace) = cli.track_end_grace_ms {
+        cfg.completeness.track_end_grace_ms = grace;
     }
 
     match cli.command.unwrap_or(Commands::Run {
