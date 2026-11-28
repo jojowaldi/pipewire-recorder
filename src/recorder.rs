@@ -1100,9 +1100,13 @@ async fn run_daemon_inner(
 async fn pause_if_routed(conn: &Connection, bus: Option<&str>, routed: bool) {
     if routed
         && let Some(bus) = bus
-        && let Err(err) = pause_player(conn, bus).await
+        // a hung player must not stall shutdown
+        && let Err(err) =
+            tokio::time::timeout(Duration::from_millis(500), pause_player(conn, bus)).await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
     {
-        debug!(error = %err, "Failed pausing player before leaving the capture sink");
+        debug!(error = %err, "Player did not pause before leaving the capture sink");
     }
 }
 
