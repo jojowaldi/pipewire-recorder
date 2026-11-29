@@ -36,6 +36,18 @@ impl EnrichmentRecord {
         self.answered.iter().any(|p| p == provider)
     }
 
+    pub fn is_expired(&self, now_unix: u64, recheck_after_days: u64) -> bool {
+        if recheck_after_days == 0 {
+            return false;
+        }
+        let max_age_secs = recheck_after_days.saturating_mul(86_400);
+        now_unix.saturating_sub(self.checked_at_unix) >= max_age_secs
+    }
+
+    pub fn covers_all(&self, required: &[&str]) -> bool {
+        required.iter().all(|p| self.has_answered(p))
+    }
+
     pub fn merge_answered(
         &mut self,
         checked_at_unix: u64,
@@ -146,6 +158,25 @@ impl RecordedIndex {
             duration_ms,
             enrichment,
         });
+    }
+
+    pub fn find_by_path(&self, path: &Path) -> Option<&RecordedEntry> {
+        self.entries.iter().find(|e| e.file_path == path)
+    }
+
+    pub fn set_enrichment_for_path(
+        &mut self,
+        path: &Path,
+        enrichment: Option<EnrichmentRecord>,
+    ) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.file_path == path) else {
+            return false;
+        };
+        if entry.enrichment == enrichment {
+            return false;
+        }
+        entry.enrichment = enrichment;
+        true
     }
 
     pub fn prune_missing(&mut self) -> usize {
@@ -439,13 +470,28 @@ mod tests {
         assert_eq!(rec.answered, vec!["musicbrainz", "lrclib"]);
         assert!(rec.has_answered("musicbrainz"));
         assert!(!rec.has_answered("deezer_itunes"));
+        assert!(rec.covers_all(&["musicbrainz", "lrclib"]));
+        assert!(!rec.covers_all(&["musicbrainz", "deezer_itunes"]));
 
-        index.entries[0].enrichment = Some(rec.clone());
+        let thirty_days = 30 * 86_400;
+        assert!(!rec.is_expired(1_764_370_000 + thirty_days - 1, 30));
+        assert!(rec.is_expired(1_764_370_000 + thirty_days, 30));
+        assert!(!rec.is_expired(1_764_370_000 + 365 * 86_400, 0));
+
+        let path = Path::new("/music/time.flac");
+        assert!(!index.set_enrichment_for_path(Path::new("/music/other.flac"), Some(rec.clone())));
+        assert!(index.set_enrichment_for_path(path, Some(rec.clone())));
+        assert!(!index.set_enrichment_for_path(path, Some(rec.clone())));
 
         let dir = tempfile::tempdir().unwrap();
         let idx_path = dir.path().join("recorded_index.json");
         index.save(&idx_path).unwrap();
         let reloaded = RecordedIndex::load(&idx_path).unwrap();
-        assert_eq!(reloaded.entries[0].enrichment.as_ref(), Some(&rec));
+        assert_eq!(
+            reloaded
+                .find_by_path(path)
+                .and_then(|e| e.enrichment.as_ref()),
+            Some(&rec)
+        );
     }
 }

@@ -167,6 +167,9 @@ enum Commands {
         /// Preview planned tag/cover/lyrics/ReplayGain updates without modifying files
         #[arg(long)]
         dry_run: bool,
+        /// Re-query tracks for missing fields even if already checked in the index
+        #[arg(long)]
+        recheck: bool,
         /// Overwrite existing tags/covers/ReplayGain values
         #[arg(long)]
         force: bool,
@@ -337,6 +340,7 @@ async fn main() -> Result<()> {
         Commands::Enrich {
             path,
             dry_run,
+            recheck,
             force,
             replay_gain,
             lyrics,
@@ -347,6 +351,7 @@ async fn main() -> Result<()> {
             let opts = enrich_cmd::EnrichOptions {
                 path,
                 dry_run,
+                recheck,
                 force,
                 replay_gain,
                 lyrics,
@@ -778,6 +783,7 @@ mod tests {
             "--path",
             "/tmp/music",
             "--dry-run",
+            "--recheck",
             "--force",
             "--lyrics",
             "--cover",
@@ -790,6 +796,7 @@ mod tests {
             Some(Commands::Enrich {
                 path: Some(_),
                 dry_run: true,
+                recheck: true,
                 force: true,
                 lyrics: true,
                 cover: true,

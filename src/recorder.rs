@@ -11,9 +11,7 @@ use zbus::message::Type;
 use zbus::{Connection, MatchRule, MessageStream};
 
 use crate::config::Config;
-use crate::enrichment::{
-    EnrichmentClient, PROVIDER_LRCLIB, TrackLookupQuery, write_lrc_sidecar,
-};
+use crate::enrichment::{EnrichmentClient, PROVIDER_LRCLIB, TrackLookupQuery, write_lrc_sidecar};
 use crate::index::{EnrichmentRecord, RecordedIndex, now_unix, render_track_path};
 use rust_i18n::t;
 
