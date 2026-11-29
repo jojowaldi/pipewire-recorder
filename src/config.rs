@@ -438,7 +438,7 @@ impl Config {
         Ok(())
     }
 
-    fn update_on_disk<T>(path: &Path, f: impl FnOnce(&mut Self) -> T) -> Result<T> {
+    pub fn update_on_disk<T>(path: &Path, f: impl FnOnce(&mut Self) -> T) -> Result<T> {
         let mut disk_cfg = if path.exists() {
             Self::load_from_path(path)?
         } else {
@@ -489,50 +489,6 @@ impl Config {
         })
     }
 
-    /// Persist only `stream.virtual_sink.enabled` to disk without overwriting other fields.
-    pub fn persist_virtual_sink_enabled(path: &Path, enabled: bool) -> Result<()> {
-        Self::update_on_disk(path, |disk_cfg| {
-            disk_cfg.stream.virtual_sink.enabled = enabled;
-        })
-    }
-
-    /// Persist only `stream.enforce_unity_volume` to disk without overwriting other fields.
-    pub fn persist_enforce_unity_volume(path: &Path, enabled: bool) -> Result<()> {
-        Self::update_on_disk(path, |disk_cfg| {
-            disk_cfg.stream.enforce_unity_volume = enabled;
-        })
-    }
-
-    /// Persist only `stream.mpris_player` and `stream.pipewire_target` to disk without overwriting other fields.
-    pub fn persist_target(path: &Path, mpris_player: &str, pipewire_target: &str) -> Result<()> {
-        Self::update_on_disk(path, |disk_cfg| {
-            disk_cfg.stream.mpris_player = mpris_player.to_string();
-            disk_cfg.stream.pipewire_target = pipewire_target.to_string();
-        })
-    }
-
-    /// Persist only `completeness.track_end_grace_ms` to disk without overwriting other fields.
-    pub fn persist_track_end_grace_ms(path: &Path, track_end_grace_ms: u64) -> Result<()> {
-        Self::update_on_disk(path, |disk_cfg| {
-            disk_cfg.completeness.track_end_grace_ms = track_end_grace_ms;
-        })
-    }
-
-    /// Persist only `output_dir` to disk without overwriting other fields.
-    pub fn persist_output_dir(path: &Path, output_dir: &str) -> Result<()> {
-        Self::update_on_disk(path, |disk_cfg| {
-            disk_cfg.output_dir = output_dir.to_string();
-        })
-    }
-
-    /// Persist only `language` to disk (`None` or empty clears it so the system locale is used).
-    pub fn persist_language(path: &Path, language: Option<&str>) -> Result<()> {
-        let normalized = normalize_language(language);
-        Self::update_on_disk(path, |disk_cfg| {
-            disk_cfg.language = normalized;
-        })
-    }
-
     pub fn resolved_output_dir(&self) -> PathBuf {
         expand_path(&self.output_dir)
     }
@@ -542,22 +498,21 @@ impl Config {
     }
 }
 
-pub fn normalize_language(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+pub fn normalize_language(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|value| !value.is_empty())
 }
 
 /// Configured/CLI language, else the first set of LC_ALL, LC_MESSAGES, LANG, like the C library picks it.
 /// "de_DE.UTF-8" -> "de"; no translation (e.g. "C") -> English.
 pub fn pick_language(override_lang: Option<&str>) -> String {
-    let chosen = normalize_language(override_lang).or_else(|| {
-        ["LC_ALL", "LC_MESSAGES", "LANG"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok())
-            .find(|value| !value.is_empty())
-    });
-    language_code(chosen.as_deref().unwrap_or(""))
+    if let Some(lang) = normalize_language(override_lang) {
+        return language_code(lang);
+    }
+    let env_lang = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.is_empty());
+    language_code(env_lang.as_deref().unwrap_or(""))
 }
 
 pub fn language_code(value: &str) -> String {
@@ -845,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn persist_stream_settings_preserves_other_disk_settings() {
+    fn update_on_disk_preserves_untouched_settings_and_roundtrips_language() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         let on_disk = Config {
@@ -854,9 +809,15 @@ mod tests {
         };
         on_disk.save(&path).unwrap();
 
-        Config::persist_virtual_sink_enabled(&path, true).unwrap();
-        Config::persist_enforce_unity_volume(&path, false).unwrap();
-        Config::persist_target(&path, "vlc", "vlc-stream").unwrap();
+        Config::update_on_disk(&path, |c| {
+            c.stream.virtual_sink.enabled = true;
+            c.stream.enforce_unity_volume = false;
+            c.stream.mpris_player = "vlc".to_string();
+            c.stream.pipewire_target = "vlc-stream".to_string();
+            c.completeness.track_end_grace_ms = 0;
+            c.language = normalize_language(Some(" de ")).map(str::to_owned);
+        })
+        .unwrap();
 
         let reloaded = Config::load_from_path(&path).unwrap();
         assert_eq!(reloaded.output_dir, "/kept/music");
@@ -864,53 +825,21 @@ mod tests {
         assert!(!reloaded.stream.enforce_unity_volume);
         assert_eq!(reloaded.stream.mpris_player, "vlc");
         assert_eq!(reloaded.stream.pipewire_target, "vlc-stream");
-    }
-
-    #[test]
-    fn persist_track_end_grace_and_output_dir_preserves_other_disk_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.yaml");
-        let mut on_disk = Config::default();
-        on_disk.stream.mpris_player = "firefox".to_string();
-        on_disk.save(&path).unwrap();
-
-        Config::persist_track_end_grace_ms(&path, 0).unwrap();
-        Config::persist_output_dir(&path, "~/Recordings/New").unwrap();
-
-        let reloaded = Config::load_from_path(&path).unwrap();
         assert_eq!(reloaded.completeness.track_end_grace_ms, 0);
-        assert_eq!(reloaded.output_dir, "~/Recordings/New");
-        assert_eq!(reloaded.stream.mpris_player, "firefox");
-    }
+        assert_eq!(reloaded.language.as_deref(), Some("de"));
 
-    #[test]
-    fn persist_language_sets_and_clears_while_preserving_other_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.yaml");
-        let on_disk = Config {
-            output_dir: "/kept/music".to_string(),
-            ..Default::default()
-        };
-        on_disk.save(&path).unwrap();
-
-        Config::persist_language(&path, Some(" de ")).unwrap();
-        let after_set = Config::load_from_path(&path).unwrap();
-        assert_eq!(after_set.language.as_deref(), Some("de"));
-        assert_eq!(after_set.output_dir, "/kept/music");
-
-        Config::persist_language(&path, Some("   ")).unwrap();
-        let after_empty = Config::load_from_path(&path).unwrap();
-        assert!(after_empty.language.is_none());
-        assert_eq!(after_empty.output_dir, "/kept/music");
-
-        Config::persist_language(&path, Some("en")).unwrap();
-        Config::persist_language(&path, None).unwrap();
-        let after_clear = Config::load_from_path(&path).unwrap();
-        assert!(after_clear.language.is_none());
+        Config::update_on_disk(&path, |c| {
+            c.language = normalize_language(Some("   ")).map(str::to_owned);
+        })
+        .unwrap();
+        assert!(Config::load_from_path(&path).unwrap().language.is_none());
     }
 
     #[test]
     fn language_code_falls_back_to_english() {
+        assert_eq!(normalize_language(Some(" de ")), Some("de"));
+        assert_eq!(normalize_language(Some("   ")), None);
+        assert_eq!(normalize_language(None), None);
         assert_eq!(language_code("de_DE.UTF-8"), "de");
         assert_eq!(language_code("C"), "en");
         assert_eq!(language_code(""), "en");

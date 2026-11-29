@@ -271,7 +271,7 @@ async fn main() -> Result<()> {
         cfg.output_dir = out;
     }
     if let Some(lang) = cli.language {
-        cfg.language = normalize_language(Some(&lang));
+        cfg.language = normalize_language(Some(&lang)).map(str::to_owned);
     }
     rust_i18n::set_locale(&pick_language(cfg.language.as_deref()));
     if let Some(player) = cli.player {
@@ -572,12 +572,7 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
         );
     }
     let effective_lang = pick_language(cfg.language.as_deref());
-    match cfg
-        .language
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    match normalize_language(cfg.language.as_deref()) {
         Some(configured) if configured == effective_lang => {
             println!("Language            : {effective_lang}");
         }

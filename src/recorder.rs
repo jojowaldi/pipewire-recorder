@@ -173,7 +173,7 @@ impl RecordingSession {
     pub fn is_track_end(&self, grace_ms: u64) -> bool {
         grace_ms > 0
             && self.meta.length_us > 0
-            && self.captured_ms() + grace_ms >= self.meta.duration_ms()
+            && self.captured_ms().saturating_add(grace_ms) >= self.meta.duration_ms()
     }
 
     pub fn truncate_to_track_length(&mut self) {
@@ -322,6 +322,19 @@ fn report_persist_result<T>(res: Result<T>, setting: &str, emitter: Option<&IpcE
             em.emit_error(t!("error.save_config", err = format!("{err:#}")));
         }
     }
+}
+
+fn persist_setting(
+    config_path: &Path,
+    setting: &str,
+    emitter: Option<&IpcEmitter>,
+    update: impl FnOnce(&mut Config),
+) {
+    report_persist_result(
+        Config::update_on_disk(config_path, update),
+        setting,
+        emitter,
+    );
 }
 
 async fn emit_recent_tracks(emitter: &IpcEmitter, index: &Arc<Mutex<RecordedIndex>>, limit: usize) {
@@ -651,11 +664,9 @@ async fn run_daemon_inner(
                     }
                     IpcCommand::SetVirtualSink { enabled } => {
                         config.stream.virtual_sink.enabled = enabled;
-                        report_persist_result(
-                            Config::persist_virtual_sink_enabled(&config_path, enabled),
-                            "virtual_sink",
-                            emitter.as_ref(),
-                        );
+                        persist_setting(&config_path, "virtual_sink", emitter.as_ref(), |c| {
+                            c.stream.virtual_sink.enabled = enabled;
+                        });
                         info!(enabled, "Updated virtual sink setting via IPC");
                         if enabled {
                             ensure_virtual_sink_running(
@@ -694,10 +705,11 @@ async fn run_daemon_inner(
                     }
                     IpcCommand::SetEnforceUnityVolume { enabled } => {
                         config.stream.enforce_unity_volume = enabled;
-                        report_persist_result(
-                            Config::persist_enforce_unity_volume(&config_path, enabled),
+                        persist_setting(
+                            &config_path,
                             "enforce_unity_volume",
                             emitter.as_ref(),
+                            |c| c.stream.enforce_unity_volume = enabled,
                         );
                         info!(enabled, "Updated enforce_unity_volume setting via IPC");
                     }
@@ -795,15 +807,10 @@ async fn run_daemon_inner(
                         }
                         config.stream.mpris_player = mpris_player;
                         config.stream.pipewire_target = pipewire_target;
-                        report_persist_result(
-                            Config::persist_target(
-                                &config_path,
-                                &config.stream.mpris_player,
-                                &config.stream.pipewire_target,
-                            ),
-                            "target",
-                            emitter.as_ref(),
-                        );
+                        persist_setting(&config_path, "target", emitter.as_ref(), |c| {
+                            c.stream.mpris_player = config.stream.mpris_player.clone();
+                            c.stream.pipewire_target = config.stream.pipewire_target.clone();
+                        });
                         active_bus = find_active_player_bus(&conn, &config.stream.mpris_player)
                             .await
                             .ok()
@@ -852,10 +859,11 @@ async fn run_daemon_inner(
                     }
                     IpcCommand::SetTrackEndGrace { track_end_grace_ms } => {
                         config.completeness.track_end_grace_ms = track_end_grace_ms;
-                        report_persist_result(
-                            Config::persist_track_end_grace_ms(&config_path, track_end_grace_ms),
+                        persist_setting(
+                            &config_path,
                             "track_end_grace_ms",
                             emitter.as_ref(),
+                            |c| c.completeness.track_end_grace_ms = track_end_grace_ms,
                         );
                         info!(track_end_grace_ms, "Updated track_end_grace_ms via IPC");
                     }
@@ -868,11 +876,9 @@ async fn run_daemon_inner(
                             }
                         } else {
                             config.output_dir = trimmed.to_string();
-                            report_persist_result(
-                                Config::persist_output_dir(&config_path, &config.output_dir),
-                                "output_dir",
-                                emitter.as_ref(),
-                            );
+                            persist_setting(&config_path, "output_dir", emitter.as_ref(), |c| {
+                                c.output_dir = config.output_dir.clone();
+                            });
                             info!(
                                 output_dir = %config.resolved_output_dir().display(),
                                 "Updated output_dir via IPC"
@@ -880,14 +886,13 @@ async fn run_daemon_inner(
                         }
                     }
                     IpcCommand::SetLanguage { language } => {
-                        config.language = crate::config::normalize_language(language.as_deref());
+                        config.language = crate::config::normalize_language(language.as_deref())
+                            .map(str::to_owned);
                         let resolved = crate::config::pick_language(config.language.as_deref());
                         rust_i18n::set_locale(&resolved);
-                        report_persist_result(
-                            Config::persist_language(&config_path, config.language.as_deref()),
-                            "language",
-                            emitter.as_ref(),
-                        );
+                        persist_setting(&config_path, "language", emitter.as_ref(), |c| {
+                            c.language = config.language.clone();
+                        });
                         info!(
                             configured = ?config.language,
                             effective = %resolved,
@@ -1919,6 +1924,7 @@ mod tests {
     fn jump_at_track_end_is_not_a_seek() {
         let end = make_session_with_duration(test_meta(180_000), 179_000, 0);
         assert!(end.is_track_end(3_000));
+        assert!(end.is_track_end(u64::MAX));
         assert!(!end.is_track_end(0));
         // paused at 0:30 for minutes, then seeked back: still a seek
         let paused = make_session_with_duration(test_meta(180_000), 30_000, 0);
