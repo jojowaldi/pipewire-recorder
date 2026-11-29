@@ -11,8 +11,10 @@ use zbus::message::Type;
 use zbus::{Connection, MatchRule, MessageStream};
 
 use crate::config::Config;
-use crate::enrichment::{EnrichmentClient, TrackLookupQuery, write_lrc_sidecar};
-use crate::index::{RecordedIndex, render_track_path};
+use crate::enrichment::{
+    EnrichmentClient, PROVIDER_LRCLIB, TrackLookupQuery, write_lrc_sidecar,
+};
+use crate::index::{EnrichmentRecord, RecordedIndex, now_unix, render_track_path};
 use rust_i18n::t;
 
 use crate::ipc::{
@@ -1764,12 +1766,13 @@ async fn maybe_finalize_session(
 
     while save_tasks.try_join_next().is_some() {}
     save_tasks.spawn(async move {
-        let enriched = if cfg.enrichment.enabled {
+        let mut enrichment_result = if cfg.enrichment.enabled {
             let query = TrackLookupQuery::from(&session.meta);
-            Some(enricher.enrich_query(&query, &cfg.enrichment).await.metadata)
+            Some(enricher.enrich_query(&query, &cfg.enrichment).await)
         } else {
             None
         };
+        let enriched = enrichment_result.as_ref().map(|r| &r.metadata);
 
         let mut cover_bytes = if let Some(ref art_url) = session.meta.art_url {
             match fetch_cover_art(art_url, &cache).await {
@@ -1783,7 +1786,7 @@ async fn maybe_finalize_session(
             None
         };
 
-        if let Some(ref en) = enriched
+        if let Some(en) = enriched
             && (cover_bytes.is_none() || cfg.enrichment.prefer_high_res_cover)
         {
             for enriched_cover_url in &en.cover_urls {
@@ -1823,25 +1826,39 @@ async fn maybe_finalize_session(
             &cfg,
             &output_path,
             cover_bytes.as_deref(),
-            enriched.as_ref(),
+            enriched,
         )
         .await
         {
             Ok(()) => {
+                let mut lrc_sidecar_failed = false;
                 if cfg.enrichment.write_lrc_sidecar
-                    && let Some(ref en) = enriched
+                    && let Some(en) = enriched
                     && let Some(ref synced) = en.synced_lyrics
                     && let Err(err) = write_lrc_sidecar(&output_path, synced).await
                 {
+                    lrc_sidecar_failed = true;
                     warn!(
                         path = %output_path.display(),
                         error = %err,
                         "Failed writing .lrc sidecar file"
                     );
                 }
+                if lrc_sidecar_failed && let Some(ref mut res) = enrichment_result {
+                    res.answered.retain(|p| p != PROVIDER_LRCLIB);
+                }
+                let enrichment_record = enrichment_result
+                    .as_ref()
+                    .filter(|r| !r.answered.is_empty())
+                    .map(|r| EnrichmentRecord::new(now_unix(), r.answered.clone()));
                 let (saved_entry, index_count) = {
                     let mut guard = idx.lock().await;
-                    guard.record_entry(&session.meta, output_path.clone(), captured_ms);
+                    guard.record_entry(
+                        &session.meta,
+                        output_path.clone(),
+                        captured_ms,
+                        enrichment_record,
+                    );
                     if let Err(err) = guard.save(&idx_path) {
                         error!("Failed saving recorded index: {}", err);
                     }

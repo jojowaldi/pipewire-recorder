@@ -8,6 +8,48 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::mpris::TrackMetadata;
 
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnrichmentRecord {
+    pub checked_at_unix: u64,
+    #[serde(default)]
+    pub answered: Vec<String>,
+}
+
+impl EnrichmentRecord {
+    pub fn new(checked_at_unix: u64, answered: Vec<String>) -> Self {
+        let mut rec = Self {
+            checked_at_unix,
+            answered: Vec::new(),
+        };
+        rec.merge_answered(checked_at_unix, answered);
+        rec
+    }
+
+    pub fn has_answered(&self, provider: &str) -> bool {
+        self.answered.iter().any(|p| p == provider)
+    }
+
+    pub fn merge_answered(
+        &mut self,
+        checked_at_unix: u64,
+        providers: impl IntoIterator<Item = String>,
+    ) {
+        for provider in providers {
+            if !self.has_answered(&provider) {
+                self.answered.push(provider);
+            }
+        }
+        self.checked_at_unix = checked_at_unix;
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RecordedEntry {
     pub track_id: String,
@@ -18,6 +60,8 @@ pub struct RecordedEntry {
     pub file_path: PathBuf,
     pub recorded_at_unix: u64,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrichment: Option<EnrichmentRecord>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -73,7 +117,13 @@ impl RecordedIndex {
         None
     }
 
-    pub fn record_entry(&mut self, meta: &TrackMetadata, file_path: PathBuf, duration_ms: u64) {
+    pub fn record_entry(
+        &mut self,
+        meta: &TrackMetadata,
+        file_path: PathBuf,
+        duration_ms: u64,
+        enrichment: Option<EnrichmentRecord>,
+    ) {
         let track_id = meta.track_identity_key();
         let canonical = meta.canonical_key();
 
@@ -83,10 +133,7 @@ impl RecordedIndex {
                 && (track_id.starts_with("canonical:") || e.track_id != track_id)
         });
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = now_unix();
 
         self.entries.push(RecordedEntry {
             track_id,
@@ -97,6 +144,7 @@ impl RecordedIndex {
             file_path,
             recorded_at_unix: now,
             duration_ms,
+            enrichment,
         });
     }
 
@@ -280,7 +328,7 @@ mod tests {
         std::fs::write(&target, b"flac-data").unwrap();
 
         let mut index = RecordedIndex::default();
-        index.record_entry(&meta, target.clone(), 413_000);
+        index.record_entry(&meta, target.clone(), 413_000, None);
         assert_eq!(index.find_duplicate(&cfg, &meta), Some(target.clone()));
 
         // Delete the file from disk -> should no longer count as duplicate
@@ -354,5 +402,50 @@ mod tests {
             render_track_path(&cfg, &literal_ext),
             PathBuf::from("/music/out/Pink Floyd/Song {ext}.mp3")
         );
+    }
+
+    #[test]
+    fn enrichment_record_deserializes_legacy_index_and_roundtrips() {
+        let legacy_json = r#"{
+          "entries": [
+            {
+              "track_id": "/track/legacy",
+              "canonical_key": "pink floyd::time::dsotm",
+              "title": "Time",
+              "artist": "Pink Floyd",
+              "album": "DSOTM",
+              "file_path": "/music/time.flac",
+              "recorded_at_unix": 1700000000,
+              "duration_ms": 413000
+            }
+          ]
+        }"#;
+        let mut index: RecordedIndex = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(index.entries.len(), 1);
+        assert!(index.entries[0].enrichment.is_none());
+
+        // Serializing without enrichment omits the field
+        let serialized_none = serde_json::to_string(&index).unwrap();
+        assert!(!serialized_none.contains("\"enrichment\""));
+
+        let rec = EnrichmentRecord::new(
+            1_764_370_000,
+            vec![
+                "musicbrainz".to_string(),
+                "lrclib".to_string(),
+                "musicbrainz".to_string(),
+            ],
+        );
+        assert_eq!(rec.answered, vec!["musicbrainz", "lrclib"]);
+        assert!(rec.has_answered("musicbrainz"));
+        assert!(!rec.has_answered("deezer_itunes"));
+
+        index.entries[0].enrichment = Some(rec.clone());
+
+        let dir = tempfile::tempdir().unwrap();
+        let idx_path = dir.path().join("recorded_index.json");
+        index.save(&idx_path).unwrap();
+        let reloaded = RecordedIndex::load(&idx_path).unwrap();
+        assert_eq!(reloaded.entries[0].enrichment.as_ref(), Some(&rec));
     }
 }
