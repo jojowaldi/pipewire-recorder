@@ -124,8 +124,6 @@ pub struct EnrichmentResult {
     pub metadata: EnrichedMetadata,
     /// Providers that answered successfully during this lookup (even with empty metadata).
     pub answered: Vec<String>,
-    /// Providers that were queried and failed (HTTP/network/API error or timeout).
-    pub failed: Vec<String>,
 }
 
 #[derive(Default)]
@@ -214,7 +212,6 @@ impl EnrichmentClient {
                     result.answered.push(PROVIDER_MUSICBRAINZ.to_string());
                 }
                 Err(err) => {
-                    result.failed.push(PROVIDER_MUSICBRAINZ.to_string());
                     warn!(
                         title = %query.title,
                         error = %err,
@@ -236,7 +233,6 @@ impl EnrichmentClient {
                     result.answered.push(PROVIDER_LRCLIB.to_string());
                 }
                 Err(err) => {
-                    result.failed.push(PROVIDER_LRCLIB.to_string());
                     debug!(
                         title = %query.title,
                         error = %err,
@@ -304,8 +300,6 @@ impl EnrichmentClient {
 
             if fallback_ok {
                 result.answered.push(PROVIDER_DEEZER_ITUNES.to_string());
-            } else {
-                result.failed.push(PROVIDER_DEEZER_ITUNES.to_string());
             }
         }
 

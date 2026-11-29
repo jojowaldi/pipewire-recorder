@@ -337,6 +337,19 @@ fn persist_setting(
     );
 }
 
+fn reload_index_if_present(index: &mut RecordedIndex, path: &Path) {
+    if path.exists() {
+        match RecordedIndex::load(path) {
+            Ok(disk_index) => *index = disk_index,
+            Err(err) => warn!(
+                path = %path.display(),
+                error = %err,
+                "Failed reloading recorded index before saving; using in-memory copy"
+            ),
+        }
+    }
+}
+
 async fn emit_recent_tracks(emitter: &IpcEmitter, index: &Arc<Mutex<RecordedIndex>>, limit: usize) {
     let guard = index.lock().await;
     let total = guard.entries.len();
@@ -945,6 +958,7 @@ async fn run_daemon_inner(
                     IpcCommand::VerifyIndex => {
                         let (removed, remaining) = {
                             let mut guard = index.lock().await;
+                            reload_index_if_present(&mut guard, &index_path);
                             let removed = guard.prune_missing();
                             if let Err(err) = guard.save(&index_path)
                                 && let Some(ref em) = emitter
@@ -1851,6 +1865,7 @@ async fn maybe_finalize_session(
                     .map(|r| EnrichmentRecord::new(now_unix(), r.answered.clone()));
                 let (saved_entry, index_count) = {
                     let mut guard = idx.lock().await;
+                    reload_index_if_present(&mut guard, &idx_path);
                     guard.record_entry(
                         &session.meta,
                         output_path.clone(),

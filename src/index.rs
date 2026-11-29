@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -7,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::mpris::TrackMetadata;
+
+static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn now_unix() -> u64 {
     SystemTime::now()
@@ -100,12 +103,20 @@ impl RecordedIndex {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create index dir {}", parent.display()))?;
         }
-        let tmp_path = path.with_extension("json.tmp");
+        let seq = SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_os);
         let content = serde_json::to_string_pretty(self)?;
-        std::fs::write(&tmp_path, content)
-            .with_context(|| format!("failed to write temp index {}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, path)
-            .with_context(|| format!("failed to commit index {}", path.display()))?;
+        if let Err(err) = std::fs::write(&tmp_path, content) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("failed to write temp index {}", tmp_path.display()));
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| format!("failed to commit index {}", path.display()));
+        }
         Ok(())
     }
 
@@ -160,6 +171,7 @@ impl RecordedIndex {
         });
     }
 
+    #[cfg(test)]
     pub fn find_by_path(&self, path: &Path) -> Option<&RecordedEntry> {
         self.entries.iter().find(|e| e.file_path == path)
     }
@@ -493,5 +505,12 @@ mod tests {
                 .and_then(|e| e.enrichment.as_ref()),
             Some(&rec)
         );
+        // Atomic save leaves no leftover .tmp files behind
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
     }
 }

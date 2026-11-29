@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use tokio::sync::Mutex;
@@ -213,6 +214,49 @@ fn required_providers(
     providers
 }
 
+fn is_cacheable_provider(provider: &str, want_metadata: bool, want_cover: bool) -> bool {
+    match provider {
+        PROVIDER_MUSICBRAINZ | PROVIDER_DEEZER_ITUNES => want_metadata && want_cover,
+        _ => true,
+    }
+}
+
+fn effective_enrichment_config(
+    base_cfg: &EnrichmentConfig,
+    entry_rec: Option<&EnrichmentRecord>,
+    fresh_check: bool,
+) -> EnrichmentConfig {
+    let mut effective = base_cfg.clone();
+    if !fresh_check && let Some(rec) = entry_rec {
+        if rec.has_answered(PROVIDER_MUSICBRAINZ) {
+            effective.musicbrainz = false;
+        }
+        if rec.has_answered(PROVIDER_LRCLIB) {
+            effective.lrclib = false;
+        }
+        if rec.has_answered(PROVIDER_DEEZER_ITUNES) {
+            effective.deezer_itunes = false;
+        }
+    }
+    effective
+}
+
+fn normalize_absolute_path(path: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(path)
+        .with_context(|| format!("failed to resolve path {}", path.display()))?;
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
 fn is_cached_track(
     record: Option<&EnrichmentRecord>,
     required: &[&str],
@@ -261,14 +305,10 @@ fn compute_updated_enrichment_record(
                 answered.push(provider.clone());
             }
         }
-        return if answered.is_empty() {
-            None
-        } else {
-            Some(EnrichmentRecord {
-                checked_at_unix: now,
-                answered,
-            })
-        };
+        return Some(EnrichmentRecord {
+            checked_at_unix: now,
+            answered,
+        });
     }
 
     let mut rec = previous.cloned().unwrap_or(EnrichmentRecord {
@@ -310,7 +350,6 @@ fn persist_enrichment_record(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn per_file_enrichment_config(
     base_cfg: &EnrichmentConfig,
     existing: &ExistingFlacInfo,
@@ -319,7 +358,6 @@ fn per_file_enrichment_config(
     want_lyrics: bool,
     want_cover: bool,
     force: bool,
-    allow_high_res_upgrade: bool,
 ) -> Option<EnrichmentConfig> {
     let file_needs_lyrics = want_lyrics
         && (force
@@ -327,10 +365,8 @@ fn per_file_enrichment_config(
             || !existing.has_tag("UNSYNCEDLYRICS")
             || (base_cfg.write_lrc_sidecar && !lrc_path.exists()));
 
-    let file_needs_cover = want_cover
-        && (force
-            || existing.picture_bytes.is_none()
-            || (allow_high_res_upgrade && base_cfg.prefer_high_res_cover));
+    let file_needs_cover =
+        want_cover && (force || existing.picture_bytes.is_none() || base_cfg.prefer_high_res_cover);
 
     let file_needs_metadata = want_metadata
         && (force
@@ -378,7 +414,8 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
     let index_path = cfg.resolved_index_path();
     let (targets, mut index): (Vec<PathBuf>, RecordedIndex) =
         if let Some(ref custom_path) = opts.path {
-            let discovered = discover_flac_files(custom_path)?;
+            let resolved_path = normalize_absolute_path(custom_path)?;
+            let discovered = discover_flac_files(&resolved_path)?;
             let loaded_index = if index_path.exists() {
                 match RecordedIndex::load(&index_path) {
                     Ok(idx) => idx,
@@ -421,11 +458,18 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
 
     let required = required_providers(&cfg.enrichment, want_metadata, want_lyrics, want_cover);
     let now = now_unix();
+    let mut enrichment_by_path: HashMap<PathBuf, EnrichmentRecord> = index
+        .entries
+        .iter()
+        .filter_map(|e| {
+            e.enrichment
+                .as_ref()
+                .map(|r| (e.file_path.clone(), r.clone()))
+        })
+        .collect();
     let mut to_process = Vec::with_capacity(targets.len());
     for file_path in targets {
-        let entry_rec = index
-            .find_by_path(&file_path)
-            .and_then(|e| e.enrichment.as_ref());
+        let entry_rec = enrichment_by_path.get(&file_path);
         if is_cached_track(
             entry_rec,
             &required,
@@ -462,33 +506,14 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
             }
         };
 
-        let entry_rec = index
-            .find_by_path(&file_path)
-            .and_then(|e| e.enrichment.as_ref())
-            .cloned();
+        let entry_rec = enrichment_by_path.get(&file_path).cloned();
         let is_expired = entry_rec
             .as_ref()
             .is_some_and(|r| r.is_expired(now, cfg.enrichment.recheck_after_days));
         let recheck_or_force = opts.recheck || opts.force;
         let fresh_check = recheck_or_force || is_expired;
-        let catalog_already_checked = !fresh_check
-            && entry_rec.as_ref().is_some_and(|r| {
-                r.has_answered(PROVIDER_MUSICBRAINZ) || r.has_answered(PROVIDER_DEEZER_ITUNES)
-            });
-        let allow_high_res_upgrade = !catalog_already_checked;
-
-        let mut effective_base_cfg = cfg.enrichment.clone();
-        if !fresh_check && let Some(ref rec) = entry_rec {
-            if rec.has_answered(PROVIDER_MUSICBRAINZ) {
-                effective_base_cfg.musicbrainz = false;
-            }
-            if rec.has_answered(PROVIDER_LRCLIB) {
-                effective_base_cfg.lrclib = false;
-            }
-            if rec.has_answered(PROVIDER_DEEZER_ITUNES) {
-                effective_base_cfg.deezer_itunes = false;
-            }
-        }
+        let effective_base_cfg =
+            effective_enrichment_config(&cfg.enrichment, entry_rec.as_ref(), fresh_check);
 
         let attempted_providers =
             required_providers(&effective_base_cfg, want_metadata, want_lyrics, want_cover);
@@ -507,7 +532,6 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
                 want_lyrics,
                 want_cover,
                 opts.force,
-                allow_high_res_upgrade,
             ) {
                 let query = TrackLookupQuery {
                     title: title.clone(),
@@ -549,7 +573,7 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
         if want_cover
             && (opts.force
                 || existing.picture_bytes.is_none()
-                || (allow_high_res_upgrade && cfg.enrichment.prefer_high_res_cover))
+                || cfg.enrichment.prefer_high_res_cover)
         {
             for cover_url in &enriched.cover_urls {
                 if !cover_url.starts_with("http://") && !cover_url.starts_with("https://") {
@@ -585,21 +609,41 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
             && enriched.synced_lyrics.is_some()
             && (opts.force || !lrc_path.exists());
 
+        let record_attempted: Vec<&str> = attempted_providers
+            .iter()
+            .copied()
+            .filter(|p| is_cacheable_provider(p, want_metadata, want_cover))
+            .collect();
+        let record_answered: Vec<String> = answered_providers
+            .into_iter()
+            .filter(|p| is_cacheable_provider(p, want_metadata, want_cover))
+            .collect();
+        let persist_record =
+            |index: &mut RecordedIndex,
+             enrichment_by_path: &mut HashMap<PathBuf, EnrichmentRecord>| {
+                let updated_rec = compute_updated_enrichment_record(
+                    entry_rec.as_ref(),
+                    is_expired,
+                    recheck_or_force,
+                    &record_attempted,
+                    &record_answered,
+                    now_unix(),
+                );
+                if let Some(ref rec) = updated_rec {
+                    enrichment_by_path.insert(file_path.clone(), rec.clone());
+                } else {
+                    enrichment_by_path.remove(&file_path);
+                }
+                persist_enrichment_record(&index_path, index, &file_path, updated_rec);
+            };
+
         if tag_updates.is_empty()
             && new_cover_bytes.is_none()
             && !needs_replay_gain
             && !needs_lrc_sidecar
         {
             if !opts.dry_run {
-                let updated_rec = compute_updated_enrichment_record(
-                    entry_rec.as_ref(),
-                    is_expired,
-                    recheck_or_force,
-                    &attempted_providers,
-                    &answered_providers,
-                    now_unix(),
-                );
-                persist_enrichment_record(&index_path, &mut index, &file_path, updated_rec);
+                persist_record(&mut index, &mut enrichment_by_path);
             }
             println!("{step} SKIP  {} (nothing to update)", file_path.display());
             summary.skipped += 1;
@@ -658,15 +702,7 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
             continue;
         }
 
-        let updated_rec = compute_updated_enrichment_record(
-            entry_rec.as_ref(),
-            is_expired,
-            recheck_or_force,
-            &attempted_providers,
-            &answered_providers,
-            now_unix(),
-        );
-        persist_enrichment_record(&index_path, &mut index, &file_path, updated_rec);
+        persist_record(&mut index, &mut enrichment_by_path);
 
         println!(
             "{step} OK    {} -> {}",
@@ -933,38 +969,77 @@ mod tests {
 
         // Already has lyrics -> lyrics-only run skips network completely
         assert!(
-            per_file_enrichment_config(
-                &base, &complete, &lrc_path, false, true, false, false, true
-            )
-            .is_none()
+            per_file_enrichment_config(&base, &complete, &lrc_path, false, true, false, false)
+                .is_none()
         );
         // Already has cover & prefer_high_res_cover=false -> cover-only run skips network completely
         assert!(
-            per_file_enrichment_config(
-                &base, &complete, &lrc_path, false, false, true, false, true
-            )
-            .is_none()
+            per_file_enrichment_config(&base, &complete, &lrc_path, false, false, true, false)
+                .is_none()
         );
-        // Force or prefer_high_res_cover (when allowed) enables catalog lookup
+        // Force or prefer_high_res_cover enables catalog lookup
         assert!(
-            per_file_enrichment_config(
-                &base, &complete, &lrc_path, false, false, true, true, false
-            )
-            .is_some()
+            per_file_enrichment_config(&base, &complete, &lrc_path, false, false, true, true)
+                .is_some()
         );
         base.prefer_high_res_cover = true;
         assert!(
-            per_file_enrichment_config(
-                &base, &complete, &lrc_path, false, false, true, false, true
-            )
-            .is_some()
+            per_file_enrichment_config(&base, &complete, &lrc_path, false, false, true, false)
+                .is_some()
         );
-        // Already recorded catalog track -> prefer_high_res_cover does NOT trigger lookup
+
+        // Already checked with musicbrainz, then user enables deezer_itunes:
+        // effective config skips musicbrainz but still allows deezer_itunes high-res cover upgrade.
+        base.deezer_itunes = true;
+        let mb_only = EnrichmentRecord::new(1_764_370_000, vec![PROVIDER_MUSICBRAINZ.to_string()]);
+        let effective = effective_enrichment_config(&base, Some(&mb_only), false);
+        assert!(!effective.musicbrainz);
+        assert!(effective.deezer_itunes);
+        let file_cfg =
+            per_file_enrichment_config(&effective, &complete, &lrc_path, false, false, true, false)
+                .expect("newly enabled deezer_itunes must still check high-res cover");
+        assert!(!file_cfg.musicbrainz);
+        assert!(file_cfg.deezer_itunes);
+
+        // When all enabled catalog providers already answered, effective config skips catalog lookup.
+        base.deezer_itunes = false;
+        let effective_done = effective_enrichment_config(&base, Some(&mb_only), false);
         assert!(
             per_file_enrichment_config(
-                &base, &complete, &lrc_path, false, false, true, false, false
+                &effective_done,
+                &complete,
+                &lrc_path,
+                false,
+                false,
+                true,
+                false
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn partial_catalog_flags_do_not_cache_catalog_providers_and_relative_paths_normalize() {
+        // Only full catalog runs (metadata + cover) cache catalog providers; lrclib always caches.
+        assert!(!is_cacheable_provider(PROVIDER_MUSICBRAINZ, false, true));
+        assert!(!is_cacheable_provider(PROVIDER_MUSICBRAINZ, true, false));
+        assert!(!is_cacheable_provider(PROVIDER_DEEZER_ITUNES, false, true));
+        assert!(!is_cacheable_provider(PROVIDER_DEEZER_ITUNES, true, false));
+        assert!(is_cacheable_provider(PROVIDER_MUSICBRAINZ, true, true));
+        assert!(is_cacheable_provider(PROVIDER_DEEZER_ITUNES, true, true));
+        assert!(is_cacheable_provider(PROVIDER_LRCLIB, false, false));
+
+        // Relative paths with `.` and `..` normalize cleanly to lexical absolute paths.
+        let cwd = std::env::current_dir().unwrap();
+        let parent = cwd.parent().unwrap();
+        assert_eq!(normalize_absolute_path(Path::new(".")).unwrap(), cwd);
+        assert_eq!(
+            normalize_absolute_path(Path::new("./src/../Cargo.toml")).unwrap(),
+            cwd.join("Cargo.toml")
+        );
+        assert_eq!(
+            normalize_absolute_path(Path::new("..")).unwrap(),
+            parent.to_path_buf()
         );
     }
 
@@ -1321,12 +1396,67 @@ mod tests {
         // --path on an unindexed file always checks it and does not add it to the index
         let path_opts = EnrichOptions {
             path: Some(unindexed_track.clone()),
-            ..default_opts
+            ..default_opts.clone()
         };
         let path_summary = run_enrich_command(&cfg, &path_opts).await.unwrap();
         assert_eq!(path_summary.cached, 0);
         assert_eq!(path_summary.processed, 1);
         let after_path = RecordedIndex::load(&idx_path).unwrap();
         assert!(after_path.find_by_path(&unindexed_track).is_none());
+
+        // Relative --path pointing to an indexed cached file still hits the cache
+        let cwd = std::env::current_dir().unwrap();
+        let mut rel_cached = PathBuf::new();
+        for comp in cwd.components() {
+            if matches!(comp, Component::Normal(_)) {
+                rel_cached.push("..");
+            }
+        }
+        for comp in cached_track.components() {
+            if matches!(comp, Component::Normal(_)) {
+                rel_cached.push(comp.as_os_str());
+            }
+        }
+        let rel_opts = EnrichOptions {
+            path: Some(rel_cached),
+            ..default_opts.clone()
+        };
+        let rel_summary = run_enrich_command(&cfg, &rel_opts).await.unwrap();
+        assert_eq!(rel_summary.cached, 1);
+        assert_eq!(rel_summary.processed, 0);
+
+        // --cover alone on an uncached track must NOT cache musicbrainz, so --metadata still runs
+        let mut idx_partial = RecordedIndex::load(&idx_path).unwrap();
+        idx_partial.record_entry(
+            &meta("/track/3", "Partial"),
+            unindexed_track.clone(),
+            200_000,
+            None,
+        );
+        idx_partial.save(&idx_path).unwrap();
+
+        let cover_only = EnrichOptions {
+            cover: true,
+            ..default_opts.clone()
+        };
+        let cover_summary = run_enrich_command(&cfg, &cover_only).await.unwrap();
+        assert_eq!(cover_summary.cached, 2);
+        assert_eq!(cover_summary.processed, 1);
+        let after_cover = RecordedIndex::load(&idx_path).unwrap();
+        assert!(
+            after_cover
+                .find_by_path(&unindexed_track)
+                .unwrap()
+                .enrichment
+                .is_none()
+        );
+
+        let metadata_only = EnrichOptions {
+            metadata: true,
+            ..default_opts
+        };
+        let meta_summary = run_enrich_command(&cfg, &metadata_only).await.unwrap();
+        assert_eq!(meta_summary.cached, 2);
+        assert_eq!(meta_summary.processed, 1);
     }
 }
