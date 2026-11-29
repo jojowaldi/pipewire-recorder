@@ -364,6 +364,7 @@ async fn emit_snapshot_if_changed(
         pipewire_target: config.stream.pipewire_target.clone(),
         enforce_unity_volume: config.stream.enforce_unity_volume,
         track_end_grace_ms: config.completeness.track_end_grace_ms,
+        language: rust_i18n::locale().to_string(),
         enrichment_enabled: config.enrichment.enabled,
         musicbrainz: config.enrichment.musicbrainz,
         lrclib: config.enrichment.lrclib,
@@ -877,6 +878,21 @@ async fn run_daemon_inner(
                                 "Updated output_dir via IPC"
                             );
                         }
+                    }
+                    IpcCommand::SetLanguage { language } => {
+                        config.language = crate::config::normalize_language(language.as_deref());
+                        let resolved = crate::config::pick_language(config.language.as_deref());
+                        rust_i18n::set_locale(&resolved);
+                        report_persist_result(
+                            Config::persist_language(&config_path, config.language.as_deref()),
+                            "language",
+                            emitter.as_ref(),
+                        );
+                        info!(
+                            configured = ?config.language,
+                            effective = %resolved,
+                            "Updated language via IPC"
+                        );
                     }
                     IpcCommand::GetRecent { limit } => {
                         if let Some(ref em) = emitter {

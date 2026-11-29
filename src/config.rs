@@ -13,6 +13,8 @@ pub const DEFAULT_YAML_WITH_COMMENTS: &str = r#"# ~/.config/pipewire-recorder/co
 output_dir: "~/Music/Recordings"
 path_template: "{artist}/{album}/{track_number} - {title}.flac"
 index_path: "~/.local/share/pipewire-recorder/recorded_index.json"
+# Language for user-facing messages (en, de); null = auto-detect from LC_ALL/LC_MESSAGES/LANG
+language: null
 
 # Target media player & PipeWire output stream
 stream:
@@ -156,6 +158,7 @@ pub struct Config {
     pub output_dir: String,
     pub path_template: String,
     pub index_path: String,
+    pub language: Option<String>,
     pub stream: StreamConfig,
     pub completeness: CompletenessConfig,
     pub audio: AudioConfig,
@@ -259,6 +262,7 @@ impl Default for Config {
             output_dir: "~/Music/Recordings".to_string(),
             path_template: "{artist}/{album}/{track_number} - {title}.flac".to_string(),
             index_path: "~/.local/share/pipewire-recorder/recorded_index.json".to_string(),
+            language: None,
             stream: StreamConfig::default(),
             completeness: CompletenessConfig::default(),
             audio: AudioConfig::default(),
@@ -521,12 +525,51 @@ impl Config {
         })
     }
 
+    /// Persist only `language` to disk (`None` or empty clears it so the system locale is used).
+    pub fn persist_language(path: &Path, language: Option<&str>) -> Result<()> {
+        let normalized = normalize_language(language);
+        Self::update_on_disk(path, |disk_cfg| {
+            disk_cfg.language = normalized;
+        })
+    }
+
     pub fn resolved_output_dir(&self) -> PathBuf {
         expand_path(&self.output_dir)
     }
 
     pub fn resolved_index_path(&self) -> PathBuf {
         expand_path(&self.index_path)
+    }
+}
+
+pub fn normalize_language(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Configured/CLI language, else the first set of LC_ALL, LC_MESSAGES, LANG, like the C library picks it.
+/// "de_DE.UTF-8" -> "de"; no translation (e.g. "C") -> English.
+pub fn pick_language(override_lang: Option<&str>) -> String {
+    let chosen = normalize_language(override_lang).or_else(|| {
+        ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .find(|value| !value.is_empty())
+    });
+    language_code(chosen.as_deref().unwrap_or(""))
+}
+
+pub fn language_code(value: &str) -> String {
+    let lang = value
+        .split(['_', '.', '-'])
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    if rust_i18n::available_locales!().iter().any(|l| *l == lang) {
+        lang
+    } else {
+        "en".to_owned()
     }
 }
 
@@ -581,6 +624,7 @@ mod tests {
         assert!(cfg.stream.mpris_player.is_empty());
         assert!(cfg.stream.pipewire_target.is_empty());
         assert_eq!(cfg.output_dir, "~/Music/Recordings");
+        assert!(cfg.language.is_none());
     }
 
     #[test]
@@ -837,5 +881,38 @@ mod tests {
         assert_eq!(reloaded.completeness.track_end_grace_ms, 0);
         assert_eq!(reloaded.output_dir, "~/Recordings/New");
         assert_eq!(reloaded.stream.mpris_player, "firefox");
+    }
+
+    #[test]
+    fn persist_language_sets_and_clears_while_preserving_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let on_disk = Config {
+            output_dir: "/kept/music".to_string(),
+            ..Default::default()
+        };
+        on_disk.save(&path).unwrap();
+
+        Config::persist_language(&path, Some(" de ")).unwrap();
+        let after_set = Config::load_from_path(&path).unwrap();
+        assert_eq!(after_set.language.as_deref(), Some("de"));
+        assert_eq!(after_set.output_dir, "/kept/music");
+
+        Config::persist_language(&path, Some("   ")).unwrap();
+        let after_empty = Config::load_from_path(&path).unwrap();
+        assert!(after_empty.language.is_none());
+        assert_eq!(after_empty.output_dir, "/kept/music");
+
+        Config::persist_language(&path, Some("en")).unwrap();
+        Config::persist_language(&path, None).unwrap();
+        let after_clear = Config::load_from_path(&path).unwrap();
+        assert!(after_clear.language.is_none());
+    }
+
+    #[test]
+    fn language_code_falls_back_to_english() {
+        assert_eq!(language_code("de_DE.UTF-8"), "de");
+        assert_eq!(language_code("C"), "en");
+        assert_eq!(language_code(""), "en");
     }
 }

@@ -52,6 +52,10 @@ pub enum IpcCommand {
     SetOutputDir {
         output_dir: String,
     },
+    SetLanguage {
+        #[serde(default)]
+        language: Option<String>,
+    },
     GetRecent {
         #[serde(default = "default_recent_limit")]
         limit: usize,
@@ -248,6 +252,7 @@ pub enum IpcEvent {
         pipewire_target: String,
         enforce_unity_volume: bool,
         track_end_grace_ms: u64,
+        language: String,
         enrichment_enabled: bool,
         musicbrainz: bool,
         lrclib: bool,
@@ -425,6 +430,19 @@ mod tests {
                 output_dir: "~/Music/New".to_string(),
             }
         );
+
+        let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"set_language","language":"de"}"#)
+            .expect("parse set_language");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetLanguage {
+                language: Some("de".to_string()),
+            }
+        );
+
+        let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"set_language","language":null}"#)
+            .expect("parse set_language null");
+        assert_eq!(cmd, IpcCommand::SetLanguage { language: None });
     }
 
     #[test]

@@ -56,6 +56,11 @@ in
             default = "~/.local/share/pipewire-recorder/recorded_index.json";
             description = "Path to the persistent deduplication index JSON file.";
           };
+          language = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Language for user-facing messages (en, de); null auto-detects from LC_ALL/LC_MESSAGES/LANG.";
+          };
 
           stream = {
             mpris_player = lib.mkOption {
