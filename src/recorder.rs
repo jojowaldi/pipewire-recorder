@@ -1766,7 +1766,7 @@ async fn maybe_finalize_session(
     save_tasks.spawn(async move {
         let enriched = if cfg.enrichment.enabled {
             let query = TrackLookupQuery::from(&session.meta);
-            Some(enricher.enrich_query(&query, &cfg.enrichment).await)
+            Some(enricher.enrich_query(&query, &cfg.enrichment).await.metadata)
         } else {
             None
         };

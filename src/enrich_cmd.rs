@@ -320,7 +320,7 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
                 album: album.clone(),
                 duration_ms: existing.duration_ms,
             };
-            client.enrich_query(&query, &file_cfg).await
+            client.enrich_query(&query, &file_cfg).await.metadata
         } else {
             EnrichedMetadata::default()
         };
