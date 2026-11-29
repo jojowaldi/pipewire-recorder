@@ -111,6 +111,10 @@ struct Cli {
     )]
     deezer_itunes: Option<bool>,
 
+    /// Override days before checked tracks are re-queried by enrich (0 = never expire automatically)
+    #[arg(long, global = true)]
+    recheck_after_days: Option<u64>,
+
     /// Override audio output format for this invocation (flac, mp3, opus, ogg, m4a, wav)
     #[arg(long, global = true, value_enum)]
     output_format: Option<OutputFormat>,
@@ -163,6 +167,9 @@ enum Commands {
         /// Preview planned tag/cover/lyrics/ReplayGain updates without modifying files
         #[arg(long)]
         dry_run: bool,
+        /// Re-query tracks for missing fields even if already checked in the index
+        #[arg(long)]
+        recheck: bool,
         /// Overwrite existing tags/covers/ReplayGain values
         #[arg(long)]
         force: bool,
@@ -301,6 +308,9 @@ async fn main() -> Result<()> {
     if let Some(dz) = cli.deezer_itunes {
         cfg.enrichment.deezer_itunes = dz;
     }
+    if let Some(days) = cli.recheck_after_days {
+        cfg.enrichment.recheck_after_days = days;
+    }
     if let Some(fmt) = cli.output_format {
         cfg.audio.format = fmt;
     }
@@ -330,6 +340,7 @@ async fn main() -> Result<()> {
         Commands::Enrich {
             path,
             dry_run,
+            recheck,
             force,
             replay_gain,
             lyrics,
@@ -340,6 +351,7 @@ async fn main() -> Result<()> {
             let opts = enrich_cmd::EnrichOptions {
                 path,
                 dry_run,
+                recheck,
                 force,
                 replay_gain,
                 lyrics,
@@ -740,12 +752,15 @@ mod tests {
             "--musicbrainz=false",
             "--lrclib=true",
             "--deezer-itunes",
+            "--recheck-after-days",
+            "14",
             "run",
         ])
         .expect("provider overrides");
         assert_eq!(providers.musicbrainz, Some(false));
         assert_eq!(providers.lrclib, Some(true));
         assert_eq!(providers.deezer_itunes, Some(true));
+        assert_eq!(providers.recheck_after_days, Some(14));
         assert!(matches!(enr_false.command, Some(Commands::Run { .. })));
 
         let vs_run = Cli::try_parse_from(["pipewire-recorder", "--virtual-sink", "run"])
@@ -768,6 +783,7 @@ mod tests {
             "--path",
             "/tmp/music",
             "--dry-run",
+            "--recheck",
             "--force",
             "--lyrics",
             "--cover",
@@ -780,6 +796,7 @@ mod tests {
             Some(Commands::Enrich {
                 path: Some(_),
                 dry_run: true,
+                recheck: true,
                 force: true,
                 lyrics: true,
                 cover: true,

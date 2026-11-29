@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -7,6 +8,62 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::mpris::TrackMetadata;
+
+static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnrichmentRecord {
+    pub checked_at_unix: u64,
+    #[serde(default)]
+    pub answered: Vec<String>,
+}
+
+impl EnrichmentRecord {
+    pub fn new(checked_at_unix: u64, answered: Vec<String>) -> Self {
+        let mut rec = Self {
+            checked_at_unix,
+            answered: Vec::new(),
+        };
+        rec.merge_answered(checked_at_unix, answered);
+        rec
+    }
+
+    pub fn has_answered(&self, provider: &str) -> bool {
+        self.answered.iter().any(|p| p == provider)
+    }
+
+    pub fn is_expired(&self, now_unix: u64, recheck_after_days: u64) -> bool {
+        if recheck_after_days == 0 {
+            return false;
+        }
+        let max_age_secs = recheck_after_days.saturating_mul(86_400);
+        now_unix.saturating_sub(self.checked_at_unix) >= max_age_secs
+    }
+
+    pub fn covers_all(&self, required: &[&str]) -> bool {
+        required.iter().all(|p| self.has_answered(p))
+    }
+
+    pub fn merge_answered(
+        &mut self,
+        checked_at_unix: u64,
+        providers: impl IntoIterator<Item = String>,
+    ) {
+        for provider in providers {
+            if !self.has_answered(&provider) {
+                self.answered.push(provider);
+            }
+        }
+        self.checked_at_unix = checked_at_unix;
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RecordedEntry {
@@ -18,6 +75,8 @@ pub struct RecordedEntry {
     pub file_path: PathBuf,
     pub recorded_at_unix: u64,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrichment: Option<EnrichmentRecord>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,12 +103,20 @@ impl RecordedIndex {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create index dir {}", parent.display()))?;
         }
-        let tmp_path = path.with_extension("json.tmp");
+        let seq = SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_os);
         let content = serde_json::to_string_pretty(self)?;
-        std::fs::write(&tmp_path, content)
-            .with_context(|| format!("failed to write temp index {}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, path)
-            .with_context(|| format!("failed to commit index {}", path.display()))?;
+        if let Err(err) = std::fs::write(&tmp_path, content) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("failed to write temp index {}", tmp_path.display()));
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| format!("failed to commit index {}", path.display()));
+        }
         Ok(())
     }
 
@@ -73,7 +140,13 @@ impl RecordedIndex {
         None
     }
 
-    pub fn record_entry(&mut self, meta: &TrackMetadata, file_path: PathBuf, duration_ms: u64) {
+    pub fn record_entry(
+        &mut self,
+        meta: &TrackMetadata,
+        file_path: PathBuf,
+        duration_ms: u64,
+        enrichment: Option<EnrichmentRecord>,
+    ) {
         let track_id = meta.track_identity_key();
         let canonical = meta.canonical_key();
 
@@ -83,10 +156,7 @@ impl RecordedIndex {
                 && (track_id.starts_with("canonical:") || e.track_id != track_id)
         });
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = now_unix();
 
         self.entries.push(RecordedEntry {
             track_id,
@@ -97,7 +167,28 @@ impl RecordedIndex {
             file_path,
             recorded_at_unix: now,
             duration_ms,
+            enrichment,
         });
+    }
+
+    #[cfg(test)]
+    pub fn find_by_path(&self, path: &Path) -> Option<&RecordedEntry> {
+        self.entries.iter().find(|e| e.file_path == path)
+    }
+
+    pub fn set_enrichment_for_path(
+        &mut self,
+        path: &Path,
+        enrichment: Option<EnrichmentRecord>,
+    ) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.file_path == path) else {
+            return false;
+        };
+        if entry.enrichment == enrichment {
+            return false;
+        }
+        entry.enrichment = enrichment;
+        true
     }
 
     pub fn prune_missing(&mut self) -> usize {
@@ -280,7 +371,7 @@ mod tests {
         std::fs::write(&target, b"flac-data").unwrap();
 
         let mut index = RecordedIndex::default();
-        index.record_entry(&meta, target.clone(), 413_000);
+        index.record_entry(&meta, target.clone(), 413_000, None);
         assert_eq!(index.find_duplicate(&cfg, &meta), Some(target.clone()));
 
         // Delete the file from disk -> should no longer count as duplicate
@@ -354,5 +445,72 @@ mod tests {
             render_track_path(&cfg, &literal_ext),
             PathBuf::from("/music/out/Pink Floyd/Song {ext}.mp3")
         );
+    }
+
+    #[test]
+    fn enrichment_record_deserializes_legacy_index_and_roundtrips() {
+        let legacy_json = r#"{
+          "entries": [
+            {
+              "track_id": "/track/legacy",
+              "canonical_key": "pink floyd::time::dsotm",
+              "title": "Time",
+              "artist": "Pink Floyd",
+              "album": "DSOTM",
+              "file_path": "/music/time.flac",
+              "recorded_at_unix": 1700000000,
+              "duration_ms": 413000
+            }
+          ]
+        }"#;
+        let mut index: RecordedIndex = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(index.entries.len(), 1);
+        assert!(index.entries[0].enrichment.is_none());
+
+        // Serializing without enrichment omits the field
+        let serialized_none = serde_json::to_string(&index).unwrap();
+        assert!(!serialized_none.contains("\"enrichment\""));
+
+        let rec = EnrichmentRecord::new(
+            1_764_370_000,
+            vec![
+                "musicbrainz".to_string(),
+                "lrclib".to_string(),
+                "musicbrainz".to_string(),
+            ],
+        );
+        assert_eq!(rec.answered, vec!["musicbrainz", "lrclib"]);
+        assert!(rec.has_answered("musicbrainz"));
+        assert!(!rec.has_answered("deezer_itunes"));
+        assert!(rec.covers_all(&["musicbrainz", "lrclib"]));
+        assert!(!rec.covers_all(&["musicbrainz", "deezer_itunes"]));
+
+        let thirty_days = 30 * 86_400;
+        assert!(!rec.is_expired(1_764_370_000 + thirty_days - 1, 30));
+        assert!(rec.is_expired(1_764_370_000 + thirty_days, 30));
+        assert!(!rec.is_expired(1_764_370_000 + 365 * 86_400, 0));
+
+        let path = Path::new("/music/time.flac");
+        assert!(!index.set_enrichment_for_path(Path::new("/music/other.flac"), Some(rec.clone())));
+        assert!(index.set_enrichment_for_path(path, Some(rec.clone())));
+        assert!(!index.set_enrichment_for_path(path, Some(rec.clone())));
+
+        let dir = tempfile::tempdir().unwrap();
+        let idx_path = dir.path().join("recorded_index.json");
+        index.save(&idx_path).unwrap();
+        let reloaded = RecordedIndex::load(&idx_path).unwrap();
+        assert_eq!(
+            reloaded
+                .find_by_path(path)
+                .and_then(|e| e.enrichment.as_ref()),
+            Some(&rec)
+        );
+        // Atomic save leaves no leftover .tmp files behind
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
     }
 }

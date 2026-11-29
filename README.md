@@ -219,6 +219,7 @@ pipewire-recorder enrichment on        # Persistently enable external metadata e
 pipewire-recorder enrichment off       # Persistently disable external metadata enrichment in config
 pipewire-recorder enrichment toggle    # Toggle external metadata enrichment in config
 pipewire-recorder enrich --dry-run     # Preview retroactive enrichment for indexed FLAC recordings
+pipewire-recorder enrich --recheck     # Re-query indexed tracks for missing fields regardless of cached checks
 pipewire-recorder enrich --replay-gain # Add ReplayGain tags offline to already recorded FLAC files
 pipewire-recorder enrich --path ~/Music --lyrics --cover --limit 25  # Re-tag a directory losslessly
 pipewire-recorder list-streams         # List active MPRIS players & PipeWire output streams
@@ -244,6 +245,7 @@ pipewire-recorder verify-index         # Prune entries whose FLAC files no longe
 | `--musicbrainz[=true\|false]` | One-shot override for `enrichment.musicbrainz` (MusicBrainz + Cover Art Archive) |
 | `--lrclib[=true\|false]` | One-shot override for `enrichment.lrclib` (lyrics) |
 | `--deezer-itunes[=true\|false]` | One-shot override for `enrichment.deezer_itunes` (Deezer, then iTunes, as fallback for missing date, genre, ISRC, BPM, track totals and cover art) |
+| `--recheck-after-days <DAYS>` | Override `enrichment.recheck_after_days` (days before checked tracks are re-queried by `enrich`; `0` = never expire automatically) |
 | `--language <LANG>` | Override `language` for skip reasons and errors (`en`, `de`); defaults to `config.language`, then `LC_ALL`, `LC_MESSAGES` or `LANG` |
 
 ---

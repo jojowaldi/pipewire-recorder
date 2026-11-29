@@ -21,6 +21,10 @@ const MAX_DURATION_DIFF_MS: u64 = 10_000;
 const MIN_MUSICBRAINZ_SCORE: i64 = 80;
 const CAA_PREFIX: &str = "https://coverartarchive.org/";
 
+pub const PROVIDER_MUSICBRAINZ: &str = "musicbrainz";
+pub const PROVIDER_LRCLIB: &str = "lrclib";
+pub const PROVIDER_DEEZER_ITUNES: &str = "deezer_itunes";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackLookupQuery {
     pub title: String,
@@ -115,6 +119,13 @@ impl EnrichedMetadata {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnrichmentResult {
+    pub metadata: EnrichedMetadata,
+    /// Providers that answered successfully during this lookup (even with empty metadata).
+    pub answered: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct EnrichmentClient {
     mb_last_request: Mutex<Option<Instant>>,
@@ -171,10 +182,10 @@ impl EnrichmentClient {
         &self,
         query: &TrackLookupQuery,
         cfg: &EnrichmentConfig,
-    ) -> EnrichedMetadata {
-        let mut merged = EnrichedMetadata::default();
+    ) -> EnrichmentResult {
+        let mut result = EnrichmentResult::default();
         if query.title.trim().is_empty() {
-            return merged;
+            return result;
         }
 
         let mb_fut = async {
@@ -196,71 +207,103 @@ impl EnrichmentClient {
 
         if let Some(res) = mb_res {
             match res {
-                Ok(mb) => merged.merge_missing(mb),
-                Err(err) => warn!(
-                    title = %query.title,
-                    error = %err,
-                    "MusicBrainz enrichment failed; continuing"
-                ),
+                Ok(mb) => {
+                    result.metadata.merge_missing(mb);
+                    result.answered.push(PROVIDER_MUSICBRAINZ.to_string());
+                }
+                Err(err) => {
+                    warn!(
+                        title = %query.title,
+                        error = %err,
+                        "MusicBrainz enrichment failed; continuing"
+                    );
+                }
             }
         }
 
         if let Some(res) = lrc_res {
             match res {
                 Ok((synced, plain)) => {
-                    if merged.synced_lyrics.is_none() {
-                        merged.synced_lyrics = synced;
+                    if result.metadata.synced_lyrics.is_none() {
+                        result.metadata.synced_lyrics = synced;
                     }
-                    if merged.plain_lyrics.is_none() {
-                        merged.plain_lyrics = plain;
+                    if result.metadata.plain_lyrics.is_none() {
+                        result.metadata.plain_lyrics = plain;
                     }
+                    result.answered.push(PROVIDER_LRCLIB.to_string());
                 }
-                Err(err) => debug!(
-                    title = %query.title,
-                    error = %err,
-                    "LRCLIB lyrics lookup returned no result"
-                ),
+                Err(err) => {
+                    debug!(
+                        title = %query.title,
+                        error = %err,
+                        "LRCLIB lyrics lookup failed"
+                    );
+                }
             }
         }
 
         if cfg.deezer_itunes {
-            let has_catalog_cover = merged.cover_urls.iter().any(|u| !u.starts_with(CAA_PREFIX));
-            let needs_fallback = merged.date.is_none()
-                || merged.genres.is_empty()
-                || merged.isrc.is_none()
-                || merged.bpm.is_none()
+            let mut fallback_ok = true;
+            let has_catalog_cover = result
+                .metadata
+                .cover_urls
+                .iter()
+                .any(|u| !u.starts_with(CAA_PREFIX));
+            let needs_fallback = result.metadata.date.is_none()
+                || result.metadata.genres.is_empty()
+                || result.metadata.isrc.is_none()
+                || result.metadata.bpm.is_none()
                 || !has_catalog_cover;
 
             if needs_fallback {
                 match self.query_deezer(query, cfg.timeout_secs).await {
-                    Ok(dz) => merged.merge_missing(dz),
-                    Err(err) => debug!(
-                        title = %query.title,
-                        error = %err,
-                        "Deezer enrichment fallback failed"
-                    ),
+                    Ok((dz, detail_ok)) => {
+                        result.metadata.merge_missing(dz);
+                        if !detail_ok {
+                            fallback_ok = false;
+                        }
+                    }
+                    Err(err) => {
+                        fallback_ok = false;
+                        debug!(
+                            title = %query.title,
+                            error = %err,
+                            "Deezer enrichment fallback failed"
+                        );
+                    }
                 }
             }
 
-            let has_catalog_cover = merged.cover_urls.iter().any(|u| !u.starts_with(CAA_PREFIX));
-            let still_needs = merged.date.is_none()
-                || merged.genres.is_empty()
-                || merged.track_total.is_none()
+            let has_catalog_cover = result
+                .metadata
+                .cover_urls
+                .iter()
+                .any(|u| !u.starts_with(CAA_PREFIX));
+            let still_needs = result.metadata.date.is_none()
+                || result.metadata.genres.is_empty()
+                || result.metadata.track_total.is_none()
                 || !has_catalog_cover;
 
             if still_needs {
                 match self.query_itunes(query, cfg.timeout_secs).await {
-                    Ok(it) => merged.merge_missing(it),
-                    Err(err) => debug!(
-                        title = %query.title,
-                        error = %err,
-                        "iTunes enrichment fallback failed"
-                    ),
+                    Ok(it) => result.metadata.merge_missing(it),
+                    Err(err) => {
+                        fallback_ok = false;
+                        debug!(
+                            title = %query.title,
+                            error = %err,
+                            "iTunes enrichment fallback failed"
+                        );
+                    }
                 }
+            }
+
+            if fallback_ok {
+                result.answered.push(PROVIDER_DEEZER_ITUNES.to_string());
             }
         }
 
-        merged
+        result
     }
 
     async fn query_musicbrainz(
@@ -283,6 +326,9 @@ impl EnrichmentClient {
             percent_encode(&lucene)
         );
         let json = self.http_get_json(&url, timeout_secs).await?;
+        if json.get("recordings").and_then(Value::as_array).is_none() {
+            anyhow::bail!("unexpected MusicBrainz response without recordings array");
+        }
         Ok(parse_musicbrainz_response(&json, query))
     }
 
@@ -317,6 +363,9 @@ impl EnrichmentClient {
         }
         let search_url = format!("https://lrclib.net/api/search?{}", search_params.join("&"));
         let json = self.http_get_json(&search_url, timeout_secs).await?;
+        if !json.is_array() {
+            anyhow::bail!("unexpected LRCLIB search response (expected JSON array)");
+        }
         Ok(parse_lrclib_search_response(&json, query))
     }
 
@@ -324,7 +373,7 @@ impl EnrichmentClient {
         &self,
         query: &TrackLookupQuery,
         timeout_secs: u64,
-    ) -> Result<EnrichedMetadata> {
+    ) -> Result<(EnrichedMetadata, bool)> {
         let mut parts = vec![format!("track:\"{}\"", query.title.replace('"', ""))];
         if !query.artist.is_empty() && query.artist != "Unknown Artist" {
             parts.push(format!("artist:\"{}\"", query.artist.replace('"', "")));
@@ -335,16 +384,36 @@ impl EnrichmentClient {
             percent_encode(&q)
         );
         let search_json = self.http_get_json(&url, timeout_secs).await?;
+        check_deezer_api_error(&search_json)?;
         let (mut meta, track_id) = parse_deezer_search_response(&search_json, query);
 
+        let mut detail_ok = true;
         if let Some(id) = track_id {
             let track_url = format!("https://api.deezer.com/track/{id}");
-            if let Ok(track_json) = self.http_get_json(&track_url, timeout_secs).await {
-                meta.merge_missing(parse_deezer_track_response(&track_json));
+            match self.http_get_json(&track_url, timeout_secs).await {
+                Ok(track_json) => match check_deezer_api_error(&track_json) {
+                    Ok(()) => meta.merge_missing(parse_deezer_track_response(&track_json)),
+                    Err(err) => {
+                        detail_ok = false;
+                        debug!(
+                            track_id = id,
+                            error = %err,
+                            "Deezer track detail returned API error"
+                        );
+                    }
+                },
+                Err(err) => {
+                    detail_ok = false;
+                    debug!(
+                        track_id = id,
+                        error = %err,
+                        "Deezer track detail lookup failed"
+                    );
+                }
             }
         }
 
-        Ok(meta)
+        Ok((meta, detail_ok))
     }
 
     async fn query_itunes(
@@ -362,8 +431,23 @@ impl EnrichmentClient {
             percent_encode(&term)
         );
         let json = self.http_get_json(&url, timeout_secs).await?;
+        if json.get("results").and_then(Value::as_array).is_none() {
+            anyhow::bail!("unexpected iTunes response without results array");
+        }
         Ok(parse_itunes_response(&json, query))
     }
+}
+
+fn check_deezer_api_error(json: &Value) -> Result<()> {
+    if let Some(err) = json.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| err.as_str())
+            .unwrap_or("unknown Deezer API error");
+        anyhow::bail!("Deezer API error: {msg}");
+    }
+    Ok(())
 }
 
 pub async fn write_lrc_sidecar(audio_path: &Path, synced_lyrics: &str) -> Result<PathBuf> {
@@ -1252,5 +1336,38 @@ mod tests {
         let lrc = write_lrc_sidecar(&audio, "[00:01.00] Hello").await.unwrap();
         assert_eq!(lrc, dir.path().join("03 - Digital Love.lrc"));
         assert_eq!(std::fs::read_to_string(&lrc).unwrap(), "[00:01.00] Hello\n");
+    }
+
+    #[tokio::test]
+    async fn enrich_query_with_blank_title_records_no_providers() {
+        let client = EnrichmentClient::new();
+        let query = TrackLookupQuery {
+            title: "   ".to_string(),
+            artist: "Daft Punk".to_string(),
+            album: "Discovery".to_string(),
+            duration_ms: 298_000,
+        };
+        let cfg = EnrichmentConfig {
+            enabled: true,
+            musicbrainz: true,
+            lrclib: true,
+            deezer_itunes: true,
+            ..Default::default()
+        };
+        let res = client.enrich_query(&query, &cfg).await;
+        assert_eq!(res, EnrichmentResult::default());
+    }
+
+    #[test]
+    fn deezer_error_payload_is_detected_as_failure() {
+        let ok: Value = serde_json::from_str(r#"{"data": []}"#).unwrap();
+        assert!(check_deezer_api_error(&ok).is_ok());
+
+        let quota: Value = serde_json::from_str(
+            r#"{"error": {"type": "Exception", "message": "Quota limit exceeded", "code": 4}}"#,
+        )
+        .unwrap();
+        let err = check_deezer_api_error(&quota).unwrap_err();
+        assert!(err.to_string().contains("Quota limit exceeded"));
     }
 }

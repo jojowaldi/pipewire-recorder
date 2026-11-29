@@ -87,3 +87,5 @@ enrichment:
   prefer_high_res_cover: true
   write_lrc_sidecar: false
   timeout_secs: 10
+  # Re-query previously checked tracks after N days (0 = never expire automatically)
+  recheck_after_days: 30
