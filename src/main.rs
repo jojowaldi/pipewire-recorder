@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::config::{Config, ConfigFormat, OutputFormat};
+use crate::config::{Config, ConfigFormat, OutputFormat, normalize_language, pick_language};
 use crate::index::RecordedIndex;
 use crate::mpris::{find_active_player_bus, list_mpris_players, query_player_snapshot};
 use crate::pipewire::{
@@ -115,7 +115,7 @@ struct Cli {
     #[arg(long, global = true, value_enum)]
     output_format: Option<OutputFormat>,
 
-    /// Language for messages shown to the user (en, de); defaults to LC_ALL, LC_MESSAGES or LANG
+    /// Override language for messages shown to the user (en, de); defaults to config.language or LC_ALL/LC_MESSAGES/LANG
     #[arg(long, global = true)]
     language: Option<String>,
 
@@ -266,12 +266,14 @@ async fn main() -> Result<()> {
         _ => {}
     }
 
-    rust_i18n::set_locale(&pick_language(cli.language.as_deref()));
-
     let (mut cfg, cfg_path) = Config::load_or_init(cli.config.as_deref())?;
     if let Some(out) = cli.output_dir {
         cfg.output_dir = out;
     }
+    if let Some(lang) = cli.language {
+        cfg.language = normalize_language(Some(&lang)).map(str::to_owned);
+    }
+    rust_i18n::set_locale(&pick_language(cfg.language.as_deref()));
     if let Some(player) = cli.player {
         cfg.stream.mpris_player = player;
     }
@@ -561,6 +563,26 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
     println!("ReplayGain tags     : {}", cfg.audio.add_replay_gain);
     println!("Trim silence        : {}", cfg.audio.trim_silence);
     println!("Enforce 100% volume : {}", cfg.stream.enforce_unity_volume);
+    if cfg.completeness.track_end_grace_ms == 0 {
+        println!("Track end grace     : 0 ms (disabled)");
+    } else {
+        println!(
+            "Track end grace     : {} ms",
+            cfg.completeness.track_end_grace_ms
+        );
+    }
+    let effective_lang = pick_language(cfg.language.as_deref());
+    match normalize_language(cfg.language.as_deref()) {
+        Some(configured) if configured == effective_lang => {
+            println!("Language            : {effective_lang}");
+        }
+        Some(configured) => {
+            println!("Language            : {effective_lang} (configured: {configured})");
+        }
+        None => {
+            println!("Language            : {effective_lang} (auto)");
+        }
+    }
     println!(
         "Metadata enrichment : {} (providers: {})",
         if cfg.enrichment.enabled {
@@ -670,31 +692,6 @@ fn cmd_verify_index(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// `--language`, else the first set of LC_ALL, LC_MESSAGES, LANG, like the C library picks it.
-/// "de_DE.UTF-8" -> "de"; no translation (e.g. "C") -> English.
-fn pick_language(cli: Option<&str>) -> String {
-    let chosen = cli.map(str::to_owned).or_else(|| {
-        ["LC_ALL", "LC_MESSAGES", "LANG"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok())
-            .find(|value| !value.is_empty())
-    });
-    language_code(chosen.as_deref().unwrap_or(""))
-}
-
-fn language_code(value: &str) -> String {
-    let lang = value
-        .split(['_', '.', '-'])
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
-    if rust_i18n::available_locales!().iter().any(|l| *l == lang) {
-        lang
-    } else {
-        "en".to_owned()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,12 +788,5 @@ mod tests {
                 limit: Some(5),
             })
         ));
-    }
-
-    #[test]
-    fn language_code_falls_back_to_english() {
-        assert_eq!(language_code("de_DE.UTF-8"), "de");
-        assert_eq!(language_code("C"), "en");
-        assert_eq!(language_code(""), "en");
     }
 }

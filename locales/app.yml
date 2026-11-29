@@ -49,3 +49,6 @@ error:
   format_unavailable:
     en: "cannot switch to %{format}: %{err}"
     de: "Wechsel zu %{format} nicht möglich: %{err}"
+  invalid_output_dir:
+    en: "output directory cannot be empty"
+    de: "Ausgabeordner darf nicht leer sein"

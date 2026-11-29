@@ -13,6 +13,8 @@ pub const DEFAULT_YAML_WITH_COMMENTS: &str = r#"# ~/.config/pipewire-recorder/co
 output_dir: "~/Music/Recordings"
 path_template: "{artist}/{album}/{track_number} - {title}.flac"
 index_path: "~/.local/share/pipewire-recorder/recorded_index.json"
+# Language for user-facing messages (en, de); null = auto-detect from LC_ALL/LC_MESSAGES/LANG
+language: null
 
 # Target media player & PipeWire output stream
 stream:
@@ -156,6 +158,7 @@ pub struct Config {
     pub output_dir: String,
     pub path_template: String,
     pub index_path: String,
+    pub language: Option<String>,
     pub stream: StreamConfig,
     pub completeness: CompletenessConfig,
     pub audio: AudioConfig,
@@ -259,6 +262,7 @@ impl Default for Config {
             output_dir: "~/Music/Recordings".to_string(),
             path_template: "{artist}/{album}/{track_number} - {title}.flac".to_string(),
             index_path: "~/.local/share/pipewire-recorder/recorded_index.json".to_string(),
+            language: None,
             stream: StreamConfig::default(),
             completeness: CompletenessConfig::default(),
             audio: AudioConfig::default(),
@@ -434,7 +438,7 @@ impl Config {
         Ok(())
     }
 
-    fn update_on_disk<T>(path: &Path, f: impl FnOnce(&mut Self) -> T) -> Result<T> {
+    pub fn update_on_disk<T>(path: &Path, f: impl FnOnce(&mut Self) -> T) -> Result<T> {
         let mut disk_cfg = if path.exists() {
             Self::load_from_path(path)?
         } else {
@@ -494,6 +498,36 @@ impl Config {
     }
 }
 
+pub fn normalize_language(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// Configured/CLI language, else the first set of LC_ALL, LC_MESSAGES, LANG, like the C library picks it.
+/// "de_DE.UTF-8" -> "de"; no translation (e.g. "C") -> English.
+pub fn pick_language(override_lang: Option<&str>) -> String {
+    if let Some(lang) = normalize_language(override_lang) {
+        return language_code(lang);
+    }
+    let env_lang = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.is_empty());
+    language_code(env_lang.as_deref().unwrap_or(""))
+}
+
+pub fn language_code(value: &str) -> String {
+    let lang = value
+        .split(['_', '.', '-'])
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    if rust_i18n::available_locales!().iter().any(|l| *l == lang) {
+        lang
+    } else {
+        "en".to_owned()
+    }
+}
+
 pub fn expand_path(raw: &str) -> PathBuf {
     expand_path_with_home(raw, dirs::home_dir().as_deref())
 }
@@ -545,6 +579,7 @@ mod tests {
         assert!(cfg.stream.mpris_player.is_empty());
         assert!(cfg.stream.pipewire_target.is_empty());
         assert_eq!(cfg.output_dir, "~/Music/Recordings");
+        assert!(cfg.language.is_none());
     }
 
     #[test]
@@ -762,5 +797,51 @@ mod tests {
         assert!(!after.enrichment.lrclib);
         assert!(after.enrichment.deezer_itunes);
         assert_eq!(after.output_dir, "/kept/music");
+    }
+
+    #[test]
+    fn update_on_disk_preserves_untouched_settings_and_roundtrips_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let on_disk = Config {
+            output_dir: "/kept/music".to_string(),
+            ..Default::default()
+        };
+        on_disk.save(&path).unwrap();
+
+        Config::update_on_disk(&path, |c| {
+            c.stream.virtual_sink.enabled = true;
+            c.stream.enforce_unity_volume = false;
+            c.stream.mpris_player = "vlc".to_string();
+            c.stream.pipewire_target = "vlc-stream".to_string();
+            c.completeness.track_end_grace_ms = 0;
+            c.language = normalize_language(Some(" de ")).map(str::to_owned);
+        })
+        .unwrap();
+
+        let reloaded = Config::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.output_dir, "/kept/music");
+        assert!(reloaded.stream.virtual_sink.enabled);
+        assert!(!reloaded.stream.enforce_unity_volume);
+        assert_eq!(reloaded.stream.mpris_player, "vlc");
+        assert_eq!(reloaded.stream.pipewire_target, "vlc-stream");
+        assert_eq!(reloaded.completeness.track_end_grace_ms, 0);
+        assert_eq!(reloaded.language.as_deref(), Some("de"));
+
+        Config::update_on_disk(&path, |c| {
+            c.language = normalize_language(Some("   ")).map(str::to_owned);
+        })
+        .unwrap();
+        assert!(Config::load_from_path(&path).unwrap().language.is_none());
+    }
+
+    #[test]
+    fn language_code_falls_back_to_english() {
+        assert_eq!(normalize_language(Some(" de ")), Some("de"));
+        assert_eq!(normalize_language(Some("   ")), None);
+        assert_eq!(normalize_language(None), None);
+        assert_eq!(language_code("de_DE.UTF-8"), "de");
+        assert_eq!(language_code("C"), "en");
+        assert_eq!(language_code(""), "en");
     }
 }

@@ -8,6 +8,8 @@
 output_dir: "~/Music/Recordings"
 path_template: "{artist}/{album}/{track_number} - {title}.flac"
 index_path: "~/.local/share/pipewire-recorder/recorded_index.json"
+# Language for user-facing messages (en, de); null = auto-detect from LC_ALL/LC_MESSAGES/LANG
+language: null
 
 # Target media player & PipeWire output stream
 stream:

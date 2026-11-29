@@ -56,6 +56,11 @@ in
             default = "~/.local/share/pipewire-recorder/recorded_index.json";
             description = "Path to the persistent deduplication index JSON file.";
           };
+          language = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Language for user-facing messages (en, de); null auto-detects from LC_ALL/LC_MESSAGES/LANG.";
+          };
 
           stream = {
             mpris_player = lib.mkOption {
@@ -123,6 +128,11 @@ in
               type = lib.types.ints.unsigned;
               default = 2500;
               description = "Maximum allowed playback start position (ms) to accept a track recording.";
+            };
+            track_end_grace_ms = lib.mkOption {
+              type = lib.types.ints.unsigned;
+              default = 3000;
+              description = "A jump back to the start reported this close to the end of a track counts as the track ending, not as a seek (0 disables it).";
             };
             duration_tolerance_ms = lib.mkOption {
               type = lib.types.ints.unsigned;

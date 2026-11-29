@@ -2,6 +2,7 @@
   "output_dir": "~/Music/Recordings",
   "path_template": "{artist}/{album}/{track_number} - {title}.flac",
   "index_path": "~/.local/share/pipewire-recorder/recorded_index.json",
+  "language": null,
   "stream": {
     "mpris_player": "",
     "pipewire_target": "",
