@@ -42,6 +42,7 @@
     "deezer_itunes": false,
     "prefer_high_res_cover": true,
     "write_lrc_sidecar": false,
-    "timeout_secs": 10
+    "timeout_secs": 10,
+    "recheck_after_days": 30
   }
 }

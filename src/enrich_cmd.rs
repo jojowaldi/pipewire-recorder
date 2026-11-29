@@ -679,6 +679,7 @@ mod tests {
             prefer_high_res_cover: false,
             write_lrc_sidecar: false,
             timeout_secs: 10,
+            recheck_after_days: 30,
         };
 
         let mut complete = ExistingFlacInfo {

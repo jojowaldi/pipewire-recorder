@@ -92,6 +92,8 @@ enrichment:
   prefer_high_res_cover: true
   write_lrc_sidecar: false
   timeout_secs: 10
+  # Re-query previously checked tracks after N days (0 = never expire automatically)
+  recheck_after_days: 30
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +228,7 @@ pub struct EnrichmentConfig {
     pub prefer_high_res_cover: bool,
     pub write_lrc_sidecar: bool,
     pub timeout_secs: u64,
+    pub recheck_after_days: u64,
 }
 
 impl EnrichmentConfig {
@@ -252,6 +255,7 @@ impl Default for EnrichmentConfig {
             prefer_high_res_cover: true,
             write_lrc_sidecar: false,
             timeout_secs: 10,
+            recheck_after_days: 30,
         }
     }
 }
@@ -566,6 +570,7 @@ mod tests {
         assert!(cfg.enrichment.musicbrainz);
         assert!(cfg.enrichment.lrclib);
         assert!(!cfg.enrichment.deezer_itunes);
+        assert_eq!(cfg.enrichment.recheck_after_days, 30);
         assert!(!cfg.stream.virtual_sink.enabled);
         assert!(cfg.stream.virtual_sink.auto_route);
         assert_eq!(
@@ -624,6 +629,7 @@ mod tests {
         assert!(cfg.enrichment.musicbrainz);
         assert!(cfg.enrichment.lrclib);
         assert!(!cfg.enrichment.deezer_itunes);
+        assert_eq!(cfg.enrichment.recheck_after_days, 30);
     }
 
     #[test]

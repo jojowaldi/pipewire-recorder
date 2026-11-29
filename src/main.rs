@@ -111,6 +111,10 @@ struct Cli {
     )]
     deezer_itunes: Option<bool>,
 
+    /// Override days before checked tracks are re-queried by enrich (0 = never expire automatically)
+    #[arg(long, global = true)]
+    recheck_after_days: Option<u64>,
+
     /// Override audio output format for this invocation (flac, mp3, opus, ogg, m4a, wav)
     #[arg(long, global = true, value_enum)]
     output_format: Option<OutputFormat>,
@@ -300,6 +304,9 @@ async fn main() -> Result<()> {
     }
     if let Some(dz) = cli.deezer_itunes {
         cfg.enrichment.deezer_itunes = dz;
+    }
+    if let Some(days) = cli.recheck_after_days {
+        cfg.enrichment.recheck_after_days = days;
     }
     if let Some(fmt) = cli.output_format {
         cfg.audio.format = fmt;
@@ -740,12 +747,15 @@ mod tests {
             "--musicbrainz=false",
             "--lrclib=true",
             "--deezer-itunes",
+            "--recheck-after-days",
+            "14",
             "run",
         ])
         .expect("provider overrides");
         assert_eq!(providers.musicbrainz, Some(false));
         assert_eq!(providers.lrclib, Some(true));
         assert_eq!(providers.deezer_itunes, Some(true));
+        assert_eq!(providers.recheck_after_days, Some(14));
         assert!(matches!(enr_false.command, Some(Commands::Run { .. })));
 
         let vs_run = Cli::try_parse_from(["pipewire-recorder", "--virtual-sink", "run"])

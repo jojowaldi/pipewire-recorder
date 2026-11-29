@@ -237,6 +237,11 @@ in
               default = 10;
               description = "HTTP timeout in seconds per enrichment provider request.";
             };
+            recheck_after_days = lib.mkOption {
+              type = lib.types.ints.unsigned;
+              default = 30;
+              description = "Re-query previously checked tracks in enrich after this many days (0 disables automatic expiry).";
+            };
           };
         };
       };
