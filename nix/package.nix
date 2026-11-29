@@ -26,6 +26,7 @@ rustPlatform.buildRustPackage {
   nativeCheckInputs = [
     flac
     ffmpeg-headless
+    curl
   ];
 
   postFixup = ''
