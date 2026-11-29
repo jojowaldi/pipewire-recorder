@@ -168,7 +168,7 @@ impl RecordingSession {
         self.pcm_samples.shrink_to_fit();
     }
 
-    /// Sidra emits Seeked(~0) for the finished track right before announcing the next one.
+    /// Some players emit a Seeked near 0 for the finished track right before announcing the next one.
     /// Compares captured audio, which does not grow while paused, so a seek back after a long pause still counts.
     pub fn is_track_end(&self, grace_ms: u64) -> bool {
         grace_ms > 0
@@ -189,7 +189,7 @@ impl RecordingSession {
         frames.saturating_mul(1000) / rate
     }
 
-    /// Players such as Sidra report Stopped for a moment while skipping to the next track;
+    /// Some players report Stopped for a moment while skipping to the next track;
     /// a stop before the allowed start window has passed loses nothing worth discarding.
     pub fn stop_loses_audio(&self, config: &Config) -> bool {
         self.captured_ms() > config.completeness.max_start_offset_ms
