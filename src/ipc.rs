@@ -46,6 +46,12 @@ pub enum IpcCommand {
         mpris_player: String,
         pipewire_target: String,
     },
+    SetTrackEndGrace {
+        track_end_grace_ms: u64,
+    },
+    SetOutputDir {
+        output_dir: String,
+    },
     GetRecent {
         #[serde(default = "default_recent_limit")]
         limit: usize,
@@ -241,6 +247,7 @@ pub enum IpcEvent {
         mpris_player: String,
         pipewire_target: String,
         enforce_unity_volume: bool,
+        track_end_grace_ms: u64,
         enrichment_enabled: bool,
         musicbrainz: bool,
         lrclib: bool,
@@ -396,6 +403,26 @@ mod tests {
             IpcCommand::SetOutputFormat {
                 format: OutputFormat::Opus,
                 bitrate_kbps: Some(192),
+            }
+        );
+
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_track_end_grace","track_end_grace_ms":0}"#)
+                .expect("parse set_track_end_grace");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetTrackEndGrace {
+                track_end_grace_ms: 0,
+            }
+        );
+
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_output_dir","output_dir":"~/Music/New"}"#)
+                .expect("parse set_output_dir");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetOutputDir {
+                output_dir: "~/Music/New".to_string(),
             }
         );
     }

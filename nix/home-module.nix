@@ -124,6 +124,11 @@ in
               default = 2500;
               description = "Maximum allowed playback start position (ms) to accept a track recording.";
             };
+            track_end_grace_ms = lib.mkOption {
+              type = lib.types.ints.unsigned;
+              default = 3000;
+              description = "A jump back to the start reported this close to the end of a track counts as the track ending, not as a seek (0 disables it).";
+            };
             duration_tolerance_ms = lib.mkOption {
               type = lib.types.ints.unsigned;
               default = 3000;

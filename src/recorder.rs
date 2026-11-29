@@ -363,6 +363,7 @@ async fn emit_snapshot_if_changed(
         mpris_player: config.stream.mpris_player.clone(),
         pipewire_target: config.stream.pipewire_target.clone(),
         enforce_unity_volume: config.stream.enforce_unity_volume,
+        track_end_grace_ms: config.completeness.track_end_grace_ms,
         enrichment_enabled: config.enrichment.enabled,
         musicbrainz: config.enrichment.musicbrainz,
         lrclib: config.enrichment.lrclib,
@@ -846,6 +847,35 @@ async fn run_daemon_inner(
                             )
                             .await;
                             current_pw_node = Some(node);
+                        }
+                    }
+                    IpcCommand::SetTrackEndGrace { track_end_grace_ms } => {
+                        config.completeness.track_end_grace_ms = track_end_grace_ms;
+                        report_persist_result(
+                            Config::persist_track_end_grace_ms(&config_path, track_end_grace_ms),
+                            "track_end_grace_ms",
+                            emitter.as_ref(),
+                        );
+                        info!(track_end_grace_ms, "Updated track_end_grace_ms via IPC");
+                    }
+                    IpcCommand::SetOutputDir { output_dir } => {
+                        let trimmed = output_dir.trim();
+                        if trimmed.is_empty() {
+                            warn!("Rejected empty output_dir via IPC");
+                            if let Some(ref em) = emitter {
+                                em.emit_error(t!("error.invalid_output_dir"));
+                            }
+                        } else {
+                            config.output_dir = trimmed.to_string();
+                            report_persist_result(
+                                Config::persist_output_dir(&config_path, &config.output_dir),
+                                "output_dir",
+                                emitter.as_ref(),
+                            );
+                            info!(
+                                output_dir = %config.resolved_output_dir().display(),
+                                "Updated output_dir via IPC"
+                            );
                         }
                     }
                     IpcCommand::GetRecent { limit } => {

@@ -507,6 +507,20 @@ impl Config {
         })
     }
 
+    /// Persist only `completeness.track_end_grace_ms` to disk without overwriting other fields.
+    pub fn persist_track_end_grace_ms(path: &Path, track_end_grace_ms: u64) -> Result<()> {
+        Self::update_on_disk(path, |disk_cfg| {
+            disk_cfg.completeness.track_end_grace_ms = track_end_grace_ms;
+        })
+    }
+
+    /// Persist only `output_dir` to disk without overwriting other fields.
+    pub fn persist_output_dir(path: &Path, output_dir: &str) -> Result<()> {
+        Self::update_on_disk(path, |disk_cfg| {
+            disk_cfg.output_dir = output_dir.to_string();
+        })
+    }
+
     pub fn resolved_output_dir(&self) -> PathBuf {
         expand_path(&self.output_dir)
     }
@@ -806,5 +820,22 @@ mod tests {
         assert!(!reloaded.stream.enforce_unity_volume);
         assert_eq!(reloaded.stream.mpris_player, "vlc");
         assert_eq!(reloaded.stream.pipewire_target, "vlc-stream");
+    }
+
+    #[test]
+    fn persist_track_end_grace_and_output_dir_preserves_other_disk_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let mut on_disk = Config::default();
+        on_disk.stream.mpris_player = "firefox".to_string();
+        on_disk.save(&path).unwrap();
+
+        Config::persist_track_end_grace_ms(&path, 0).unwrap();
+        Config::persist_output_dir(&path, "~/Recordings/New").unwrap();
+
+        let reloaded = Config::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.completeness.track_end_grace_ms, 0);
+        assert_eq!(reloaded.output_dir, "~/Recordings/New");
+        assert_eq!(reloaded.stream.mpris_player, "firefox");
     }
 }

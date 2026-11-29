@@ -254,7 +254,7 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 
 ### Events (`stdout`, daemon → client)
 
-- `{"type":"snapshot", ...}` — Full state snapshot emitted on startup, state changes, and once per second while recording (`recording_enabled`, `capturing`, `output_dir`, `mpris_player`, `pipewire_target`, `enforce_unity_volume`, `player`, `pw_node`, `virtual_sink`, `track`, `index_count`).
+- `{"type":"snapshot", ...}` — Full state snapshot emitted on startup, state changes, and once per second while recording (`recording_enabled`, `capturing`, `output_dir`, `output_format`, `bitrate_kbps`, `mpris_player`, `pipewire_target`, `enforce_unity_volume`, `track_end_grace_ms`, `enrichment_enabled`, `musicbrainz`, `lrclib`, `deezer_itunes`, `player`, `pw_node`, `virtual_sink`, `track`, `index_count`).
 - `{"type":"track_saved","entry":{...},"index_count":42}` — Emitted after a complete track is encoded, tagged, and indexed.
 - `{"type":"recent_tracks","entries":[...],"total":42}` — Most recently recorded tracks (newest first).
 - `{"type":"streams","mpris_players":[...],"pipewire_nodes":[...]}` — Active MPRIS players and PipeWire output streams.
@@ -270,6 +270,8 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 - `{"cmd":"set_enrichment","enabled":true|false}` — Toggle and persist external metadata enrichment (`enrichment.enabled`).
 - `{"cmd":"set_enrichment_providers","musicbrainz":true,"lrclib":true,"deezer_itunes":false}` — Toggle and persist individual enrichment providers; left-out fields stay unchanged.
 - `{"cmd":"set_target","mpris_player":"vlc","pipewire_target":"vlc"}` — Switch and persist target player and PipeWire stream live.
+- `{"cmd":"set_track_end_grace","track_end_grace_ms":3000}` — Update and persist `completeness.track_end_grace_ms` live (0 disables it).
+- `{"cmd":"set_output_dir","output_dir":"~/Music/Recordings"}` — Update and persist `output_dir` live.
 - `{"cmd":"get_recent","limit":20}` — Request recent recorded entries from the index.
 - `{"cmd":"list_streams"}` — Request active MPRIS players and PipeWire output streams.
 - `{"cmd":"verify_index"}` — Prune missing files from `recorded_index.json`.

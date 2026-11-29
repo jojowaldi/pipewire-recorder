@@ -561,6 +561,14 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
     println!("ReplayGain tags     : {}", cfg.audio.add_replay_gain);
     println!("Trim silence        : {}", cfg.audio.trim_silence);
     println!("Enforce 100% volume : {}", cfg.stream.enforce_unity_volume);
+    if cfg.completeness.track_end_grace_ms == 0 {
+        println!("Track end grace     : 0 ms (disabled)");
+    } else {
+        println!(
+            "Track end grace     : {} ms",
+            cfg.completeness.track_end_grace_ms
+        );
+    }
     println!(
         "Metadata enrichment : {} (providers: {})",
         if cfg.enrichment.enabled {
