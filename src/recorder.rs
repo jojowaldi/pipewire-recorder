@@ -315,6 +315,15 @@ pub async fn run_daemon_ipc(
     .await
 }
 
+fn report_persist_result<T>(res: Result<T>, setting: &str, emitter: Option<&IpcEmitter>) {
+    if let Err(err) = res {
+        warn!(error = %err, setting, "Failed persisting setting to config");
+        if let Some(em) = emitter {
+            em.emit_error(t!("error.save_config", err = format!("{err:#}")));
+        }
+    }
+}
+
 async fn emit_recent_tracks(emitter: &IpcEmitter, index: &Arc<Mutex<RecordedIndex>>, limit: usize) {
     let guard = index.lock().await;
     let total = guard.entries.len();
@@ -640,6 +649,11 @@ async fn run_daemon_inner(
                     }
                     IpcCommand::SetVirtualSink { enabled } => {
                         config.stream.virtual_sink.enabled = enabled;
+                        report_persist_result(
+                            Config::persist_virtual_sink_enabled(&config_path, enabled),
+                            "virtual_sink",
+                            emitter.as_ref(),
+                        );
                         info!(enabled, "Updated virtual sink setting via IPC");
                         if enabled {
                             ensure_virtual_sink_running(
@@ -678,18 +692,20 @@ async fn run_daemon_inner(
                     }
                     IpcCommand::SetEnforceUnityVolume { enabled } => {
                         config.stream.enforce_unity_volume = enabled;
+                        report_persist_result(
+                            Config::persist_enforce_unity_volume(&config_path, enabled),
+                            "enforce_unity_volume",
+                            emitter.as_ref(),
+                        );
                         info!(enabled, "Updated enforce_unity_volume setting via IPC");
                     }
                     IpcCommand::SetEnrichment { enabled } => {
                         config.enrichment.enabled = enabled;
-                        if let Err(err) =
-                            Config::persist_enrichment_enabled(&config_path, Some(enabled))
-                        {
-                            warn!(error = %err, "Failed persisting enrichment toggle to config");
-                            if let Some(ref em) = emitter {
-                                em.emit_error(t!("error.save_config", err = format!("{err:#}")));
-                            }
-                        }
+                        report_persist_result(
+                            Config::persist_enrichment_enabled(&config_path, Some(enabled)),
+                            "enrichment",
+                            emitter.as_ref(),
+                        );
                         info!(enabled, "Updated enrichment setting via IPC");
                     }
                     IpcCommand::SetEnrichmentProviders {
@@ -700,17 +716,16 @@ async fn run_daemon_inner(
                         config
                             .enrichment
                             .apply_provider_overrides(musicbrainz, lrclib, deezer_itunes);
-                        if let Err(err) = Config::persist_enrichment_providers(
-                            &config_path,
-                            musicbrainz,
-                            lrclib,
-                            deezer_itunes,
-                        ) {
-                            warn!(error = %err, "Failed persisting enrichment providers to config");
-                            if let Some(ref em) = emitter {
-                                em.emit_error(t!("error.save_config", err = format!("{err:#}")));
-                            }
-                        }
+                        report_persist_result(
+                            Config::persist_enrichment_providers(
+                                &config_path,
+                                musicbrainz,
+                                lrclib,
+                                deezer_itunes,
+                            ),
+                            "enrichment_providers",
+                            emitter.as_ref(),
+                        );
                         info!(
                             musicbrainz = config.enrichment.musicbrainz,
                             lrclib = config.enrichment.lrclib,
@@ -735,16 +750,15 @@ async fn run_daemon_inner(
                             config.audio.format = format;
                             let target_bitrate = bitrate_kbps.unwrap_or(config.audio.bitrate_kbps);
                             config.audio.bitrate_kbps = format.clamp_bitrate(target_bitrate);
-                            if let Err(err) = Config::persist_audio_format(
-                                &config_path,
-                                Some(format),
-                                bitrate_kbps,
-                            ) {
-                                warn!(error = %err, "Failed persisting output format to config");
-                                if let Some(ref em) = emitter {
-                                    em.emit_error(t!("error.save_config", err = format!("{err:#}")));
-                                }
-                            }
+                            report_persist_result(
+                                Config::persist_audio_format(
+                                    &config_path,
+                                    Some(format),
+                                    bitrate_kbps,
+                                ),
+                                "output_format",
+                                emitter.as_ref(),
+                            );
                             info!(
                                 format = %config.audio.format,
                                 bitrate_kbps = config.audio.bitrate_kbps,
@@ -779,6 +793,15 @@ async fn run_daemon_inner(
                         }
                         config.stream.mpris_player = mpris_player;
                         config.stream.pipewire_target = pipewire_target;
+                        report_persist_result(
+                            Config::persist_target(
+                                &config_path,
+                                &config.stream.mpris_player,
+                                &config.stream.pipewire_target,
+                            ),
+                            "target",
+                            emitter.as_ref(),
+                        );
                         active_bus = find_active_player_bus(&conn, &config.stream.mpris_player)
                             .await
                             .ok()

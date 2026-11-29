@@ -485,6 +485,28 @@ impl Config {
         })
     }
 
+    /// Persist only `stream.virtual_sink.enabled` to disk without overwriting other fields.
+    pub fn persist_virtual_sink_enabled(path: &Path, enabled: bool) -> Result<()> {
+        Self::update_on_disk(path, |disk_cfg| {
+            disk_cfg.stream.virtual_sink.enabled = enabled;
+        })
+    }
+
+    /// Persist only `stream.enforce_unity_volume` to disk without overwriting other fields.
+    pub fn persist_enforce_unity_volume(path: &Path, enabled: bool) -> Result<()> {
+        Self::update_on_disk(path, |disk_cfg| {
+            disk_cfg.stream.enforce_unity_volume = enabled;
+        })
+    }
+
+    /// Persist only `stream.mpris_player` and `stream.pipewire_target` to disk without overwriting other fields.
+    pub fn persist_target(path: &Path, mpris_player: &str, pipewire_target: &str) -> Result<()> {
+        Self::update_on_disk(path, |disk_cfg| {
+            disk_cfg.stream.mpris_player = mpris_player.to_string();
+            disk_cfg.stream.pipewire_target = pipewire_target.to_string();
+        })
+    }
+
     pub fn resolved_output_dir(&self) -> PathBuf {
         expand_path(&self.output_dir)
     }
@@ -762,5 +784,27 @@ mod tests {
         assert!(!after.enrichment.lrclib);
         assert!(after.enrichment.deezer_itunes);
         assert_eq!(after.output_dir, "/kept/music");
+    }
+
+    #[test]
+    fn persist_stream_settings_preserves_other_disk_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let on_disk = Config {
+            output_dir: "/kept/music".to_string(),
+            ..Default::default()
+        };
+        on_disk.save(&path).unwrap();
+
+        Config::persist_virtual_sink_enabled(&path, true).unwrap();
+        Config::persist_enforce_unity_volume(&path, false).unwrap();
+        Config::persist_target(&path, "vlc", "vlc-stream").unwrap();
+
+        let reloaded = Config::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.output_dir, "/kept/music");
+        assert!(reloaded.stream.virtual_sink.enabled);
+        assert!(!reloaded.stream.enforce_unity_volume);
+        assert_eq!(reloaded.stream.mpris_player, "vlc");
+        assert_eq!(reloaded.stream.pipewire_target, "vlc-stream");
     }
 }

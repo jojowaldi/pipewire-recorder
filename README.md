@@ -264,12 +264,12 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 ### Commands (`stdin`, client → daemon)
 
 - `{"cmd":"set_enabled","enabled":true|false}` — Pause or resume recording without stopping the virtual sink.
-- `{"cmd":"set_virtual_sink","enabled":true|false}` — Toggle the virtual capture sink and auto-routing at runtime.
-- `{"cmd":"set_enforce_unity_volume","enabled":true|false}` — Toggle 100% unity volume enforcement at runtime.
+- `{"cmd":"set_virtual_sink","enabled":true|false}` — Toggle and persist the virtual capture sink and auto-routing at runtime.
+- `{"cmd":"set_enforce_unity_volume","enabled":true|false}` — Toggle and persist 100% unity volume enforcement at runtime.
 - `{"cmd":"set_output_format","format":"opus","bitrate_kbps":192}` — Switch and persist audio output format (`flac`, `mp3`, `opus`, `ogg`, `m4a`, `wav`) and optional bitrate.
 - `{"cmd":"set_enrichment","enabled":true|false}` — Toggle and persist external metadata enrichment (`enrichment.enabled`).
 - `{"cmd":"set_enrichment_providers","musicbrainz":true,"lrclib":true,"deezer_itunes":false}` — Toggle and persist individual enrichment providers; left-out fields stay unchanged.
-- `{"cmd":"set_target","mpris_player":"vlc","pipewire_target":"vlc"}` — Switch target player and PipeWire stream live.
+- `{"cmd":"set_target","mpris_player":"vlc","pipewire_target":"vlc"}` — Switch and persist target player and PipeWire stream live.
 - `{"cmd":"get_recent","limit":20}` — Request recent recorded entries from the index.
 - `{"cmd":"list_streams"}` — Request active MPRIS players and PipeWire output streams.
 - `{"cmd":"verify_index"}` — Prune missing files from `recorded_index.json`.
