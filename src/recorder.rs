@@ -30,6 +30,9 @@ use crate::pipewire::{
 };
 use crate::tagger::{CoverArtCache, encode_and_tag_audio, fetch_cover_art};
 
+/// A take with at most this much audio has just started: position resets and stops here are not user actions.
+const JUST_STARTED_MS: u64 = 1500;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidationReason {
     Advertisement,
@@ -168,7 +171,7 @@ impl RecordingSession {
         self.pcm_samples.shrink_to_fit();
     }
 
-    /// Sidra emits Seeked(~0) for the finished track right before announcing the next one.
+    /// Some players emit a Seeked near 0 for the finished track right before announcing the next one.
     /// Compares captured audio, which does not grow while paused, so a seek back after a long pause still counts.
     pub fn is_track_end(&self, grace_ms: u64) -> bool {
         grace_ms > 0
@@ -187,6 +190,17 @@ impl RecordingSession {
         let rate = self.sample_rate.max(1) as u64;
         let frames = (self.pcm_samples.len() as u64) / ch;
         frames.saturating_mul(1000) / rate
+    }
+
+    pub fn just_started(&self) -> bool {
+        self.captured_ms() <= JUST_STARTED_MS
+    }
+
+    /// Drops what was captured so far; a stopped player that plays again starts the track from 0.
+    pub fn restart_take(&mut self) {
+        self.pcm_samples.clear();
+        self.last_known_position_us = 0;
+        self.last_position_at = Instant::now();
     }
 }
 
@@ -1045,7 +1059,7 @@ async fn run_daemon_inner(
 
                                 // Ignore benign Seeked(0) emitted right at track start
                                 if jump_us.abs() > 1_500_000
-                                    && !(pos_us <= 1_500_000 && captured_ms <= 1500)
+                                    && !(pos_us <= 1_500_000 && captured_ms <= JUST_STARTED_MS)
                                     && !session.is_track_end(config.completeness.track_end_grace_ms)
                                 {
                                     warn!(
@@ -1229,7 +1243,7 @@ async fn run_daemon_inner(
                             let elapsed_us = session.last_position_at.elapsed().as_micros() as i64;
                             let expected_us = session.last_known_position_us + elapsed_us;
                             if (snap.position_us - expected_us).abs() > 2_500_000
-                                && !(snap.position_us <= 1_500_000 && session.captured_ms() <= 1500)
+                                && !(snap.position_us <= 1_500_000 && session.just_started())
                                 && !session.is_track_end(config.completeness.track_end_grace_ms)
                             {
                                 warn!(
@@ -1673,6 +1687,10 @@ async fn handle_snapshot(
                         )
                         .await;
                     }
+                } else if snap.status == PlaybackStatus::Stopped && session.just_started() {
+                    // some players report Stopped for a moment while skipping to the next track;
+                    // start the take over instead of discarding it, so a replay from 0 is not saved twice
+                    session.restart_take();
                 } else if snap.status == PlaybackStatus::Stopped || !config.completeness.allow_pause
                 {
                     let reason = if snap.status == PlaybackStatus::Stopped {
@@ -1966,6 +1984,18 @@ mod tests {
         let mut session = make_session_with_duration(test_meta(180_000), 240_000, 0);
         session.truncate_to_track_length();
         assert_eq!(session.captured_ms(), 180_000);
+    }
+
+    #[test]
+    fn stop_while_skipping_keeps_the_new_track() {
+        // stopped at 1.2 s, then played again from 0: the intro must not be kept twice
+        let mut replay = make_session_with_duration(test_meta(180_000), 1_200, 0);
+        assert!(replay.just_started());
+        replay.restart_take();
+        assert_eq!(replay.captured_ms(), 0);
+        assert_eq!(replay.last_known_position_us, 0);
+        let mid_track = make_session_with_duration(test_meta(180_000), 60_000, 0);
+        assert!(!mid_track.just_started());
     }
 
     #[test]

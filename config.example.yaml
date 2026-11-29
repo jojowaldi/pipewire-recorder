@@ -56,7 +56,7 @@ stream:
 completeness:
   max_start_offset_ms: 2500
   # A jump back to the start reported this close to the end of a track counts as the track ending,
-  # not as a seek (Sidra does this). 0 disables it.
+  # not as a seek (some players report one before the next track). 0 disables it.
   track_end_grace_ms: 3000
   duration_tolerance_ms: 3000
   min_completion_ratio: 0.97
