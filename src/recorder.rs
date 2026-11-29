@@ -188,6 +188,12 @@ impl RecordingSession {
         let frames = (self.pcm_samples.len() as u64) / ch;
         frames.saturating_mul(1000) / rate
     }
+
+    /// Players such as Sidra report Stopped for a moment while skipping to the next track;
+    /// a stop before the allowed start window has passed loses nothing worth discarding.
+    pub fn stop_loses_audio(&self, config: &Config) -> bool {
+        self.captured_ms() > config.completeness.max_start_offset_ms
+    }
 }
 
 pub fn validate_completeness(
@@ -1673,7 +1679,9 @@ async fn handle_snapshot(
                         )
                         .await;
                     }
-                } else if snap.status == PlaybackStatus::Stopped || !config.completeness.allow_pause
+                } else if (snap.status == PlaybackStatus::Stopped
+                    || !config.completeness.allow_pause)
+                    && session.stop_loses_audio(config)
                 {
                     let reason = if snap.status == PlaybackStatus::Stopped {
                         InvalidationReason::TooShort {
@@ -1966,6 +1974,15 @@ mod tests {
         let mut session = make_session_with_duration(test_meta(180_000), 240_000, 0);
         session.truncate_to_track_length();
         assert_eq!(session.captured_ms(), 180_000);
+    }
+
+    #[test]
+    fn stop_while_skipping_keeps_the_new_track() {
+        let cfg = Config::default();
+        let skipping = make_session_with_duration(test_meta(180_000), 0, 0);
+        assert!(!skipping.stop_loses_audio(&cfg));
+        let mid_track = make_session_with_duration(test_meta(180_000), 60_000, 0);
+        assert!(mid_track.stop_loses_audio(&cfg));
     }
 
     #[test]
