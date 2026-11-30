@@ -1204,10 +1204,10 @@ async fn run_daemon_inner(
                                 active_pw.is_some(),
                                 last_player.as_ref(),
                                 current_pw_node.as_ref(),
-                                active_session.as_ref(),
-                                paused_since.is_some(),
                                 active_virtual_sink.as_ref(),
-                                routed_stream.is_some(),
+                                routed_stream,
+                                active_session.as_ref(),
+                                paused_since,
                                 &index,
                             )
                             .await;
