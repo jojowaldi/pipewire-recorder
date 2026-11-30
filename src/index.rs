@@ -147,28 +147,7 @@ impl RecordedIndex {
         duration_ms: u64,
         enrichment: Option<EnrichmentRecord>,
     ) {
-        let track_id = meta.track_identity_key();
-        let canonical = meta.canonical_key();
-
-        self.entries.retain(|e| {
-            e.file_path != file_path
-                && e.canonical_key != canonical
-                && (track_id.starts_with("canonical:") || e.track_id != track_id)
-        });
-
-        let now = now_unix();
-
-        self.entries.push(RecordedEntry {
-            track_id,
-            canonical_key: canonical,
-            title: meta.title.clone(),
-            artist: meta.primary_artist().to_string(),
-            album: meta.album.clone(),
-            file_path,
-            recorded_at_unix: now,
-            duration_ms,
-            enrichment,
-        });
+        self.record_entry_inner(meta, file_path, duration_ms, enrichment, true);
     }
 
     pub fn record_manual_entry(
@@ -178,11 +157,30 @@ impl RecordedIndex {
         duration_ms: u64,
         enrichment: Option<EnrichmentRecord>,
     ) {
+        // Manual takes never evict earlier takes of the same track at different paths
+        self.record_entry_inner(meta, file_path, duration_ms, enrichment, false);
+    }
+
+    fn record_entry_inner(
+        &mut self,
+        meta: &TrackMetadata,
+        file_path: PathBuf,
+        duration_ms: u64,
+        enrichment: Option<EnrichmentRecord>,
+        evict_same_track: bool,
+    ) {
         let track_id = meta.track_identity_key();
         let canonical = meta.canonical_key();
 
-        // Manual takes never evict earlier takes of the same track at different paths
-        self.entries.retain(|e| e.file_path != file_path);
+        if evict_same_track {
+            self.entries.retain(|e| {
+                e.file_path != file_path
+                    && e.canonical_key != canonical
+                    && (track_id.starts_with("canonical:") || e.track_id != track_id)
+            });
+        } else {
+            self.entries.retain(|e| e.file_path != file_path);
+        }
 
         let now = now_unix();
 
@@ -332,9 +330,13 @@ pub fn render_track_path(config: &Config, meta: &TrackMetadata) -> PathBuf {
     PathBuf::from(os)
 }
 
-pub fn unique_track_path(config: &Config, meta: &TrackMetadata) -> PathBuf {
+pub fn unique_track_path(
+    config: &Config,
+    meta: &TrackMetadata,
+    reserved: &HashSet<PathBuf>,
+) -> PathBuf {
     let base = render_track_path(config, meta);
-    if !base.exists() {
+    if !base.exists() && !reserved.contains(&base) {
         return base;
     }
 
@@ -355,7 +357,7 @@ pub fn unique_track_path(config: &Config, meta: &TrackMetadata) -> PathBuf {
             format!("{stem} ({n}).{ext}")
         };
         let candidate = parent.join(filename);
-        if !candidate.exists() {
+        if !candidate.exists() && !reserved.contains(&candidate) {
             return candidate;
         }
     }
@@ -581,20 +583,24 @@ mod tests {
             ..Default::default()
         };
         let meta = sample_meta();
+        let mut reserved = HashSet::new();
 
-        let first = unique_track_path(&cfg, &meta);
+        let first = unique_track_path(&cfg, &meta, &reserved);
         assert_eq!(first, render_track_path(&cfg, &meta));
-        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
-        std::fs::write(&first, b"take-1").unwrap();
+        // Reserve before the file exists on disk to simulate an in-flight save task
+        reserved.insert(first.clone());
 
-        let second = unique_track_path(&cfg, &meta);
+        let second = unique_track_path(&cfg, &meta, &reserved);
         assert_eq!(
             second.file_name().unwrap().to_string_lossy(),
             "04 - Time_ Pink_Floyd_ (2).flac"
         );
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::write(&first, b"take-1").unwrap();
         std::fs::write(&second, b"take-2").unwrap();
+        reserved.clear();
 
-        let third = unique_track_path(&cfg, &meta);
+        let third = unique_track_path(&cfg, &meta, &reserved);
         assert_eq!(
             third.file_name().unwrap().to_string_lossy(),
             "04 - Time_ Pink_Floyd_ (3).flac"

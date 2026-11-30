@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -34,6 +35,40 @@ use crate::tagger::{CoverArtCache, encode_and_tag_audio, fetch_cover_art};
 
 /// A take with at most this much audio has just started: position resets and stops here are not user actions.
 const JUST_STARTED_MS: u64 = 1500;
+
+// shortcut: manual takes buffer PCM in RAM (~512 MiB cap, ~46 min at 48 kHz stereo); stream to a temp file if multi-hour manual sessions are needed
+const MAX_MANUAL_PCM_SAMPLES: usize = 256 * 1024 * 1024;
+
+static IN_FLIGHT_PATHS: LazyLock<StdMutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| StdMutex::new(HashSet::new()));
+
+struct PathReservation(PathBuf);
+
+impl PathReservation {
+    fn reserve(path: PathBuf) -> Self {
+        IN_FLIGHT_PATHS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.clone());
+        Self(path)
+    }
+
+    fn reserve_unique(config: &Config, meta: &TrackMetadata) -> (PathBuf, Self) {
+        let mut guard = IN_FLIGHT_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+        let path = unique_track_path(config, meta, &guard);
+        guard.insert(path.clone());
+        (path.clone(), Self(path))
+    }
+}
+
+impl Drop for PathReservation {
+    fn drop(&mut self) {
+        IN_FLIGHT_PATHS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidationReason {
@@ -184,9 +219,19 @@ impl RecordingSession {
     }
 
     pub fn push_samples(&mut self, samples: &[i16]) {
-        if self.manual || (!self.skip_buffering && self.invalidated.is_none()) {
+        if self.manual {
+            let remaining = MAX_MANUAL_PCM_SAMPLES.saturating_sub(self.pcm_samples.len());
+            if remaining > 0 {
+                let take = samples.len().min(remaining);
+                self.pcm_samples.extend_from_slice(&samples[..take]);
+            }
+        } else if !self.skip_buffering && self.invalidated.is_none() {
             self.pcm_samples.extend_from_slice(samples);
         }
+    }
+
+    pub fn is_at_manual_limit(&self) -> bool {
+        self.manual && self.pcm_samples.len() >= MAX_MANUAL_PCM_SAMPLES
     }
 
     pub fn invalidate(&mut self, reason: InvalidationReason) {
@@ -626,32 +671,17 @@ async fn run_daemon_inner(
                     pw.stop().await;
                 }
                 if let Some(session) = active_session.take() {
-                    if session.manual {
-                        if !session.pcm_samples.is_empty() {
-                            finalize_manual_session(
-                                session,
-                                &config,
-                                &index,
-                                &index_path,
-                                &art_cache,
-                                &enrichment_client,
-                                &mut save_tasks,
-                                emitter.clone(),
-                            );
-                        }
-                    } else {
-                        maybe_finalize_session(
-                            session,
-                            &config,
-                            &index,
-                            &index_path,
-                            &art_cache,
-                            &enrichment_client,
-                            &mut save_tasks,
-                            emitter.clone(),
-                        )
-                        .await;
-                    }
+                    finalize_active_session(
+                        session,
+                        &config,
+                        &index,
+                        &index_path,
+                        &art_cache,
+                        &enrichment_client,
+                        &mut save_tasks,
+                        emitter.clone(),
+                    )
+                    .await;
                 }
                 if let Some((node_id, _)) = routed_stream.take()
                     && let Err(err) = clear_stream_route(node_id).await
@@ -679,32 +709,17 @@ async fn run_daemon_inner(
                             pw.stop().await;
                         }
                         if let Some(session) = active_session.take() {
-                            if session.manual {
-                                if !session.pcm_samples.is_empty() {
-                                    finalize_manual_session(
-                                        session,
-                                        &config,
-                                        &index,
-                                        &index_path,
-                                        &art_cache,
-                                        &enrichment_client,
-                                        &mut save_tasks,
-                                        emitter.clone(),
-                                    );
-                                }
-                            } else {
-                                maybe_finalize_session(
-                                    session,
-                                    &config,
-                                    &index,
-                                    &index_path,
-                                    &art_cache,
-                                    &enrichment_client,
-                                    &mut save_tasks,
-                                    emitter.clone(),
-                                )
-                                .await;
-                            }
+                            finalize_active_session(
+                                session,
+                                &config,
+                                &index,
+                                &index_path,
+                                &art_cache,
+                                &enrichment_client,
+                                &mut save_tasks,
+                                emitter.clone(),
+                            )
+                            .await;
                         }
                         if let Some((node_id, _)) = routed_stream.take()
                             && let Err(err) = clear_stream_route(node_id).await
@@ -888,30 +903,17 @@ async fn run_daemon_inner(
                             pw.stop().await;
                         }
                         if let Some(session) = active_session.take() {
-                            if session.manual {
-                                finalize_manual_session(
-                                    session,
-                                    &config,
-                                    &index,
-                                    &index_path,
-                                    &art_cache,
-                                    &enrichment_client,
-                                    &mut save_tasks,
-                                    emitter.clone(),
-                                );
-                            } else {
-                                maybe_finalize_session(
-                                    session,
-                                    &config,
-                                    &index,
-                                    &index_path,
-                                    &art_cache,
-                                    &enrichment_client,
-                                    &mut save_tasks,
-                                    emitter.clone(),
-                                )
-                                .await;
-                            }
+                            finalize_active_session(
+                                session,
+                                &config,
+                                &index,
+                                &index_path,
+                                &art_cache,
+                                &enrichment_client,
+                                &mut save_tasks,
+                                emitter.clone(),
+                            )
+                            .await;
                         }
                         pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
                         if let Some((node_id, _)) = routed_stream.take() {
@@ -1095,7 +1097,6 @@ async fn run_daemon_inner(
                     IpcCommand::StopManualRecording => {
                         stop_manual_recording(
                             &config,
-                            recording_enabled,
                             &index,
                             &index_path,
                             &art_cache,
@@ -1108,18 +1109,12 @@ async fn run_daemon_inner(
                         .await;
                     }
                     IpcCommand::CancelManualRecording => {
-                        cancel_manual_recording(
-                            recording_enabled,
-                            &mut active_session,
-                            &mut active_pw,
-                        )
-                        .await;
+                        cancel_manual_recording(&mut active_session, &mut active_pw).await;
                     }
                     IpcCommand::ToggleManualRecording => {
                         if active_session.as_ref().is_some_and(|s| s.manual) {
                             stop_manual_recording(
                                 &config,
-                                recording_enabled,
                                 &index,
                                 &index_path,
                                 &art_cache,
@@ -1176,10 +1171,46 @@ async fn run_daemon_inner(
             } => {
                 match pw_event {
                     PwStreamEvent::Samples(samples) => {
-                        if let Some(ref mut session) = active_session
+                        let hit_manual_limit = if let Some(ref mut session) = active_session
                             && (session.manual || recording_enabled)
                         {
                             session.push_samples(&samples);
+                            session.is_at_manual_limit()
+                        } else {
+                            false
+                        };
+                        if hit_manual_limit {
+                            warn!(
+                                max_samples = MAX_MANUAL_PCM_SAMPLES,
+                                "Manual recording reached in-memory buffer limit; saving and stopping"
+                            );
+                            stop_manual_recording(
+                                &config,
+                                &index,
+                                &index_path,
+                                &art_cache,
+                                &enrichment_client,
+                                &mut save_tasks,
+                                emitter.as_ref(),
+                                &mut active_session,
+                                &mut active_pw,
+                            )
+                            .await;
+                            emit_snapshot_if_changed(
+                                emitter.as_ref(),
+                                &mut last_emitted,
+                                &config,
+                                recording_enabled,
+                                active_pw.is_some(),
+                                last_player.as_ref(),
+                                current_pw_node.as_ref(),
+                                active_session.as_ref(),
+                                paused_since.is_some(),
+                                active_virtual_sink.as_ref(),
+                                routed_stream.is_some(),
+                                &index,
+                            )
+                            .await;
                         }
                     }
                     PwStreamEvent::Ended(err_msg) => {
@@ -1722,6 +1753,13 @@ fn has_usable_mpris_metadata(meta: &TrackMetadata) -> bool {
     !meta.title.trim().is_empty() && !meta.is_advertisement()
 }
 
+fn usable_playing_metadata(snap: Option<&PlayerSnapshot>) -> Option<TrackMetadata> {
+    snap.filter(|s| s.status == PlaybackStatus::Playing)
+        .and_then(|s| s.metadata.as_ref())
+        .filter(|m| has_usable_mpris_metadata(m))
+        .cloned()
+}
+
 fn adopt_mpris_metadata_for_manual(
     session: &mut RecordingSession,
     meta: TrackMetadata,
@@ -2012,7 +2050,76 @@ async fn maybe_finalize_session(
     }
 
     let output_path = render_track_path(config, &session.meta);
+    let reservation = PathReservation::reserve(output_path.clone());
     let captured_ms = session.captured_ms();
+    spawn_save_session(
+        session,
+        output_path,
+        captured_ms,
+        reservation,
+        config,
+        index,
+        index_path,
+        art_cache,
+        enrichment_client,
+        save_tasks,
+        emitter,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_active_session(
+    session: RecordingSession,
+    config: &Config,
+    index: &Arc<Mutex<RecordedIndex>>,
+    index_path: &Path,
+    art_cache: &Arc<Mutex<CoverArtCache>>,
+    enrichment_client: &Arc<EnrichmentClient>,
+    save_tasks: &mut JoinSet<()>,
+    emitter: Option<IpcEmitter>,
+) {
+    if session.manual {
+        if !session.pcm_samples.is_empty() {
+            finalize_manual_session(
+                session,
+                config,
+                index,
+                index_path,
+                art_cache,
+                enrichment_client,
+                save_tasks,
+                emitter,
+            );
+        }
+    } else {
+        maybe_finalize_session(
+            session,
+            config,
+            index,
+            index_path,
+            art_cache,
+            enrichment_client,
+            save_tasks,
+            emitter,
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_save_session(
+    session: RecordingSession,
+    output_path: PathBuf,
+    captured_ms: u64,
+    reservation: PathReservation,
+    config: &Config,
+    index: &Arc<Mutex<RecordedIndex>>,
+    index_path: &Path,
+    art_cache: &Arc<Mutex<CoverArtCache>>,
+    enrichment_client: &Arc<EnrichmentClient>,
+    save_tasks: &mut JoinSet<()>,
+    emitter: Option<IpcEmitter>,
+) {
     let cfg = config.clone();
     let idx = Arc::clone(index);
     let idx_path = index_path.to_path_buf();
@@ -2021,7 +2128,8 @@ async fn maybe_finalize_session(
 
     while save_tasks.try_join_next().is_some() {}
     save_tasks.spawn(async move {
-        let mut enrichment_result = if cfg.enrichment.enabled {
+        let _reservation = reservation;
+        let mut enrichment_result = if cfg.enrichment.enabled && session.has_mpris_metadata {
             let query = TrackLookupQuery::from(&session.meta);
             Some(enricher.enrich_query(&query, &cfg.enrichment).await)
         } else {
@@ -2109,12 +2217,21 @@ async fn maybe_finalize_session(
                 let (saved_entry, index_count) = {
                     let mut guard = idx.lock().await;
                     reload_index_if_present(&mut guard, &idx_path);
-                    guard.record_entry(
-                        &session.meta,
-                        output_path.clone(),
-                        captured_ms,
-                        enrichment_record,
-                    );
+                    if session.manual {
+                        guard.record_manual_entry(
+                            &session.meta,
+                            output_path.clone(),
+                            captured_ms,
+                            enrichment_record,
+                        );
+                    } else {
+                        guard.record_entry(
+                            &session.meta,
+                            output_path.clone(),
+                            captured_ms,
+                            enrichment_record,
+                        );
+                    }
                     if let Err(err) = guard.save(&idx_path) {
                         error!("Failed saving recorded index: {}", err);
                     }
@@ -2126,7 +2243,12 @@ async fn maybe_finalize_session(
                     artist = %session.meta.primary_artist(),
                     path = %output_path.display(),
                     duration_s = captured_ms / 1000,
-                    "Saved complete track"
+                    "{}",
+                    if session.manual {
+                        "Saved manual recording"
+                    } else {
+                        "Saved complete track"
+                    }
                 );
                 if let Some(ref em) = emitter {
                     if let Some(entry) = saved_entry {
@@ -2139,7 +2261,12 @@ async fn maybe_finalize_session(
                 error!(
                     title = %session.meta.title,
                     error = %err,
-                    "Failed encoding/tagging audio"
+                    "{}",
+                    if session.manual {
+                        "Failed encoding/tagging manual recording"
+                    } else {
+                        "Failed encoding/tagging audio"
+                    }
                 );
                 if let Some(ref em) = emitter {
                     em.emit_error(t!(
@@ -2255,21 +2382,13 @@ async fn start_manual_recording(
     let mpris_meta = if node.is_input_source() {
         None
     } else {
-        let existing = last_player
-            .as_ref()
-            .and_then(|s| s.metadata.as_ref())
-            .filter(|m| has_usable_mpris_metadata(m))
-            .cloned();
+        let existing = usable_playing_metadata(last_player.as_ref());
         if existing.is_some() {
             existing
         } else if let Some(bus) = active_bus
             && let Ok(snap) = query_player_snapshot(conn, bus).await
         {
-            let found = snap
-                .metadata
-                .as_ref()
-                .filter(|m| has_usable_mpris_metadata(m))
-                .cloned();
+            let found = usable_playing_metadata(Some(&snap));
             *last_player = Some(snap);
             found
         } else {
@@ -2304,7 +2423,6 @@ async fn start_manual_recording(
 #[allow(clippy::too_many_arguments)]
 async fn stop_manual_recording(
     config: &Config,
-    recording_enabled: bool,
     index: &Arc<Mutex<RecordedIndex>>,
     index_path: &Path,
     art_cache: &Arc<Mutex<CoverArtCache>>,
@@ -2334,13 +2452,12 @@ async fn stop_manual_recording(
         );
     }
 
-    if !recording_enabled && let Some((pw, _)) = active_pw.take() {
+    if let Some((pw, _)) = active_pw.take() {
         pw.stop().await;
     }
 }
 
 async fn cancel_manual_recording(
-    recording_enabled: bool,
     active_session: &mut Option<RecordingSession>,
     active_pw: &mut Option<(
         PwRecorderProcess,
@@ -2359,7 +2476,7 @@ async fn cancel_manual_recording(
         );
     }
 
-    if !recording_enabled && let Some((pw, _)) = active_pw.take() {
+    if let Some((pw, _)) = active_pw.take() {
         pw.stop().await;
     }
 }
@@ -2385,145 +2502,20 @@ fn finalize_manual_session(
     }
 
     session.meta.length_us = captured_ms.saturating_mul(1000);
-    let output_path = unique_track_path(config, &session.meta);
-    let cfg = config.clone();
-    let idx = Arc::clone(index);
-    let idx_path = index_path.to_path_buf();
-    let cache = Arc::clone(art_cache);
-    let enricher = Arc::clone(enrichment_client);
-
-    while save_tasks.try_join_next().is_some() {}
-    save_tasks.spawn(async move {
-        let mut enrichment_result = if cfg.enrichment.enabled && session.has_mpris_metadata {
-            let query = TrackLookupQuery::from(&session.meta);
-            Some(enricher.enrich_query(&query, &cfg.enrichment).await)
-        } else {
-            None
-        };
-        let enriched = enrichment_result.as_ref().map(|r| &r.metadata);
-
-        let mut cover_bytes = if let Some(ref art_url) = session.meta.art_url {
-            match fetch_cover_art(art_url, &cache).await {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    warn!(url = %art_url, error = %err, "Failed fetching cover art");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        if let Some(en) = enriched
-            && (cover_bytes.is_none() || cfg.enrichment.prefer_high_res_cover)
-        {
-            for enriched_cover_url in &en.cover_urls {
-                if !enriched_cover_url.starts_with("http://")
-                    && !enriched_cover_url.starts_with("https://")
-                {
-                    continue;
-                }
-                if let Ok(Some(enriched_bytes)) = fetch_cover_art(enriched_cover_url, &cache).await
-                {
-                    let should_use = cover_bytes
-                        .as_ref()
-                        .is_none_or(|orig| enriched_bytes.len() > orig.len());
-                    if should_use {
-                        cover_bytes = Some(enriched_bytes);
-                    }
-                    break;
-                }
-            }
-        }
-
-        let samples_slice: &[i16] = if cfg.audio.trim_silence {
-            trim_silence_frames(
-                &session.pcm_samples,
-                session.channels,
-                session.sample_rate,
-                cfg.audio.silence_threshold_db,
-                cfg.audio.max_trim_ms,
-            )
-        } else {
-            &session.pcm_samples
-        };
-
-        match encode_and_tag_audio(
-            samples_slice,
-            &session.meta,
-            &cfg,
-            &output_path,
-            cover_bytes.as_deref(),
-            enriched,
-        )
-        .await
-        {
-            Ok(()) => {
-                let mut lrc_sidecar_failed = false;
-                if cfg.enrichment.write_lrc_sidecar
-                    && let Some(en) = enriched
-                    && let Some(ref synced) = en.synced_lyrics
-                    && let Err(err) = write_lrc_sidecar(&output_path, synced).await
-                {
-                    lrc_sidecar_failed = true;
-                    warn!(
-                        path = %output_path.display(),
-                        error = %err,
-                        "Failed writing .lrc sidecar file"
-                    );
-                }
-                if lrc_sidecar_failed && let Some(ref mut res) = enrichment_result {
-                    res.answered.retain(|p| p != PROVIDER_LRCLIB);
-                }
-                let enrichment_record = enrichment_result
-                    .as_ref()
-                    .filter(|r| !r.answered.is_empty())
-                    .map(|r| EnrichmentRecord::new(now_unix(), r.answered.clone()));
-                let (saved_entry, index_count) = {
-                    let mut guard = idx.lock().await;
-                    reload_index_if_present(&mut guard, &idx_path);
-                    guard.record_manual_entry(
-                        &session.meta,
-                        output_path.clone(),
-                        captured_ms,
-                        enrichment_record,
-                    );
-                    if let Err(err) = guard.save(&idx_path) {
-                        error!("Failed saving recorded index: {}", err);
-                    }
-                    let entry = guard.entries.last().map(IpcRecordedEntry::from);
-                    (entry, guard.entries.len())
-                };
-                info!(
-                    title = %session.meta.title,
-                    artist = %session.meta.primary_artist(),
-                    path = %output_path.display(),
-                    duration_s = captured_ms / 1000,
-                    "Saved manual recording"
-                );
-                if let Some(ref em) = emitter {
-                    if let Some(entry) = saved_entry {
-                        em.emit(IpcEvent::TrackSaved { entry, index_count });
-                    }
-                    emit_recent_tracks(em, &idx, 15).await;
-                }
-            }
-            Err(err) => {
-                error!(
-                    title = %session.meta.title,
-                    error = %err,
-                    "Failed encoding/tagging manual recording"
-                );
-                if let Some(ref em) = emitter {
-                    em.emit_error(t!(
-                        "error.save_track",
-                        title = session.meta.title,
-                        err = format!("{err:#}")
-                    ));
-                }
-            }
-        }
-    });
+    let (output_path, reservation) = PathReservation::reserve_unique(config, &session.meta);
+    spawn_save_session(
+        session,
+        output_path,
+        captured_ms,
+        reservation,
+        config,
+        index,
+        index_path,
+        art_cache,
+        enrichment_client,
+        save_tasks,
+        emitter,
+    );
 }
 
 #[cfg(test)]
@@ -2847,5 +2839,76 @@ mod tests {
             sink_session.meta.art_url.as_deref(),
             Some("https://example.org/cover.jpg")
         );
+    }
+
+    #[test]
+    fn usable_playing_metadata_ignores_paused_and_stopped_players() {
+        let playing = PlayerSnapshot {
+            bus_name: "org.mpris.MediaPlayer2.player".to_string(),
+            status: PlaybackStatus::Playing,
+            metadata: Some(test_meta(180_000)),
+            position_us: 0,
+            volume: Some(1.0),
+            rate: Some(1.0),
+        };
+        assert_eq!(
+            usable_playing_metadata(Some(&playing))
+                .as_ref()
+                .map(|m| m.title.as_str()),
+            Some("Complete Song")
+        );
+
+        let paused = PlayerSnapshot {
+            status: PlaybackStatus::Paused,
+            ..playing.clone()
+        };
+        assert!(usable_playing_metadata(Some(&paused)).is_none());
+
+        let stopped = PlayerSnapshot {
+            status: PlaybackStatus::Stopped,
+            ..playing
+        };
+        assert!(usable_playing_metadata(Some(&stopped)).is_none());
+        assert!(usable_playing_metadata(None).is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_manual_session_does_not_spawn_save_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            output_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let index = Arc::new(Mutex::new(RecordedIndex::default()));
+        let index_path = dir.path().join("index.json");
+        let art_cache = Arc::new(Mutex::new(CoverArtCache::default()));
+        let enricher = Arc::new(EnrichmentClient::new());
+        let mut save_tasks = JoinSet::new();
+
+        let meta = TrackMetadata::manual_fallback("Blue Yeti", 1_700_000_000);
+        let session = RecordingSession::new_manual(meta.clone(), false, 44_100, 2);
+
+        finalize_manual_session(
+            session,
+            &cfg,
+            &index,
+            &index_path,
+            &art_cache,
+            &enricher,
+            &mut save_tasks,
+            None,
+        );
+
+        assert!(save_tasks.is_empty());
+
+        // Auto-save reservation forces a concurrent manual take onto a suffixed path until dropped
+        let base_path = render_track_path(&cfg, &meta);
+        let auto_res = PathReservation::reserve(base_path.clone());
+        let (manual_path, manual_res) = PathReservation::reserve_unique(&cfg, &meta);
+        assert_ne!(manual_path, base_path);
+        drop(auto_res);
+        drop(manual_res);
+        let (reused_path, _reused_res) = PathReservation::reserve_unique(&cfg, &meta);
+        assert_eq!(reused_path, base_path);
     }
 }
