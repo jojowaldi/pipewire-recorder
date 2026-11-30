@@ -62,6 +62,10 @@ pub enum IpcCommand {
     },
     ListStreams,
     VerifyIndex,
+    StartManualRecording,
+    StopManualRecording,
+    CancelManualRecording,
+    ToggleManualRecording,
     Shutdown,
 }
 
@@ -110,6 +114,7 @@ pub struct IpcNodeState {
     pub binary_name: String,
     pub node_name: String,
     pub media_name: String,
+    pub media_class: String,
     pub volume: Option<f64>,
     pub mute: bool,
     pub is_unity: bool,
@@ -129,6 +134,7 @@ impl From<&PipeWireNode> for IpcNodeState {
             binary_name: node.binary_name.clone(),
             node_name: node.node_name.clone(),
             media_name: node.media_name.clone(),
+            media_class: node.media_class.clone(),
             volume,
             mute: node.mute,
             is_unity: node.is_unity_volume(),
@@ -165,6 +171,7 @@ pub struct IpcTrackState {
     pub captured_ms: u64,
     pub status: IpcTrackStatus,
     pub reason: Option<String>,
+    pub manual: bool,
 }
 
 impl IpcTrackState {
@@ -173,7 +180,9 @@ impl IpcTrackState {
         recording_enabled: bool,
         is_paused: bool,
     ) -> Self {
-        let (status, reason) = if let Some(ref inv) = session.invalidated {
+        let (status, reason) = if session.manual {
+            (IpcTrackStatus::Recording, None)
+        } else if let Some(ref inv) = session.invalidated {
             let st = match inv {
                 InvalidationReason::Advertisement
                 | InvalidationReason::Duplicate(_)
@@ -201,6 +210,7 @@ impl IpcTrackState {
             captured_ms: session.captured_ms(),
             status,
             reason,
+            manual: session.manual,
         }
     }
 }
@@ -244,6 +254,7 @@ pub struct IpcMprisPlayerInfo {
 pub enum IpcEvent {
     Snapshot {
         recording_enabled: bool,
+        manual_recording: bool,
         capturing: bool,
         output_dir: String,
         output_format: OutputFormat,
@@ -443,6 +454,32 @@ mod tests {
         let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"set_language","language":null}"#)
             .expect("parse set_language null");
         assert_eq!(cmd, IpcCommand::SetLanguage { language: None });
+
+        let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"start_manual_recording"}"#)
+            .expect("parse start_manual_recording");
+        assert_eq!(cmd, IpcCommand::StartManualRecording);
+
+        let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"stop_manual_recording"}"#)
+            .expect("parse stop_manual_recording");
+        assert_eq!(cmd, IpcCommand::StopManualRecording);
+
+        let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"cancel_manual_recording"}"#)
+            .expect("parse cancel_manual_recording");
+        assert_eq!(cmd, IpcCommand::CancelManualRecording);
+
+        let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"toggle_manual_recording"}"#)
+            .expect("parse toggle_manual_recording");
+        assert_eq!(cmd, IpcCommand::ToggleManualRecording);
+    }
+
+    #[test]
+    fn manual_track_state_reports_recording_even_when_auto_paused() {
+        let meta = crate::mpris::TrackMetadata::manual_fallback("Blue Yeti", 1_700_000_000);
+        let session = RecordingSession::new_manual(meta, false, 44_100, 2);
+        let state = IpcTrackState::from_session(&session, false, true);
+        assert!(state.manual);
+        assert_eq!(state.status, IpcTrackStatus::Recording);
+        assert_eq!(state.reason, None);
     }
 
     #[test]

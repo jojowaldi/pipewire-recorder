@@ -56,6 +56,26 @@ fn format_volume(channel_volumes: &[f64], mute: bool) -> String {
 }
 
 impl PipeWireNode {
+    pub fn is_app_stream(&self) -> bool {
+        self.media_class == "Stream/Output/Audio"
+    }
+
+    pub fn is_input_source(&self) -> bool {
+        self.media_class.starts_with("Audio/Source")
+    }
+
+    pub fn display_name(&self) -> &str {
+        [
+            self.app_name.as_str(),
+            self.media_name.as_str(),
+            self.node_name.as_str(),
+            self.binary_name.as_str(),
+        ]
+        .into_iter()
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("")
+    }
+
     pub fn is_unity_volume(&self) -> bool {
         !self.mute
             && (self.channel_volumes.is_empty()
@@ -144,18 +164,33 @@ pub fn parse_pw_dump_output(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
         let Some(props) = info.props else { continue };
 
         let media_class = json_str(&props, "media.class");
-        if media_class != "Stream/Output/Audio" {
-            continue;
-        }
-
-        // Never treat our own virtual-sink loopback playback stream as a recordable app stream
-        if json_str(&props, RECORDER_ROLE_PROP) == LOOPBACK_PLAYBACK_ROLE {
+        let role = json_str(&props, RECORDER_ROLE_PROP);
+        let is_supported = match media_class.as_str() {
+            // Never treat our own virtual-sink loopback playback stream as a recordable app stream
+            "Stream/Output/Audio" => role != LOOPBACK_PLAYBACK_ROLE,
+            // Never treat our own virtual capture sink as a recordable output device
+            "Audio/Sink" => role != CAPTURE_SINK_ROLE,
+            "Audio/Source" | "Audio/Source/Virtual" => true,
+            _ => false,
+        };
+        if !is_supported {
             continue;
         }
 
         let serial = json_u32(&props, "object.serial").unwrap_or(obj.id);
         let node_name = json_str(&props, "node.name");
-        let app_name = json_str(&props, "application.name");
+        let mut app_name = json_str(&props, "application.name");
+        if app_name.trim().is_empty() && media_class != "Stream/Output/Audio" {
+            let desc = json_str(&props, "node.description");
+            let nick = json_str(&props, "node.nick");
+            app_name = if !desc.trim().is_empty() {
+                desc
+            } else if !nick.trim().is_empty() {
+                nick
+            } else {
+                node_name.clone()
+            };
+        }
         let binary_name = json_str(&props, "application.process.binary");
         let media_name = json_str(&props, "media.name");
         let (channel_volumes, mute) = extract_volume_and_mute(info.params);
@@ -274,24 +309,39 @@ pub fn find_matching_node(nodes: &[PipeWireNode], target: &str) -> Option<PipeWi
 
     let needle_lc = needle.to_ascii_lowercase();
 
-    // 1. Exact case-insensitive match on binary_name, app_name, or node_name
-    if let Some(node) = nodes.iter().find(|n| {
+    let is_exact = |n: &&PipeWireNode| {
         n.binary_name.to_ascii_lowercase() == needle_lc
             || n.app_name.to_ascii_lowercase() == needle_lc
             || n.node_name.to_ascii_lowercase() == needle_lc
-    }) {
+    };
+
+    // 1. Exact case-insensitive match on binary_name, app_name, or node_name (app streams first)
+    if let Some(node) = nodes.iter().filter(|n| n.is_app_stream()).find(is_exact) {
+        return Some(node.clone());
+    }
+    if let Some(node) = nodes.iter().filter(|n| !n.is_app_stream()).find(is_exact) {
         return Some(node.clone());
     }
 
-    // 2. Substring case-insensitive match across identifying fields
+    let is_substring = |n: &&PipeWireNode| {
+        n.app_name.to_ascii_lowercase().contains(&needle_lc)
+            || n.binary_name.to_ascii_lowercase().contains(&needle_lc)
+            || n.node_name.to_ascii_lowercase().contains(&needle_lc)
+            || n.media_name.to_ascii_lowercase().contains(&needle_lc)
+    };
+
+    // 2. Substring case-insensitive match across identifying fields (app streams first)
+    if let Some(node) = nodes
+        .iter()
+        .filter(|n| n.is_app_stream())
+        .find(is_substring)
+    {
+        return Some(node.clone());
+    }
     nodes
         .iter()
-        .find(|n| {
-            n.app_name.to_ascii_lowercase().contains(&needle_lc)
-                || n.binary_name.to_ascii_lowercase().contains(&needle_lc)
-                || n.node_name.to_ascii_lowercase().contains(&needle_lc)
-                || n.media_name.to_ascii_lowercase().contains(&needle_lc)
-        })
+        .filter(|n| !n.is_app_stream())
+        .find(is_substring)
         .cloned()
 }
 
@@ -607,31 +657,38 @@ pub struct PwRecorderProcess {
     stderr_task: tokio::task::JoinHandle<()>,
 }
 
+fn build_pw_record_args(node: &PipeWireNode, sample_rate: u32, channels: u16) -> Vec<String> {
+    let mut args = vec![
+        "--raw".to_string(),
+        "--target".to_string(),
+        node.serial.to_string(),
+        "--format".to_string(),
+        "s16".to_string(),
+        "--rate".to_string(),
+        sample_rate.to_string(),
+        "--channels".to_string(),
+        channels.to_string(),
+        "--volume".to_string(),
+        "1.0".to_string(),
+    ];
+    if node.media_class == "Audio/Sink" {
+        args.push("-P".to_string());
+        args.push(r#"{"stream.capture.sink":true}"#.to_string());
+    }
+    args.push("-".to_string());
+    args
+}
+
 impl PwRecorderProcess {
     pub async fn spawn(
         node: &PipeWireNode,
         sample_rate: u32,
         channels: u16,
     ) -> Result<(Self, mpsc::Receiver<PwStreamEvent>)> {
-        let target_arg = node.serial.to_string();
-        let rate_arg = sample_rate.to_string();
-        let channels_arg = channels.to_string();
+        let args = build_pw_record_args(node, sample_rate, channels);
 
         let mut child = Command::new("pw-record")
-            .args([
-                "--raw",
-                "--target",
-                &target_arg,
-                "--format",
-                "s16",
-                "--rate",
-                &rate_arg,
-                "--channels",
-                &channels_arg,
-                "--volume",
-                "1.0",
-                "-",
-            ])
+            .args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -832,27 +889,131 @@ mod tests {
             ]
           }
         }
+      },
+      {
+        "id": 130,
+        "type": "PipeWire:Interface:Node",
+        "info": {
+          "props": {
+            "media.class": "Audio/Source",
+            "object.serial": 400,
+            "node.name": "alsa_input.usb-Blue_Yeti",
+            "node.description": "Blue Yeti Stereo Microphone"
+          }
+        }
+      },
+      {
+        "id": 131,
+        "type": "PipeWire:Interface:Node",
+        "info": {
+          "props": {
+            "media.class": "Audio/Source/Virtual",
+            "object.serial": 401,
+            "node.name": "rnnoise_source",
+            "node.nick": "Noise Canceling Mic"
+          }
+        }
       }
     ]"#;
 
     #[test]
-    fn parses_stream_output_audio_nodes_and_ignores_sinks_and_own_loopback() {
+    fn parses_streams_sinks_and_sources_excluding_own_virtual_nodes() {
         let nodes = parse_pw_dump_output(SAMPLE_PW_DUMP).unwrap();
-        assert_eq!(nodes.len(), 2);
-        assert_eq!(nodes[0].id, 77);
-        assert_eq!(nodes[0].serial, 188);
-        assert!(nodes[0].is_unity_volume());
-        assert_eq!(nodes[1].id, 99);
-        assert!(!nodes[1].is_unity_volume());
+        assert_eq!(nodes.len(), 5);
+
+        let sink = nodes.iter().find(|n| n.id == 42).unwrap();
+        assert_eq!(sink.media_class, "Audio/Sink");
+        assert_eq!(sink.app_name, "easyeffects_sink");
+        assert!(!sink.is_app_stream());
+        assert!(!sink.is_input_source());
+
+        let amberol = nodes.iter().find(|n| n.id == 77).unwrap();
+        assert_eq!(amberol.serial, 188);
+        assert!(amberol.is_unity_volume());
+        assert!(amberol.is_app_stream());
+        assert_eq!(amberol.display_name(), "Amberol");
+
+        let firefox = nodes.iter().find(|n| n.id == 99).unwrap();
+        assert!(!firefox.is_unity_volume());
+        assert!(firefox.is_app_stream());
+
+        let mic = nodes.iter().find(|n| n.id == 130).unwrap();
+        assert_eq!(mic.media_class, "Audio/Source");
+        assert_eq!(mic.app_name, "Blue Yeti Stereo Microphone");
+        assert!(mic.is_input_source());
+        assert!(!mic.is_app_stream());
+        assert_eq!(mic.display_name(), "Blue Yeti Stereo Microphone");
+
+        let virtual_mic = nodes.iter().find(|n| n.id == 131).unwrap();
+        assert_eq!(virtual_mic.media_class, "Audio/Source/Virtual");
+        assert_eq!(virtual_mic.app_name, "Noise Canceling Mic");
+        assert!(virtual_mic.is_input_source());
+
+        // Own capture-sink (120) and loopback-playback (121) must be excluded
+        assert!(nodes.iter().all(|n| n.id != 120 && n.id != 121));
     }
 
     #[test]
-    fn matches_by_name_binary_or_serial() {
+    fn matches_by_name_binary_or_serial_and_prioritizes_app_streams() {
         let nodes = parse_pw_dump_output(SAMPLE_PW_DUMP).unwrap();
         assert_eq!(find_matching_node(&nodes, "amberol").unwrap().serial, 188);
         assert_eq!(find_matching_node(&nodes, "FIREFOX").unwrap().serial, 205);
         assert_eq!(find_matching_node(&nodes, "205").unwrap().id, 99);
+        assert_eq!(
+            find_matching_node(&nodes, "easyeffects_sink").unwrap().id,
+            42
+        );
+        assert_eq!(find_matching_node(&nodes, "Blue Yeti").unwrap().id, 130);
         assert!(find_matching_node(&nodes, "vlc").is_none());
+
+        // Ambiguous name: Stream/Output/Audio wins over Audio/Sink
+        let ambiguous = vec![
+            PipeWireNode {
+                id: 10,
+                serial: 100,
+                node_name: "Studio".to_string(),
+                app_name: "Studio".to_string(),
+                binary_name: String::new(),
+                media_name: String::new(),
+                media_class: "Audio/Sink".to_string(),
+                channel_volumes: vec![],
+                mute: false,
+            },
+            PipeWireNode {
+                id: 11,
+                serial: 101,
+                node_name: "Studio".to_string(),
+                app_name: "Studio".to_string(),
+                binary_name: "studio".to_string(),
+                media_name: String::new(),
+                media_class: "Stream/Output/Audio".to_string(),
+                channel_volumes: vec![],
+                mute: false,
+            },
+        ];
+        assert_eq!(find_matching_node(&ambiguous, "studio").unwrap().id, 11);
+        assert_eq!(find_matching_node(&ambiguous, "stud").unwrap().id, 11);
+        // Exact serial still selects the sink explicitly
+        assert_eq!(find_matching_node(&ambiguous, "100").unwrap().id, 10);
+    }
+
+    #[test]
+    fn pw_record_args_enable_sink_monitor_capture_only_for_sinks() {
+        let nodes = parse_pw_dump_output(SAMPLE_PW_DUMP).unwrap();
+        let sink = nodes.iter().find(|n| n.id == 42).unwrap();
+        let stream = nodes.iter().find(|n| n.id == 77).unwrap();
+        let mic = nodes.iter().find(|n| n.id == 130).unwrap();
+
+        let sink_args = build_pw_record_args(sink, 48000, 2);
+        assert!(sink_args.contains(&"-P".to_string()));
+        assert!(sink_args.contains(&r#"{"stream.capture.sink":true}"#.to_string()));
+        assert_eq!(sink_args.last().map(String::as_str), Some("-"));
+
+        let stream_args = build_pw_record_args(stream, 48000, 2);
+        assert!(!stream_args.contains(&"-P".to_string()));
+
+        let mic_args = build_pw_record_args(mic, 48000, 2);
+        assert!(!mic_args.contains(&"-P".to_string()));
     }
 
     #[test]

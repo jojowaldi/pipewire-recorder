@@ -147,14 +147,40 @@ impl RecordedIndex {
         duration_ms: u64,
         enrichment: Option<EnrichmentRecord>,
     ) {
+        self.record_entry_inner(meta, file_path, duration_ms, enrichment, true);
+    }
+
+    pub fn record_manual_entry(
+        &mut self,
+        meta: &TrackMetadata,
+        file_path: PathBuf,
+        duration_ms: u64,
+        enrichment: Option<EnrichmentRecord>,
+    ) {
+        // Manual takes never evict earlier takes of the same track at different paths
+        self.record_entry_inner(meta, file_path, duration_ms, enrichment, false);
+    }
+
+    fn record_entry_inner(
+        &mut self,
+        meta: &TrackMetadata,
+        file_path: PathBuf,
+        duration_ms: u64,
+        enrichment: Option<EnrichmentRecord>,
+        evict_same_track: bool,
+    ) {
         let track_id = meta.track_identity_key();
         let canonical = meta.canonical_key();
 
-        self.entries.retain(|e| {
-            e.file_path != file_path
-                && e.canonical_key != canonical
-                && (track_id.starts_with("canonical:") || e.track_id != track_id)
-        });
+        if evict_same_track {
+            self.entries.retain(|e| {
+                e.file_path != file_path
+                    && e.canonical_key != canonical
+                    && (track_id.starts_with("canonical:") || e.track_id != track_id)
+            });
+        } else {
+            self.entries.retain(|e| e.file_path != file_path);
+        }
 
         let now = now_unix();
 
@@ -302,6 +328,41 @@ pub fn render_track_path(config: &Config, meta: &TrackMetadata) -> PathBuf {
     os.push(".");
     os.push(ext);
     PathBuf::from(os)
+}
+
+pub fn unique_track_path(
+    config: &Config,
+    meta: &TrackMetadata,
+    reserved: &HashSet<PathBuf>,
+) -> PathBuf {
+    let base = render_track_path(config, meta);
+    if !base.exists() && !reserved.contains(&base) {
+        return base;
+    }
+
+    let parent = base.parent().map(Path::to_path_buf).unwrap_or_default();
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "recording".to_string());
+    let ext = base
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    for n in 2u32.. {
+        let filename = if ext.is_empty() {
+            format!("{stem} ({n})")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        let candidate = parent.join(filename);
+        if !candidate.exists() && !reserved.contains(&candidate) {
+            return candidate;
+        }
+    }
+
+    base
 }
 
 #[cfg(test)]
@@ -512,5 +573,44 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftover_tmps.is_empty());
+    }
+
+    #[test]
+    fn unique_track_path_appends_collision_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            output_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let meta = sample_meta();
+        let mut reserved = HashSet::new();
+
+        let first = unique_track_path(&cfg, &meta, &reserved);
+        assert_eq!(first, render_track_path(&cfg, &meta));
+        // Reserve before the file exists on disk to simulate an in-flight save task
+        reserved.insert(first.clone());
+
+        let second = unique_track_path(&cfg, &meta, &reserved);
+        assert_eq!(
+            second.file_name().unwrap().to_string_lossy(),
+            "04 - Time_ Pink_Floyd_ (2).flac"
+        );
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::write(&first, b"take-1").unwrap();
+        std::fs::write(&second, b"take-2").unwrap();
+        reserved.clear();
+
+        let third = unique_track_path(&cfg, &meta, &reserved);
+        assert_eq!(
+            third.file_name().unwrap().to_string_lossy(),
+            "04 - Time_ Pink_Floyd_ (3).flac"
+        );
+
+        let mut index = RecordedIndex::default();
+        index.record_manual_entry(&meta, first.clone(), 10_000, None);
+        index.record_manual_entry(&meta, second.clone(), 12_000, None);
+        assert_eq!(index.entries.len(), 2);
+        assert!(index.find_by_path(&first).is_some());
+        assert!(index.find_by_path(&second).is_some());
     }
 }

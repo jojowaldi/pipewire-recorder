@@ -485,7 +485,7 @@ async fn cmd_list_streams() -> Result<()> {
         }
     }
 
-    println!("\n=== Active PipeWire Output Streams (pw-dump) ===");
+    println!("\n=== Active PipeWire Audio Targets (pw-dump) ===");
     match list_audio_output_streams().await {
         Ok(nodes) => {
             if nodes.is_empty() {
@@ -493,9 +493,10 @@ async fn cmd_list_streams() -> Result<()> {
             } else {
                 for node in nodes {
                     println!(
-                        "  - serial: {:<5} id: {:<4} app: {:<18} binary: {:<14} node: {:<18} media: {:<16} vol: {}",
+                        "  - serial: {:<5} id: {:<4} class: {:<20} app: {:<18} binary: {:<14} node: {:<18} media: {:<16} vol: {}",
                         node.serial,
                         node.id,
+                        node.media_class,
                         node.app_name,
                         node.binary_name,
                         node.node_name,

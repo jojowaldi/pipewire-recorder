@@ -52,3 +52,12 @@ error:
   invalid_output_dir:
     en: "output directory cannot be empty"
     de: "Ausgabeordner darf nicht leer sein"
+  no_pipewire_target:
+    en: "no PipeWire target selected"
+    de: "kein PipeWire-Ziel ausgewählt"
+  target_not_active:
+    en: "PipeWire target \"%{target}\" is not active"
+    de: "PipeWire-Ziel „%{target}“ ist nicht aktiv"
+  empty_manual_recording:
+    en: "manual recording captured no audio"
+    de: "manuelle Aufnahme enthält kein Audio"
