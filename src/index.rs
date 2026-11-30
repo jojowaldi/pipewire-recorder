@@ -171,6 +171,34 @@ impl RecordedIndex {
         });
     }
 
+    pub fn record_manual_entry(
+        &mut self,
+        meta: &TrackMetadata,
+        file_path: PathBuf,
+        duration_ms: u64,
+        enrichment: Option<EnrichmentRecord>,
+    ) {
+        let track_id = meta.track_identity_key();
+        let canonical = meta.canonical_key();
+
+        // Manual takes never evict earlier takes of the same track at different paths
+        self.entries.retain(|e| e.file_path != file_path);
+
+        let now = now_unix();
+
+        self.entries.push(RecordedEntry {
+            track_id,
+            canonical_key: canonical,
+            title: meta.title.clone(),
+            artist: meta.primary_artist().to_string(),
+            album: meta.album.clone(),
+            file_path,
+            recorded_at_unix: now,
+            duration_ms,
+            enrichment,
+        });
+    }
+
     #[cfg(test)]
     pub fn find_by_path(&self, path: &Path) -> Option<&RecordedEntry> {
         self.entries.iter().find(|e| e.file_path == path)
@@ -302,6 +330,37 @@ pub fn render_track_path(config: &Config, meta: &TrackMetadata) -> PathBuf {
     os.push(".");
     os.push(ext);
     PathBuf::from(os)
+}
+
+pub fn unique_track_path(config: &Config, meta: &TrackMetadata) -> PathBuf {
+    let base = render_track_path(config, meta);
+    if !base.exists() {
+        return base;
+    }
+
+    let parent = base.parent().map(Path::to_path_buf).unwrap_or_default();
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "recording".to_string());
+    let ext = base
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    for n in 2u32.. {
+        let filename = if ext.is_empty() {
+            format!("{stem} ({n})")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        let candidate = parent.join(filename);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+
+    base
 }
 
 #[cfg(test)]
@@ -512,5 +571,40 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftover_tmps.is_empty());
+    }
+
+    #[test]
+    fn unique_track_path_appends_collision_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            output_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let meta = sample_meta();
+
+        let first = unique_track_path(&cfg, &meta);
+        assert_eq!(first, render_track_path(&cfg, &meta));
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::write(&first, b"take-1").unwrap();
+
+        let second = unique_track_path(&cfg, &meta);
+        assert_eq!(
+            second.file_name().unwrap().to_string_lossy(),
+            "04 - Time_ Pink_Floyd_ (2).flac"
+        );
+        std::fs::write(&second, b"take-2").unwrap();
+
+        let third = unique_track_path(&cfg, &meta);
+        assert_eq!(
+            third.file_name().unwrap().to_string_lossy(),
+            "04 - Time_ Pink_Floyd_ (3).flac"
+        );
+
+        let mut index = RecordedIndex::default();
+        index.record_manual_entry(&meta, first.clone(), 10_000, None);
+        index.record_manual_entry(&meta, second.clone(), 12_000, None);
+        assert_eq!(index.entries.len(), 2);
+        assert!(index.find_by_path(&first).is_some());
+        assert!(index.find_by_path(&second).is_some());
     }
 }

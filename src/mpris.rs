@@ -50,7 +50,47 @@ pub struct TrackMetadata {
     pub url: Option<String>,
 }
 
+pub fn format_unix_timestamp(unix_secs: u64) -> (String, String) {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    let date = format!("{year:04}-{m:02}-{d:02}");
+    let full = format!("{date} {hour:02}-{min:02}-{sec:02}");
+    (date, full)
+}
+
 impl TrackMetadata {
+    pub fn manual_fallback(source_name: &str, unix_secs: u64) -> Self {
+        let clean_source = match source_name.trim() {
+            "" => "Recording".to_string(),
+            s => s.to_string(),
+        };
+        let (date_str, timestamp) = format_unix_timestamp(unix_secs);
+        Self {
+            track_id: format!("manual:{unix_secs}"),
+            title: format!("{clean_source} {timestamp}"),
+            artists: vec![clean_source],
+            album: "Manual Recordings".to_string(),
+            content_created: Some(date_str),
+            ..Default::default()
+        }
+    }
+
     pub fn is_advertisement(&self) -> bool {
         let id_lc = self.track_id.to_ascii_lowercase();
         id_lc.contains("/ad/") || id_lc.contains(":ad:")
@@ -624,5 +664,34 @@ mod tests {
         assert!(snap.is_unity_rate());
         snap.rate = Some(1.5);
         assert!(!snap.is_unity_rate());
+    }
+
+    #[test]
+    fn formats_unix_timestamps_and_builds_manual_fallback_metadata() {
+        assert_eq!(
+            format_unix_timestamp(0),
+            ("1970-01-01".to_string(), "1970-01-01 00-00-00".to_string())
+        );
+        // 2023-11-14 22:13:20 UTC
+        assert_eq!(
+            format_unix_timestamp(1_700_000_000),
+            ("2023-11-14".to_string(), "2023-11-14 22-13-20".to_string())
+        );
+        // Leap day: 2024-02-29 12:34:56 UTC
+        assert_eq!(
+            format_unix_timestamp(1_709_210_096),
+            ("2024-02-29".to_string(), "2024-02-29 12-34-56".to_string())
+        );
+
+        let meta = TrackMetadata::manual_fallback("  Blue Yeti  ", 1_700_000_000);
+        assert_eq!(meta.track_id, "manual:1700000000");
+        assert_eq!(meta.title, "Blue Yeti 2023-11-14 22-13-20");
+        assert_eq!(meta.artists, vec!["Blue Yeti"]);
+        assert_eq!(meta.album, "Manual Recordings");
+        assert_eq!(meta.content_created.as_deref(), Some("2023-11-14"));
+
+        let blank = TrackMetadata::manual_fallback("   ", 0);
+        assert_eq!(blank.primary_artist(), "Recording");
+        assert_eq!(blank.title, "Recording 1970-01-01 00-00-00");
     }
 }
