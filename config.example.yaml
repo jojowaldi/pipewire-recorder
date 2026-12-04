@@ -74,6 +74,18 @@ completeness:
   duration_tolerance_ms: 3000
   min_completion_ratio: 0.97
   allow_pause: false
+  # Detect silent audio streams (remote playback device / muted stream)
+  silence_detection:
+    enabled: true
+    threshold_db: -80.0
+    # MPRIS Playing with 0 ms audio & missing/suspended PipeWire node (remote playback; 0 = disabled)
+    no_stream_timeout_ms: 5000
+    # Continuous silence from track start before aborting (0 = disabled)
+    max_leading_silence_ms: 10000
+    # Continuous silence mid-track before aborting (0 = disabled)
+    max_mid_track_silence_ms: 15000
+    # Finalize-time guard: minimum fraction of audible frames required to save
+    min_audible_ratio: 0.05
 
 # Audio encoding & capture process lifecycle
 audio:

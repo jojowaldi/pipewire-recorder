@@ -10,7 +10,7 @@ use crate::mpris::{PlaybackStatus, PlayerSnapshot};
 use crate::pipewire::PipeWireNode;
 use crate::recorder::{InvalidationReason, RecordingSession};
 
-pub const IPC_CAPABILITIES: &[&str] = &["bit_exact"];
+pub const IPC_CAPABILITIES: &[&str] = &["bit_exact", "silence_detection"];
 
 fn default_recent_limit() -> usize {
     20
@@ -29,6 +29,9 @@ pub enum IpcCommand {
         enabled: bool,
     },
     SetBitExactStrict {
+        enabled: bool,
+    },
+    SetSilenceDetection {
         enabled: bool,
     },
     SetEnrichment {
@@ -190,6 +193,8 @@ pub struct IpcTrackState {
     pub channels: u16,
     pub bit_depth: u16,
     pub bit_exact: BitExactStatus,
+    pub stream_silent: bool,
+    pub silent_ms: u64,
 }
 
 impl IpcTrackState {
@@ -197,6 +202,7 @@ impl IpcTrackState {
         session: &RecordingSession,
         recording_enabled: bool,
         is_paused: bool,
+        node_running: bool,
     ) -> Self {
         let (status, reason) = if session.manual {
             (IpcTrackStatus::Recording, None)
@@ -219,6 +225,13 @@ impl IpcTrackState {
             (IpcTrackStatus::Recording, None)
         };
 
+        let (stream_silent, silent_ms) = session.live_silence_state(
+            recording_enabled,
+            is_paused,
+            node_running,
+            std::time::Instant::now(),
+        );
+
         Self {
             track_id: session.meta.track_identity_key(),
             title: session.meta.title.clone(),
@@ -233,6 +246,8 @@ impl IpcTrackState {
             channels: session.pcm.spec.channels,
             bit_depth: session.pcm.spec.bit_depth(),
             bit_exact: session.bit_exact.clone(),
+            stream_silent,
+            silent_ms,
         }
     }
 }
@@ -288,6 +303,7 @@ pub enum IpcEvent {
         bit_exact_strict: bool,
         bit_exact_status: Option<BitExactStatus>,
         bit_exact_detail: Option<String>,
+        silence_detection_enabled: bool,
         track_end_grace_ms: u64,
         language: String,
         enrichment_enabled: bool,
@@ -506,14 +522,30 @@ mod tests {
             serde_json::from_str(r#"{"cmd":"set_bit_exact_strict","enabled":false}"#)
                 .expect("parse set_bit_exact_strict false");
         assert_eq!(cmd, IpcCommand::SetBitExactStrict { enabled: false });
+
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_silence_detection","enabled":true}"#)
+                .expect("parse set_silence_detection true");
+        assert_eq!(cmd, IpcCommand::SetSilenceDetection { enabled: true });
+
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_silence_detection","enabled":false}"#)
+                .expect("parse set_silence_detection false");
+        assert_eq!(cmd, IpcCommand::SetSilenceDetection { enabled: false });
     }
 
     #[test]
     fn manual_track_state_reports_recording_even_when_auto_paused() {
         let meta = crate::mpris::TrackMetadata::manual_fallback("Blue Yeti", 1_700_000_000);
         let spec = crate::audio::PcmSpec::new(96_000, 2, crate::audio::SampleFormat::S24);
-        let session = RecordingSession::new_manual(meta, false, spec, BitExactStatus::Verified);
-        let state = IpcTrackState::from_session(&session, false, true);
+        let session = RecordingSession::new_manual(
+            meta,
+            false,
+            spec,
+            BitExactStatus::Verified,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        let state = IpcTrackState::from_session(&session, false, true, true);
         assert!(state.manual);
         assert_eq!(state.status, IpcTrackStatus::Recording);
         assert_eq!(state.reason, None);
@@ -521,6 +553,8 @@ mod tests {
         assert_eq!(state.channels, 2);
         assert_eq!(state.bit_depth, 24);
         assert_eq!(state.bit_exact, BitExactStatus::Verified);
+        assert!(!state.stream_silent);
+        assert_eq!(state.silent_ms, 0);
     }
 
     #[test]
@@ -534,10 +568,25 @@ mod tests {
         assert!(json.contains(r#""removed":2"#));
         assert!(json.contains(r#""remaining":15"#));
 
+        let meta = crate::mpris::TrackMetadata::manual_fallback("Muted Mic", 1_700_000_000);
+        let spec = crate::audio::PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+        let mut silent_manual = RecordingSession::new_manual(
+            meta,
+            false,
+            spec.clone(),
+            BitExactStatus::Verified,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        // Push 2.5 seconds of digital silence
+        silent_manual.push_bytes(&vec![0u8; 48_000 * 5 / 2 * spec.bytes_per_frame()]);
+        let track_state = IpcTrackState::from_session(&silent_manual, false, true, true);
+        assert!(track_state.stream_silent);
+        assert_eq!(track_state.silent_ms, 2500);
+
         let snap = IpcEvent::Snapshot {
             capabilities: IPC_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
             recording_enabled: true,
-            manual_recording: false,
+            manual_recording: true,
             capturing: true,
             output_dir: "/tmp".to_string(),
             output_format: OutputFormat::Flac,
@@ -551,6 +600,7 @@ mod tests {
                 graph_rate: 48_000,
             }),
             bit_exact_detail: Some("add 44100 to allowed-rates".to_string()),
+            silence_detection_enabled: true,
             track_end_grace_ms: 3000,
             language: "en".to_string(),
             enrichment_enabled: false,
@@ -567,18 +617,24 @@ mod tests {
                 playback_node_name: "cap.playback".to_string(),
                 routed: false,
             },
-            track: None,
+            track: Some(track_state),
             index_count: 0,
         };
         let val = serde_json::to_value(&snap).unwrap();
         assert_eq!(val["type"], "snapshot");
-        assert_eq!(val["capabilities"], serde_json::json!(["bit_exact"]));
+        assert_eq!(
+            val["capabilities"],
+            serde_json::json!(["bit_exact", "silence_detection"])
+        );
         assert_eq!(val["bit_exact_strict"], true);
+        assert_eq!(val["silence_detection_enabled"], true);
         assert_eq!(
             val["bit_exact_status"],
             serde_json::json!({"clock_resampled": {"source_rate": 44100, "graph_rate": 48000}})
         );
         assert_eq!(val["bit_exact_detail"], "add 44100 to allowed-rates");
+        assert_eq!(val["track"]["stream_silent"], true);
+        assert_eq!(val["track"]["silent_ms"], 2500);
 
         let node = PipeWireNode {
             id: 77,

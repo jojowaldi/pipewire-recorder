@@ -30,7 +30,15 @@
     "track_end_grace_ms": 3000,
     "duration_tolerance_ms": 3000,
     "min_completion_ratio": 0.97,
-    "allow_pause": false
+    "allow_pause": false,
+    "silence_detection": {
+      "enabled": true,
+      "threshold_db": -80.0,
+      "no_stream_timeout_ms": 5000,
+      "max_leading_silence_ms": 10000,
+      "max_mid_track_silence_ms": 15000,
+      "min_audible_ratio": 0.05
+    }
   },
   "audio": {
     "format": "flac",
