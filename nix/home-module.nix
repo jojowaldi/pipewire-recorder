@@ -308,6 +308,23 @@ in
               description = "Re-query previously checked tracks in enrich after this many days (0 disables automatic expiry).";
             };
           };
+
+          manual = {
+            default_targets = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              description = "Optional default PipeWire targets for multi-stream manual recording (empty falls back to stream.pipewire_target).";
+            };
+            layout = lib.mkOption {
+              type = lib.types.enum [
+                "separate_channels"
+                "multi_track"
+                "mix_down"
+              ];
+              default = "separate_channels";
+              description = "Multi-stream manual recording layout (separate_channels, multi_track, or mix_down).";
+            };
+          };
         };
       };
     };

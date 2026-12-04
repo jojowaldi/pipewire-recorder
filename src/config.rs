@@ -121,6 +121,13 @@ enrichment:
   timeout_secs: 10
   # Re-query previously checked tracks after N days (0 = never expire automatically)
   recheck_after_days: 30
+
+# Manual & multi-stream recording defaults
+manual:
+  # Optional default targets for multi-stream manual recording (empty = uses stream.pipewire_target)
+  default_targets: []
+  # separate_channels (default), multi_track (.mka), or mix_down
+  layout: "separate_channels"
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +188,44 @@ impl std::fmt::Display for OutputFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiStreamLayout {
+    /// All sources interleaved as separate discrete channels in one FLAC/WAV file (default)
+    #[default]
+    #[value(alias = "separate_channels")]
+    SeparateChannels,
+    /// Single Matroska Audio (.mka) container with one named lossless FLAC track per source (via ffmpeg)
+    #[value(alias = "multi_track")]
+    MultiTrack,
+    /// Optional stereo mixdown of all sources into a single 2-channel file
+    #[value(alias = "mix_down")]
+    MixDown,
+}
+
+impl MultiStreamLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SeparateChannels => "separate_channels",
+            Self::MultiTrack => "multi_track",
+            Self::MixDown => "mix_down",
+        }
+    }
+}
+
+impl fmt::Display for MultiStreamLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ManualConfig {
+    pub default_targets: Vec<String>,
+    pub layout: MultiStreamLayout,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -192,6 +237,7 @@ pub struct Config {
     pub completeness: CompletenessConfig,
     pub audio: AudioConfig,
     pub enrichment: EnrichmentConfig,
+    pub manual: ManualConfig,
 }
 
 /// Either `"auto"` (follow the source stream's native value) or an explicit positive integer.
@@ -526,6 +572,7 @@ impl Default for Config {
             completeness: CompletenessConfig::default(),
             audio: AudioConfig::default(),
             enrichment: EnrichmentConfig::default(),
+            manual: ManualConfig::default(),
         }
     }
 }
@@ -751,6 +798,21 @@ impl Config {
         })
     }
 
+    pub fn persist_manual_targets(
+        path: &Path,
+        targets: &[String],
+        layout: Option<MultiStreamLayout>,
+    ) -> Result<ManualConfig> {
+        let cleaned = normalize_manual_targets(targets);
+        Self::update_on_disk(path, |disk_cfg| {
+            disk_cfg.manual.default_targets = cleaned;
+            if let Some(l) = layout {
+                disk_cfg.manual.layout = l;
+            }
+            disk_cfg.manual.clone()
+        })
+    }
+
     pub fn resolved_output_dir(&self) -> PathBuf {
         expand_path(&self.output_dir)
     }
@@ -758,6 +820,17 @@ impl Config {
     pub fn resolved_index_path(&self) -> PathBuf {
         expand_path(&self.index_path)
     }
+}
+
+pub fn normalize_manual_targets(targets: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in targets {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 pub fn normalize_language(raw: Option<&str>) -> Option<&str> {
@@ -1309,5 +1382,51 @@ mod tests {
                 "threshold_db={invalid:?} should fall back to -80.0"
             );
         }
+    }
+
+    #[test]
+    fn manual_config_defaults_parsing_and_persistence() {
+        let cfg = Config::default();
+        assert!(cfg.manual.default_targets.is_empty());
+        assert_eq!(cfg.manual.layout, MultiStreamLayout::SeparateChannels);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "manual:\n  default_targets:\n    - alsa_output.pci\n    - alsa_input.usb\n  layout: multi_track\n",
+        )
+        .unwrap();
+        let loaded = Config::load_from_path(&path).unwrap();
+        assert_eq!(
+            loaded.manual.default_targets,
+            vec!["alsa_output.pci", "alsa_input.usb"]
+        );
+        assert_eq!(loaded.manual.layout, MultiStreamLayout::MultiTrack);
+
+        // Persist updates targets without clobbering layout when layout is None
+        let saved = Config::persist_manual_targets(
+            &path,
+            &[
+                " sink ".to_string(),
+                "".to_string(),
+                "mic".to_string(),
+                "sink".to_string(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(saved.default_targets, vec!["sink", "mic"]);
+        assert_eq!(saved.layout, MultiStreamLayout::MultiTrack);
+
+        // Persist with explicit layout updates both
+        let saved2 = Config::persist_manual_targets(
+            &path,
+            &["mic".to_string()],
+            Some(MultiStreamLayout::MixDown),
+        )
+        .unwrap();
+        assert_eq!(saved2.default_targets, vec!["mic"]);
+        assert_eq!(saved2.layout, MultiStreamLayout::MixDown);
     }
 }

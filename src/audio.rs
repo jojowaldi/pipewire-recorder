@@ -2,8 +2,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{BitDepthConfig, Config, OutputFormat};
-use crate::pipewire::{PipeWireClockInfo, PipeWireNode};
+use crate::config::{BitDepthConfig, Config, MultiStreamLayout, OutputFormat};
+use crate::pipewire::{ChannelSource, PipeWireClockInfo, PipeWireNode};
 
 pub const DEFAULT_FALLBACK_SAMPLE_RATE: u32 = 44_100;
 pub const DEFAULT_FALLBACK_CHANNELS: u16 = 2;
@@ -208,6 +208,271 @@ pub fn negotiate_pcm_spec(
         format,
         channel_positions,
     }
+}
+
+fn format_precision_rank(fmt: SampleFormat) -> u8 {
+    match fmt {
+        SampleFormat::S16 => 1,
+        SampleFormat::S24 => 2,
+        SampleFormat::F32 => 3,
+        SampleFormat::S32 => 4,
+    }
+}
+
+/// Negotiate a common `PcmSpec` for multi-stream capture across multiple PipeWire nodes:
+/// highest native sample rate (or graph clock rate), highest native bit depth, and
+/// `channels = total_channels` positioned as `AUX0..AUXn`.
+pub fn negotiate_multi_pcm_spec(
+    config: &Config,
+    nodes: &[&PipeWireNode],
+    total_channels: u16,
+    layout: MultiStreamLayout,
+    clock: Option<&PipeWireClockInfo>,
+) -> PcmSpec {
+    let channels = total_channels.max(1);
+
+    let highest_native_rate = nodes
+        .iter()
+        .filter_map(|n| n.native_rate)
+        .filter(|&r| r > 0)
+        .max();
+
+    let sample_rate = config
+        .stream
+        .sample_rate
+        .value()
+        .or(highest_native_rate)
+        .or_else(|| clock.and_then(PipeWireClockInfo::effective_rate))
+        .unwrap_or(DEFAULT_FALLBACK_SAMPLE_RATE)
+        .max(1);
+
+    let raw_format = match config.stream.bit_depth {
+        BitDepthConfig::Bits16 => SampleFormat::S16,
+        BitDepthConfig::Bits24 => SampleFormat::S24,
+        BitDepthConfig::Bits32 => SampleFormat::S32,
+        BitDepthConfig::F32 => SampleFormat::F32,
+        BitDepthConfig::Auto => nodes
+            .iter()
+            .filter_map(|n| n.native_format.as_deref())
+            .filter_map(SampleFormat::from_pw_dump_format)
+            .max_by_key(|&fmt| format_precision_rank(fmt))
+            .unwrap_or(SampleFormat::S16),
+    };
+
+    let targets_flac =
+        layout == MultiStreamLayout::MultiTrack || config.audio.format == OutputFormat::Flac;
+    let format = if targets_flac && raw_format == SampleFormat::F32 {
+        SampleFormat::S24
+    } else {
+        raw_format
+    };
+
+    let channel_positions = (0..channels).map(|i| format!("AUX{i}")).collect();
+
+    PcmSpec {
+        sample_rate,
+        channels,
+        format,
+        channel_positions,
+    }
+}
+
+fn read_sample_norm(frame: &[u8], ch: usize, format: SampleFormat) -> f64 {
+    let bps = format.bytes_per_sample();
+    let offset = ch * bps;
+    if offset + bps > frame.len() {
+        return 0.0;
+    }
+    match format {
+        SampleFormat::S16 => {
+            let s = i16::from_le_bytes([frame[offset], frame[offset + 1]]);
+            (s as f64) / 32_768.0
+        }
+        SampleFormat::S24 => {
+            let raw = (frame[offset] as i32)
+                | ((frame[offset + 1] as i32) << 8)
+                | ((frame[offset + 2] as i32) << 16);
+            let signed = (raw << 8) >> 8;
+            (signed as f64) / 8_388_608.0
+        }
+        SampleFormat::S32 => {
+            let s = i32::from_le_bytes([
+                frame[offset],
+                frame[offset + 1],
+                frame[offset + 2],
+                frame[offset + 3],
+            ]);
+            (s as f64) / 2_147_483_648.0
+        }
+        SampleFormat::F32 => {
+            let s = f32::from_le_bytes([
+                frame[offset],
+                frame[offset + 1],
+                frame[offset + 2],
+                frame[offset + 3],
+            ]);
+            if s.is_finite() { s as f64 } else { 0.0 }
+        }
+    }
+}
+
+fn write_sample_norm(out: &mut Vec<u8>, sample: f64, format: SampleFormat) {
+    let clamped = if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    match format {
+        SampleFormat::S16 => {
+            let v = (clamped * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        SampleFormat::S24 => {
+            let v = (clamped * 8_388_608.0)
+                .round()
+                .clamp(-8_388_608.0, 8_388_607.0) as i32;
+            let le = v.to_le_bytes();
+            out.extend_from_slice(&le[..3]);
+        }
+        SampleFormat::S32 => {
+            let v = (clamped * 2_147_483_648.0)
+                .round()
+                .clamp(-2_147_483_648.0, 2_147_483_647.0) as i32;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        SampleFormat::F32 => {
+            out.extend_from_slice(&(clamped as f32).to_le_bytes());
+        }
+    }
+}
+
+fn channel_pan_weights(
+    ch_name: Option<&str>,
+    pos_in_source: usize,
+    source_channels: usize,
+) -> (f64, f64) {
+    if source_channels <= 1 {
+        return (1.0, 1.0);
+    }
+    if source_channels == 2 {
+        return if pos_in_source == 0 {
+            (1.0, 0.0)
+        } else {
+            (0.0, 1.0)
+        };
+    }
+    if let Some(name) = ch_name {
+        match name.trim().to_ascii_uppercase().as_str() {
+            "FL" | "RL" | "BL" | "FLC" | "SL" | "TFL" | "TRL" | "TBL" => return (1.0, 0.0),
+            "FR" | "RR" | "BR" | "FRC" | "SR" | "TFR" | "TRR" | "TBR" => return (0.0, 1.0),
+            "FC" | "MONO" | "LFE" | "RC" | "BC" | "TC" | "TFC" | "TRC" | "TBC" => {
+                return (1.0, 1.0);
+            }
+            _ => {}
+        }
+    }
+    if pos_in_source.is_multiple_of(2) {
+        (1.0, 0.0)
+    } else {
+        (0.0, 1.0)
+    }
+}
+
+/// Downmix a multi-stream / multi-channel raw LE PCM buffer into stereo (`2` channels)
+/// with safe gain scaling so summing full-scale sources never clips.
+pub fn mixdown_to_stereo(
+    pcm_bytes: &[u8],
+    spec: &PcmSpec,
+    sources: &[ChannelSource],
+) -> (Vec<u8>, PcmSpec) {
+    let stereo_spec = PcmSpec {
+        sample_rate: spec.sample_rate.max(1),
+        channels: 2,
+        format: spec.format,
+        channel_positions: vec!["FL".to_string(), "FR".to_string()],
+    };
+
+    let in_frame_bytes = spec.bytes_per_frame().max(1);
+    let total_frames = pcm_bytes.len() / in_frame_bytes;
+    if total_frames == 0 {
+        return (Vec::new(), stereo_spec);
+    }
+
+    // Precompute per-channel (left_gain, right_gain) matrix across all sources so the inner
+    // frame loop does zero allocations and guarantees sum(|left_gains|) <= 1.0 and sum(|right_gains|) <= 1.0.
+    let total_channels = spec.channels.max(1) as usize;
+    let mut left_gains = vec![0.0f64; total_channels];
+    let mut right_gains = vec![0.0f64; total_channels];
+
+    let active_sources: Vec<(Vec<usize>, Vec<Option<&str>>)> = if sources.is_empty() {
+        vec![(
+            (0..total_channels).collect(),
+            (0..total_channels)
+                .map(|i| spec.channel_positions.get(i).map(String::as_str))
+                .collect(),
+        )]
+    } else {
+        sources
+            .iter()
+            .filter(|s| !s.channel_indices.is_empty())
+            .map(|s| {
+                let idxs = s.channel_indices.iter().map(|&c| c as usize).collect();
+                let names = (0..s.channel_indices.len())
+                    .map(|i| s.channel_names.get(i).map(String::as_str))
+                    .collect();
+                (idxs, names)
+            })
+            .collect()
+    };
+
+    let num_sources = active_sources.len().max(1) as f64;
+    for (idxs, names) in &active_sources {
+        let mut src_l_sum = 0.0f64;
+        let mut src_r_sum = 0.0f64;
+        let mut weights = Vec::with_capacity(idxs.len());
+        for (pos, (&ch_idx, &ch_name)) in idxs.iter().zip(names.iter()).enumerate() {
+            let (lw, rw) = channel_pan_weights(ch_name, pos, idxs.len());
+            src_l_sum += lw;
+            src_r_sum += rw;
+            weights.push((ch_idx, lw, rw));
+        }
+        let l_norm = if src_l_sum > 0.0 {
+            1.0 / (src_l_sum * num_sources)
+        } else {
+            0.0
+        };
+        let r_norm = if src_r_sum > 0.0 {
+            1.0 / (src_r_sum * num_sources)
+        } else {
+            0.0
+        };
+        for (ch_idx, lw, rw) in weights {
+            if ch_idx < total_channels {
+                left_gains[ch_idx] += lw * l_norm;
+                right_gains[ch_idx] += rw * r_norm;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(total_frames * stereo_spec.bytes_per_frame());
+    for frame in pcm_bytes[..total_frames * in_frame_bytes].chunks_exact(in_frame_bytes) {
+        let mut left = 0.0f64;
+        let mut right = 0.0f64;
+        for ch in 0..total_channels {
+            let lg = left_gains[ch];
+            let rg = right_gains[ch];
+            if lg == 0.0 && rg == 0.0 {
+                continue;
+            }
+            let sample = read_sample_norm(frame, ch, spec.format);
+            left += sample * lg;
+            right += sample * rg;
+        }
+        write_sample_norm(&mut out, left, spec.format);
+        write_sample_norm(&mut out, right, spec.format);
+    }
+
+    (out, stereo_spec)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -919,5 +1184,174 @@ mod tests {
         let tiny = PcmBuffer::from_i16_samples(48_000, 2, &[1, 0, 0, -1]);
         neg_inf.analyze_chunk(tiny.as_bytes(), &spec);
         assert!(neg_inf.ever_audible);
+    }
+
+    #[test]
+    fn negotiate_multi_pcm_spec_picks_highest_rate_and_bit_depth_and_aux_positions() {
+        let mut cfg = Config::default();
+        cfg.audio.format = OutputFormat::Flac;
+
+        let sink = PipeWireNode {
+            id: 1,
+            serial: 10,
+            node_name: "sink".to_string(),
+            app_name: "System Output".to_string(),
+            binary_name: String::new(),
+            media_name: String::new(),
+            media_class: "Audio/Sink".to_string(),
+            state: NodeState::Running,
+            native_rate: Some(48_000),
+            native_channels: Some(2),
+            native_format: Some("S16LE".to_string()),
+            channel_positions: vec!["FL".to_string(), "FR".to_string()],
+            channel_volumes: vec![1.0, 1.0],
+            mute: false,
+        };
+        let mic = PipeWireNode {
+            id: 2,
+            serial: 20,
+            node_name: "mic".to_string(),
+            app_name: "USB Mic".to_string(),
+            binary_name: String::new(),
+            media_name: String::new(),
+            media_class: "Audio/Source".to_string(),
+            state: NodeState::Running,
+            native_rate: Some(96_000),
+            native_channels: Some(1),
+            native_format: Some("F32P".to_string()),
+            channel_positions: vec!["MONO".to_string()],
+            channel_volumes: vec![1.0],
+            mute: false,
+        };
+
+        // FLAC + Auto: 96 kHz (highest), 3ch, F32 -> S24, AUX0..AUX2
+        let flac_spec = negotiate_multi_pcm_spec(
+            &cfg,
+            &[&sink, &mic],
+            3,
+            MultiStreamLayout::SeparateChannels,
+            None,
+        );
+        assert_eq!(flac_spec.sample_rate, 96_000);
+        assert_eq!(flac_spec.channels, 3);
+        assert_eq!(flac_spec.format, SampleFormat::S24);
+        assert_eq!(flac_spec.channel_positions, vec!["AUX0", "AUX1", "AUX2"]);
+
+        // WAV + Auto: keeps F32
+        cfg.audio.format = OutputFormat::Wav;
+        let wav_spec = negotiate_multi_pcm_spec(
+            &cfg,
+            &[&sink, &mic],
+            3,
+            MultiStreamLayout::SeparateChannels,
+            None,
+        );
+        assert_eq!(wav_spec.format, SampleFormat::F32);
+
+        // WAV + MultiTrack (.mka FLAC): maps F32 -> S24 for FLAC tracks
+        let mka_spec =
+            negotiate_multi_pcm_spec(&cfg, &[&sink, &mic], 3, MultiStreamLayout::MultiTrack, None);
+        assert_eq!(mka_spec.format, SampleFormat::S24);
+    }
+
+    #[test]
+    fn mixdown_to_stereo_pans_mono_center_and_prevents_clipping_across_formats() {
+        let sources = vec![
+            ChannelSource {
+                target: "sink".to_string(),
+                node_id: 1,
+                serial: 10,
+                display_name: "System Output".to_string(),
+                media_class: "Audio/Sink".to_string(),
+                channel_indices: vec![0, 1],
+                channel_names: vec!["FL".to_string(), "FR".to_string()],
+            },
+            ChannelSource {
+                target: "mic".to_string(),
+                node_id: 2,
+                serial: 20,
+                display_name: "USB Mic".to_string(),
+                media_class: "Audio/Source".to_string(),
+                channel_indices: vec![2],
+                channel_names: vec!["MONO".to_string()],
+            },
+        ];
+
+        // S16: 2 frames
+        // Frame 0: sink FL=30000, sink FR=0, mic MONO=30000 -> L = (30000+30000)/2 = 30000, R = (0+30000)/2 = 15000
+        // Frame 1: full-scale all channels (+32767, -32768, +32767) -> no wrap/clipping
+        let s16_spec = PcmSpec {
+            sample_rate: 48_000,
+            channels: 3,
+            format: SampleFormat::S16,
+            channel_positions: vec!["AUX0".into(), "AUX1".into(), "AUX2".into()],
+        };
+        let mut s16_in = Vec::new();
+        for s in [30_000i16, 0, 30_000, i16::MAX, i16::MIN, i16::MAX] {
+            s16_in.extend_from_slice(&s.to_le_bytes());
+        }
+        let (s16_out, out_spec) = mixdown_to_stereo(&s16_in, &s16_spec, &sources);
+        assert_eq!(out_spec.channels, 2);
+        assert_eq!(out_spec.channel_positions, vec!["FL", "FR"]);
+        assert_eq!(s16_out.len(), 2 * 4);
+        let l0 = i16::from_le_bytes([s16_out[0], s16_out[1]]);
+        let r0 = i16::from_le_bytes([s16_out[2], s16_out[3]]);
+        let l1 = i16::from_le_bytes([s16_out[4], s16_out[5]]);
+        let r1 = i16::from_le_bytes([s16_out[6], s16_out[7]]);
+        assert!((l0 - 30_000).abs() <= 1, "l0={l0}");
+        assert!((r0 - 15_000).abs() <= 1, "r0={r0}");
+        assert!(
+            l1 >= 32_766,
+            "l1 should be near +full scale without overflow: {l1}"
+        );
+        assert!(r1.abs() <= 2, "r1 cancels -1.0 and +1.0 to ~0: {r1}");
+
+        // F32: full-scale sources stay strictly within [-1.0, 1.0]
+        let f32_spec = PcmSpec {
+            sample_rate: 48_000,
+            channels: 3,
+            format: SampleFormat::F32,
+            channel_positions: vec!["AUX0".into(), "AUX1".into(), "AUX2".into()],
+        };
+        let mut f32_in = Vec::new();
+        for s in [1.0f32, -1.0, 1.0] {
+            f32_in.extend_from_slice(&s.to_le_bytes());
+        }
+        let (f32_out, _) = mixdown_to_stereo(&f32_in, &f32_spec, &sources);
+        let fl = f32::from_le_bytes(f32_out[0..4].try_into().unwrap());
+        let fr = f32::from_le_bytes(f32_out[4..8].try_into().unwrap());
+        assert!((fl - 1.0).abs() < 1e-6);
+        assert!(fr.abs() < 1e-6);
+
+        // S24 & S32 roundtrip without panics or out-of-range
+        let s24_spec = PcmSpec {
+            sample_rate: 48_000,
+            channels: 3,
+            format: SampleFormat::S24,
+            channel_positions: vec!["AUX0".into(), "AUX1".into(), "AUX2".into()],
+        };
+        let mut s24_in = Vec::new();
+        s24_in.extend_from_slice(&encode_s24_le(4_000_000));
+        s24_in.extend_from_slice(&encode_s24_le(0));
+        s24_in.extend_from_slice(&encode_s24_le(4_000_000));
+        let (s24_out, _) = mixdown_to_stereo(&s24_in, &s24_spec, &sources);
+        assert_eq!(s24_out.len(), 6);
+
+        let s32_spec = PcmSpec {
+            sample_rate: 48_000,
+            channels: 3,
+            format: SampleFormat::S32,
+            channel_positions: vec!["AUX0".into(), "AUX1".into(), "AUX2".into()],
+        };
+        let mut s32_in = Vec::new();
+        for s in [1_000_000_000i32, 0, 1_000_000_000] {
+            s32_in.extend_from_slice(&s.to_le_bytes());
+        }
+        let (s32_out, _) = mixdown_to_stereo(&s32_in, &s32_spec, &sources);
+        assert_eq!(s32_out.len(), 8);
+        let s32_l = i32::from_le_bytes(s32_out[0..4].try_into().unwrap());
+        let s32_r = i32::from_le_bytes(s32_out[4..8].try_into().unwrap());
+        assert!((s32_l - 1_000_000_000).abs() <= 2);
+        assert!((s32_r - 500_000_000).abs() <= 2);
     }
 }

@@ -1,5 +1,6 @@
 use std::fmt;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::audio::{BitExactStatus, PcmSpec, SampleFormat};
 use crate::config::VirtualSinkConfig;
@@ -120,9 +121,41 @@ impl PipeWireClockInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipeWirePort {
+    pub id: u32,
+    pub node_id: u32,
+    pub direction: String,
+    pub is_monitor: bool,
+    pub channel: String,
+    pub port_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeWireLink {
+    pub id: u32,
+    pub output_node_id: u32,
+    pub output_port_id: u32,
+    pub input_node_id: u32,
+    pub input_port_id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelSource {
+    pub target: String,
+    pub node_id: u32,
+    pub serial: u32,
+    pub display_name: String,
+    pub media_class: String,
+    pub channel_indices: Vec<u16>,
+    pub channel_names: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PipeWireSnapshot {
     pub nodes: Vec<PipeWireNode>,
+    pub ports: Vec<PipeWirePort>,
+    pub links: Vec<PipeWireLink>,
     pub clock: PipeWireClockInfo,
 }
 
@@ -368,6 +401,15 @@ struct RawPwMetadataEntry {
 #[derive(Debug, Deserialize)]
 struct RawPwInfo {
     state: Option<String>,
+    direction: Option<String>,
+    #[serde(rename = "output-node-id")]
+    output_node_id: Option<u32>,
+    #[serde(rename = "output-port-id")]
+    output_port_id: Option<u32>,
+    #[serde(rename = "input-node-id")]
+    input_node_id: Option<u32>,
+    #[serde(rename = "input-port-id")]
+    input_port_id: Option<u32>,
     props: Option<serde_json::Value>,
     params: Option<RawPwParams>,
 }
@@ -411,6 +453,25 @@ fn json_u32(map: &serde_json::Value, key: &str) -> Option<u32> {
 
 fn json_u16(map: &serde_json::Value, key: &str) -> Option<u16> {
     json_u32(map, key).and_then(|n| u16::try_from(n).ok())
+}
+
+fn json_bool(map: &serde_json::Value, key: &str) -> bool {
+    match map.get(key) {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+        }
+        Some(serde_json::Value::Number(n)) => n.as_u64().is_some_and(|v| v != 0),
+        _ => false,
+    }
+}
+
+fn normalize_port_direction(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "out" | "output" => Some("out"),
+        "in" | "input" => Some("in"),
+        _ => None,
+    }
 }
 
 fn parse_node_rate_value(val: &serde_json::Value) -> Option<u32> {
@@ -747,10 +808,235 @@ fn parse_nodes_from_objects(objects: &[RawPwObject]) -> Vec<PipeWireNode> {
     nodes
 }
 
+fn parse_ports_from_objects(objects: &[RawPwObject]) -> Vec<PipeWirePort> {
+    let mut ports = Vec::new();
+    for obj in objects {
+        if obj.obj_type.as_deref() != Some("PipeWire:Interface:Port") {
+            continue;
+        }
+        let Some(ref info) = obj.info else { continue };
+        let Some(ref props) = info.props else {
+            continue;
+        };
+
+        // Ignore non-audio (MIDI/video) and control ports
+        if json_bool(props, "port.control") {
+            continue;
+        }
+        if let Some(dsp) = json_nonempty_str(props, "format.dsp") {
+            let dsp_lc = dsp.to_ascii_lowercase();
+            if dsp_lc.contains("midi") || dsp_lc.contains("video") {
+                continue;
+            }
+        }
+
+        let Some(node_id) = json_u32(props, "node.id") else {
+            continue;
+        };
+        let direction = json_nonempty_str(props, "port.direction")
+            .as_deref()
+            .and_then(normalize_port_direction)
+            .or_else(|| info.direction.as_deref().and_then(normalize_port_direction));
+        let Some(direction) = direction else {
+            continue;
+        };
+
+        let is_monitor = json_bool(props, "port.monitor");
+        let channel = json_str(props, "audio.channel").trim().to_string();
+        let port_name = json_str(props, "port.name").trim().to_string();
+
+        ports.push(PipeWirePort {
+            id: obj.id,
+            node_id,
+            direction: direction.to_string(),
+            is_monitor,
+            channel,
+            port_name,
+        });
+    }
+    ports
+}
+
+fn parse_links_from_objects(objects: &[RawPwObject]) -> Vec<PipeWireLink> {
+    let mut links = Vec::new();
+    for obj in objects {
+        if obj.obj_type.as_deref() != Some("PipeWire:Interface:Link") {
+            continue;
+        }
+        let Some(ref info) = obj.info else { continue };
+        let (Some(out_node), Some(out_port), Some(in_node), Some(in_port)) = (
+            info.output_node_id,
+            info.output_port_id,
+            info.input_node_id,
+            info.input_port_id,
+        ) else {
+            continue;
+        };
+        links.push(PipeWireLink {
+            id: obj.id,
+            output_node_id: out_node,
+            output_port_id: out_port,
+            input_node_id: in_node,
+            input_port_id: in_port,
+        });
+    }
+    links
+}
+
+fn find_node_id_by_name_in_objects(objects: &[RawPwObject], node_name: &str) -> Option<u32> {
+    for obj in objects {
+        if obj.obj_type.as_deref() != Some("PipeWire:Interface:Node") {
+            continue;
+        }
+        let Some(props) = obj.info.as_ref().and_then(|i| i.props.as_ref()) else {
+            continue;
+        };
+        if json_str(props, "node.name") == node_name {
+            return Some(obj.id);
+        }
+    }
+    None
+}
+
+pub fn effective_port_channel_label(port: &PipeWirePort) -> String {
+    let ch = port.channel.trim();
+    if !ch.is_empty() && !ch.eq_ignore_ascii_case("UNKNOWN") {
+        return ch.to_ascii_uppercase();
+    }
+    if let Some((_, suffix)) = port.port_name.rsplit_once('_') {
+        let s = suffix.trim();
+        if !s.is_empty() {
+            return s.to_ascii_uppercase();
+        }
+    }
+    if !port.port_name.trim().is_empty() {
+        return port.port_name.trim().to_string();
+    }
+    format!("CH{}", port.id)
+}
+
+pub fn channel_sort_key(channel: &str, port_name: &str, port_id: u32) -> (u8, u32, String, u32) {
+    let upper = channel.trim().to_ascii_uppercase();
+    let standard_rank = match upper.as_str() {
+        "FL" => Some(0),
+        "FR" => Some(1),
+        "FC" => Some(2),
+        "LFE" => Some(3),
+        "RL" | "BL" => Some(4),
+        "RR" | "BR" => Some(5),
+        "FLC" => Some(6),
+        "FRC" => Some(7),
+        "RC" | "BC" => Some(8),
+        "SL" => Some(9),
+        "SR" => Some(10),
+        "TC" => Some(11),
+        "TFL" => Some(12),
+        "TFC" => Some(13),
+        "TFR" => Some(14),
+        "TRL" | "TBL" => Some(15),
+        "TRC" | "TBC" => Some(16),
+        "TRR" | "TBR" => Some(17),
+        "MONO" => Some(18),
+        _ => None,
+    };
+    if let Some(rank) = standard_rank {
+        return (0, rank, port_name.to_ascii_lowercase(), port_id);
+    }
+    if let Some(rest) = upper.strip_prefix("AUX")
+        && let Ok(num) = rest.parse::<u32>()
+    {
+        return (1, num, port_name.to_ascii_lowercase(), port_id);
+    }
+    (2, port_id, port_name.to_ascii_lowercase(), port_id)
+}
+
+/// Resolve capturable source ports for a target node in deterministic channel order.
+/// - `Stream/Output/Audio`: ports with `direction == "out"`
+/// - `Audio/Source` / `Audio/Source/Virtual`: ports with `direction == "out"`
+/// - `Audio/Sink`: ports with `direction == "out"` and `is_monitor == true`
+pub fn resolve_source_ports(node: &PipeWireNode, ports: &[PipeWirePort]) -> Vec<PipeWirePort> {
+    let mut matched: Vec<PipeWirePort> = ports
+        .iter()
+        .filter(|p| {
+            if p.node_id != node.id || p.direction != "out" {
+                return false;
+            }
+            match node.media_class.as_str() {
+                "Audio/Sink" => p.is_monitor,
+                "Stream/Output/Audio" | "Audio/Source" | "Audio/Source/Virtual" => true,
+                _ => false,
+            }
+        })
+        .cloned()
+        .collect();
+    matched.sort_by_key(|p| {
+        let label = effective_port_channel_label(p);
+        channel_sort_key(&label, &p.port_name, p.id)
+    });
+    matched
+}
+
+/// Resolve input ports of a capture node (e.g. `AUX0`, `AUX1`, ...) in deterministic channel order.
+pub fn resolve_input_ports(node_id: u32, ports: &[PipeWirePort]) -> Vec<PipeWirePort> {
+    let mut matched: Vec<PipeWirePort> = ports
+        .iter()
+        .filter(|p| p.node_id == node_id && p.direction == "in")
+        .cloned()
+        .collect();
+    matched.sort_by_key(|p| {
+        let label = effective_port_channel_label(p);
+        channel_sort_key(&label, &p.port_name, p.id)
+    });
+    matched
+}
+
+pub fn build_channel_sources(
+    resolved_targets: &[(String, PipeWireNode, Vec<PipeWirePort>)],
+) -> Vec<ChannelSource> {
+    let mut sources = Vec::with_capacity(resolved_targets.len());
+    let mut next_channel: u16 = 0;
+
+    for (target, node, ports) in resolved_targets {
+        let mut channel_indices = Vec::with_capacity(ports.len());
+        let mut channel_names = Vec::with_capacity(ports.len());
+        for port in ports {
+            channel_indices.push(next_channel);
+            channel_names.push(effective_port_channel_label(port));
+            next_channel = next_channel.saturating_add(1);
+        }
+        let display_name = {
+            let name = node.display_name().trim();
+            if name.is_empty() {
+                target.clone()
+            } else {
+                name.to_string()
+            }
+        };
+        sources.push(ChannelSource {
+            target: target.clone(),
+            node_id: node.id,
+            serial: node.serial,
+            display_name,
+            media_class: node.media_class.clone(),
+            channel_indices,
+            channel_names,
+        });
+    }
+
+    sources
+}
+
 pub fn parse_pw_dump_output(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
     let objects: Vec<RawPwObject> =
         serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
     Ok(parse_nodes_from_objects(&objects))
+}
+
+#[cfg(test)]
+pub fn parse_pw_dump_ports(json_str_raw: &str) -> Result<Vec<PipeWirePort>> {
+    let objects: Vec<RawPwObject> =
+        serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
+    Ok(parse_ports_from_objects(&objects))
 }
 
 pub fn parse_pw_dump_snapshot(json_str_raw: &str) -> Result<PipeWireSnapshot> {
@@ -758,6 +1044,8 @@ pub fn parse_pw_dump_snapshot(json_str_raw: &str) -> Result<PipeWireSnapshot> {
         serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
     Ok(PipeWireSnapshot {
         nodes: parse_nodes_from_objects(&objects),
+        ports: parse_ports_from_objects(&objects),
+        links: parse_links_from_objects(&objects),
         clock: parse_clock_from_objects(&objects),
     })
 }
@@ -1322,6 +1610,374 @@ fn align_pcm_chunk(
     Some(out)
 }
 
+static MULTI_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_multi_capture_node_name() -> String {
+    let seq = MULTI_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("pipewire_recorder_multi_{}_{}", std::process::id(), seq)
+}
+
+pub fn build_multi_pw_record_props(node_name: &str, channels: u16) -> String {
+    let count = channels.max(1);
+    let positions: Vec<String> = (0..count).map(|i| format!("AUX{i}")).collect();
+    let mut props = serde_json::Map::new();
+    props.insert("node.name".into(), serde_json::json!(node_name));
+    props.insert("node.autoconnect".into(), serde_json::json!(false));
+    props.insert("stream.dont-remix".into(), serde_json::json!(true));
+    props.insert("channelmix.disable".into(), serde_json::json!(true));
+    props.insert("dither.method".into(), serde_json::json!("none"));
+    props.insert("audio.position".into(), serde_json::json!(positions));
+    serde_json::Value::Object(props).to_string()
+}
+
+pub fn build_multi_pw_record_args(node_name: &str, spec: &PcmSpec) -> Vec<String> {
+    let channels = spec.channels.max(1);
+    vec![
+        "--raw".to_string(),
+        "--format".to_string(),
+        spec.format.pw_record_format().to_string(),
+        "--rate".to_string(),
+        spec.sample_rate.max(1).to_string(),
+        "--channels".to_string(),
+        channels.to_string(),
+        "--volume".to_string(),
+        "1.0".to_string(),
+        "-P".to_string(),
+        build_multi_pw_record_props(node_name, channels),
+        "-".to_string(),
+    ]
+}
+
+pub async fn pw_link_ports(src_port_id: u32, dst_port_id: u32) -> Result<()> {
+    let src = src_port_id.to_string();
+    let dst = dst_port_id.to_string();
+    let out = Command::new("pw-link")
+        .args([&src, &dst])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("failed to execute pw-link")?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr_lc = stderr.to_ascii_lowercase();
+        // PipeWire returns EEXIST ("File exists") if the link is already established
+        if stderr_lc.contains("exists") {
+            debug!(
+                src_port_id,
+                dst_port_id, "pw-link reported link already exists"
+            );
+            return Ok(());
+        }
+        anyhow::bail!(
+            "pw-link {} -> {} failed ({}): {}",
+            src_port_id,
+            dst_port_id,
+            out.status,
+            stderr.trim()
+        );
+    }
+
+    debug!(
+        src_port_id,
+        dst_port_id, "Linked PipeWire ports via pw-link"
+    );
+    Ok(())
+}
+
+async fn wait_for_capture_input_ports(
+    capture_node_name: &str,
+    expected_channels: usize,
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<(u32, Vec<PipeWirePort>)> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            anyhow::bail!(
+                "pw-record exited prematurely ({status}) before exposing capture node '{capture_node_name}'"
+            );
+        }
+
+        if let Ok(raw_dump) = run_pw_dump().await
+            && let Ok(objects) = serde_json::from_str::<Vec<RawPwObject>>(&raw_dump)
+            && let Some(node_id) = find_node_id_by_name_in_objects(&objects, capture_node_name)
+        {
+            let ports = parse_ports_from_objects(&objects);
+            let input_ports = resolve_input_ports(node_id, &ports);
+            if input_ports.len() >= expected_channels {
+                return Ok((node_id, input_ports));
+            }
+        }
+
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "timed out waiting for {expected_channels} input port(s) on PipeWire capture node '{capture_node_name}'"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn spawn_pw_record_io_tasks(
+    child: &mut Child,
+    spec: &PcmSpec,
+) -> Result<(
+    mpsc::Receiver<PwStreamEvent>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("pw-record missing stdout pipe")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("pw-record missing stderr pipe")?;
+
+    let (tx, rx) = mpsc::channel::<PwStreamEvent>(64);
+
+    let stderr_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if !line.trim().is_empty() {
+                debug!(target: "pw-record", "{}", line);
+            }
+        }
+    });
+
+    // Read in chunks aligned to frame boundaries (~100ms chunks)
+    let bytes_per_frame = spec.bytes_per_frame().max(1);
+    let chunk_bytes = ((spec.sample_rate as usize / 10) * bytes_per_frame).max(4096);
+    let chunk_bytes = (chunk_bytes / bytes_per_frame).max(1) * bytes_per_frame;
+
+    let reader_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; chunk_bytes];
+        let mut pending: Vec<u8> = Vec::with_capacity(bytes_per_frame);
+        loop {
+            match stdout.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = tx.send(PwStreamEvent::Ended(None)).await;
+                    break;
+                }
+                Ok(n) => {
+                    if let Some(chunk) = align_pcm_chunk(&mut pending, &buf[..n], bytes_per_frame)
+                        && tx.send(PwStreamEvent::Bytes(chunk)).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    warn!("pw-record stdout read error: {}", err);
+                    let _ = tx.send(PwStreamEvent::Ended(Some(err.to_string()))).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok((rx, reader_task, stderr_task))
+}
+
+pub struct PwMultiRecorderProcess {
+    pub capture_node_name: String,
+    pub capture_node_id: u32,
+    pub capture_input_port_ids: Vec<u32>,
+    pub sources: Vec<ChannelSource>,
+    pub spec: PcmSpec,
+    child: Child,
+    reader_task: tokio::task::JoinHandle<()>,
+    stderr_task: tokio::task::JoinHandle<()>,
+}
+
+impl PwMultiRecorderProcess {
+    pub async fn spawn(
+        resolved_targets: &[(String, PipeWireNode, Vec<PipeWirePort>)],
+        spec: PcmSpec,
+    ) -> Result<(Self, mpsc::Receiver<PwStreamEvent>)> {
+        let total_source_ports: usize = resolved_targets.iter().map(|(_, _, p)| p.len()).sum();
+        if total_source_ports == 0 {
+            anyhow::bail!("no source ports provided for multi-stream PipeWire capture");
+        }
+        if total_source_ports != spec.channels as usize {
+            anyhow::bail!(
+                "multi-stream PcmSpec channel count ({}) does not match resolved source ports ({})",
+                spec.channels,
+                total_source_ports
+            );
+        }
+
+        let sources = build_channel_sources(resolved_targets);
+        let capture_node_name = next_multi_capture_node_name();
+        let args = build_multi_pw_record_args(&capture_node_name, &spec);
+
+        let mut child = Command::new("pw-record")
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("failed to spawn multi-channel pw-record")?;
+
+        let (rx, reader_task, stderr_task) = match spawn_pw_record_io_tasks(&mut child, &spec) {
+            Ok(io) => io,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+        };
+
+        let (capture_node_id, input_ports) = match wait_for_capture_input_ports(
+            &capture_node_name,
+            total_source_ports,
+            &mut child,
+            Duration::from_millis(1500),
+        )
+        .await
+        {
+            Ok(found) => found,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                reader_task.abort();
+                stderr_task.abort();
+                return Err(err);
+            }
+        };
+
+        let capture_input_port_ids: Vec<u32> = input_ports
+            .into_iter()
+            .take(total_source_ports)
+            .map(|p| p.id)
+            .collect();
+
+        let mut ch_cursor = 0usize;
+        for (_, node, src_ports) in resolved_targets {
+            for src_port in src_ports {
+                let dst_port_id = capture_input_port_ids[ch_cursor];
+                if let Err(err) = pw_link_ports(src_port.id, dst_port_id).await {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    reader_task.abort();
+                    stderr_task.abort();
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed linking '{}' port {} to capture channel AUX{}",
+                            node.display_name(),
+                            src_port.id,
+                            ch_cursor
+                        )
+                    });
+                }
+                ch_cursor += 1;
+            }
+        }
+
+        Ok((
+            Self {
+                capture_node_name,
+                capture_node_id,
+                capture_input_port_ids,
+                sources,
+                spec,
+                child,
+                reader_task,
+                stderr_task,
+            },
+            rx,
+        ))
+    }
+
+    /// Periodic hot-relink check: if a target app stream restarted under a new node ID
+    /// (or lost a link), re-link its source ports onto the same reserved AUX input ports.
+    /// Returns the number of newly created links.
+    pub async fn relink_sources(&mut self, snapshot: &PipeWireSnapshot) -> usize {
+        let mut relinked = 0usize;
+        for source in &mut self.sources {
+            let matched_node = snapshot
+                .nodes
+                .iter()
+                .find(|n| n.id == source.node_id)
+                .cloned()
+                .or_else(|| find_matching_node(&snapshot.nodes, &source.target));
+
+            let Some(node) = matched_node else {
+                continue;
+            };
+
+            let src_ports = resolve_source_ports(&node, &snapshot.ports);
+            if src_ports.is_empty() {
+                continue;
+            }
+
+            let mut node_relinked = false;
+            for (src_port, &ch_idx) in src_ports.iter().zip(source.channel_indices.iter()) {
+                let Some(&dst_port_id) = self.capture_input_port_ids.get(ch_idx as usize) else {
+                    continue;
+                };
+                let already_linked = snapshot
+                    .links
+                    .iter()
+                    .any(|l| l.output_port_id == src_port.id && l.input_port_id == dst_port_id);
+                if already_linked {
+                    continue;
+                }
+                match pw_link_ports(src_port.id, dst_port_id).await {
+                    Ok(()) => {
+                        relinked += 1;
+                        node_relinked = true;
+                    }
+                    Err(err) => {
+                        warn!(
+                            target = %source.target,
+                            src_port = src_port.id,
+                            dst_port = dst_port_id,
+                            error = %err,
+                            "Hot-relink failed for multi-stream source port"
+                        );
+                    }
+                }
+            }
+
+            if node_relinked && (source.node_id != node.id || source.serial != node.serial) {
+                info!(
+                    target = %source.target,
+                    old_node_id = source.node_id,
+                    new_node_id = node.id,
+                    channels = ?source.channel_indices,
+                    "Hot-relinked restarted PipeWire source onto reserved AUX ports"
+                );
+                source.node_id = node.id;
+                source.serial = node.serial;
+            }
+        }
+        relinked
+    }
+
+    pub async fn stop(mut self) {
+        debug!(
+            node_name = %self.capture_node_name,
+            node_id = self.capture_node_id,
+            channels = self.spec.channels,
+            "Stopping multi-channel pw-record process"
+        );
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        self.reader_task.abort();
+        self.stderr_task.abort();
+    }
+}
+
+impl Drop for PwMultiRecorderProcess {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        self.stderr_task.abort();
+    }
+}
+
 impl PwRecorderProcess {
     pub async fn spawn(
         node: &PipeWireNode,
@@ -1337,56 +1993,14 @@ impl PwRecorderProcess {
             .spawn()
             .context("failed to spawn pw-record")?;
 
-        let mut stdout = child
-            .stdout
-            .take()
-            .context("pw-record missing stdout pipe")?;
-        let stderr = child
-            .stderr
-            .take()
-            .context("pw-record missing stderr pipe")?;
-
-        let (tx, rx) = mpsc::channel::<PwStreamEvent>(64);
-
-        let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if !line.trim().is_empty() {
-                    debug!(target: "pw-record", "{}", line);
-                }
+        let (rx, reader_task, stderr_task) = match spawn_pw_record_io_tasks(&mut child, &spec) {
+            Ok(io) => io,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
             }
-        });
-
-        // Read in chunks aligned to frame boundaries (~100ms chunks)
-        let bytes_per_frame = spec.bytes_per_frame().max(1);
-        let chunk_bytes = ((spec.sample_rate as usize / 10) * bytes_per_frame).max(4096);
-        let chunk_bytes = (chunk_bytes / bytes_per_frame).max(1) * bytes_per_frame;
-
-        let reader_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; chunk_bytes];
-            let mut pending: Vec<u8> = Vec::with_capacity(bytes_per_frame);
-            loop {
-                match stdout.read(&mut buf).await {
-                    Ok(0) => {
-                        let _ = tx.send(PwStreamEvent::Ended(None)).await;
-                        break;
-                    }
-                    Ok(n) => {
-                        if let Some(chunk) =
-                            align_pcm_chunk(&mut pending, &buf[..n], bytes_per_frame)
-                            && tx.send(PwStreamEvent::Bytes(chunk)).await.is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        warn!("pw-record stdout read error: {}", err);
-                        let _ = tx.send(PwStreamEvent::Ended(Some(err.to_string()))).await;
-                        break;
-                    }
-                }
-            }
-        });
+        };
 
         Ok((
             Self {
@@ -2026,5 +2640,321 @@ mod tests {
         }
         assert!(pending.is_empty());
         assert_eq!(reassembled, original);
+    }
+
+    #[test]
+    fn parses_ports_and_links_and_resolves_source_ports_in_deterministic_order() {
+        let dump = r#"[
+          {
+            "id": 42,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Audio/Sink",
+                "object.serial": 100,
+                "node.name": "alsa_output.pci",
+                "node.description": "System Output"
+              }
+            }
+          },
+          {
+            "id": 130,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Audio/Source",
+                "object.serial": 200,
+                "node.name": "alsa_input.usb-mic",
+                "node.description": "USB Microphone"
+              }
+            }
+          },
+          {
+            "id": 77,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "object.serial": 300,
+                "application.name": "Discord",
+                "node.name": "Discord"
+              }
+            }
+          },
+          {
+            "id": 500,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+              "direction": "input",
+              "props": {
+                "node.id": 42,
+                "port.direction": "in",
+                "audio.channel": "FL",
+                "port.name": "playback_FL"
+              }
+            }
+          },
+          {
+            "id": 502,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+              "direction": "output",
+              "props": {
+                "node.id": 42,
+                "port.direction": "out",
+                "port.monitor": true,
+                "audio.channel": "FR",
+                "port.name": "monitor_FR"
+              }
+            }
+          },
+          {
+            "id": 501,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+              "direction": "output",
+              "props": {
+                "node.id": 42,
+                "port.direction": "out",
+                "port.monitor": true,
+                "audio.channel": "FL",
+                "port.name": "monitor_FL"
+              }
+            }
+          },
+          {
+            "id": 503,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+              "direction": "output",
+              "props": {
+                "node.id": 42,
+                "port.direction": "out",
+                "port.monitor": false,
+                "audio.channel": "AUX0",
+                "port.name": "non_monitor_out"
+              }
+            }
+          },
+          {
+            "id": 504,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+              "direction": "output",
+              "props": {
+                "node.id": 130,
+                "port.direction": "out",
+                "audio.channel": "MONO",
+                "port.name": "capture_MONO",
+                "format.dsp": "32 bit float mono audio"
+              }
+            }
+          },
+          {
+            "id": 505,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+              "direction": "output",
+              "props": {
+                "node.id": 130,
+                "port.direction": "out",
+                "port.name": "midi_out",
+                "format.dsp": "8 bit raw midi"
+              }
+            }
+          },
+          {
+            "id": 507,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+              "direction": "output",
+              "props": {
+                "node.id": 77,
+                "port.direction": "out",
+                "audio.channel": "RR",
+                "port.name": "output_RR"
+              }
+            }
+          },
+          {
+            "id": 506,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+              "direction": "output",
+              "props": {
+                "node.id": 77,
+                "port.direction": "out",
+                "audio.channel": "FL",
+                "port.name": "output_FL"
+              }
+            }
+          },
+          {
+            "id": 508,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+              "direction": "output",
+              "props": {
+                "node.id": 77,
+                "port.direction": "out",
+                "audio.channel": "FR",
+                "port.name": "output_FR"
+              }
+            }
+          },
+          {
+            "id": 509,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+              "direction": "output",
+              "props": {
+                "node.id": 77,
+                "port.direction": "out",
+                "audio.channel": "RL",
+                "port.name": "output_RL"
+              }
+            }
+          },
+          {
+            "id": 900,
+            "type": "PipeWire:Interface:Link",
+            "info": {
+              "output-node-id": 42,
+              "output-port-id": 501,
+              "input-node-id": 800,
+              "input-port-id": 801
+            }
+          }
+        ]"#;
+
+        let snap = parse_pw_dump_snapshot(dump).unwrap();
+        // MIDI port (505) must be skipped
+        assert!(snap.ports.iter().all(|p| p.id != 505));
+        assert_eq!(snap.links.len(), 1);
+        assert_eq!(snap.links[0].output_port_id, 501);
+        assert_eq!(snap.links[0].input_port_id, 801);
+
+        let sink = snap.nodes.iter().find(|n| n.id == 42).unwrap();
+        let sink_ports = resolve_source_ports(sink, &snap.ports);
+        // Only monitor out ports, sorted FL then FR (not playback_FL or non_monitor_out)
+        assert_eq!(
+            sink_ports.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![501, 502]
+        );
+        assert_eq!(
+            sink_ports
+                .iter()
+                .map(effective_port_channel_label)
+                .collect::<Vec<_>>(),
+            vec!["FL", "FR"]
+        );
+
+        let mic = snap.nodes.iter().find(|n| n.id == 130).unwrap();
+        let mic_ports = resolve_source_ports(mic, &snap.ports);
+        assert_eq!(mic_ports.len(), 1);
+        assert_eq!(mic_ports[0].id, 504);
+        assert_eq!(effective_port_channel_label(&mic_ports[0]), "MONO");
+
+        let app = snap.nodes.iter().find(|n| n.id == 77).unwrap();
+        let app_ports = resolve_source_ports(app, &snap.ports);
+        assert_eq!(
+            app_ports
+                .iter()
+                .map(effective_port_channel_label)
+                .collect::<Vec<_>>(),
+            vec!["FL", "FR", "RL", "RR"]
+        );
+
+        let sources = build_channel_sources(&[
+            ("alsa_output.pci".to_string(), sink.clone(), sink_ports),
+            ("alsa_input.usb-mic".to_string(), mic.clone(), mic_ports),
+        ]);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].display_name, "System Output");
+        assert_eq!(sources[0].channel_indices, vec![0, 1]);
+        assert_eq!(sources[0].channel_names, vec!["FL", "FR"]);
+        assert_eq!(sources[1].display_name, "USB Microphone");
+        assert_eq!(sources[1].channel_indices, vec![2]);
+        assert_eq!(sources[1].channel_names, vec!["MONO"]);
+    }
+
+    #[test]
+    fn deterministic_channel_ordering_handles_standard_and_numeric_aux_channels() {
+        let ports = vec![
+            PipeWirePort {
+                id: 10,
+                node_id: 1,
+                direction: "in".to_string(),
+                is_monitor: false,
+                channel: "AUX10".to_string(),
+                port_name: "input_AUX10".to_string(),
+            },
+            PipeWirePort {
+                id: 11,
+                node_id: 1,
+                direction: "in".to_string(),
+                is_monitor: false,
+                channel: "AUX2".to_string(),
+                port_name: "input_AUX2".to_string(),
+            },
+            PipeWirePort {
+                id: 12,
+                node_id: 1,
+                direction: "in".to_string(),
+                is_monitor: false,
+                channel: "AUX0".to_string(),
+                port_name: "input_AUX0".to_string(),
+            },
+            PipeWirePort {
+                id: 13,
+                node_id: 1,
+                direction: "in".to_string(),
+                is_monitor: false,
+                channel: "AUX1".to_string(),
+                port_name: "input_AUX1".to_string(),
+            },
+        ];
+
+        let sorted = resolve_input_ports(1, &ports);
+        assert_eq!(
+            sorted
+                .iter()
+                .map(|p| p.channel.as_str())
+                .collect::<Vec<_>>(),
+            vec!["AUX0", "AUX1", "AUX2", "AUX10"]
+        );
+    }
+
+    #[test]
+    fn multi_channel_pw_record_args_include_aux_positions_and_no_autoconnect() {
+        let spec = PcmSpec {
+            sample_rate: 48_000,
+            channels: 5,
+            format: SampleFormat::S24,
+            channel_positions: (0..5).map(|i| format!("AUX{i}")).collect(),
+        };
+        let args = build_multi_pw_record_args("pipewire_recorder_multi_1234_1", &spec);
+        assert!(args.contains(&"--raw".to_string()));
+        assert!(!args.contains(&"--target".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--format", "s24"]));
+        assert!(args.windows(2).any(|w| w == ["--rate", "48000"]));
+        assert!(args.windows(2).any(|w| w == ["--channels", "5"]));
+        assert!(args.windows(2).any(|w| w == ["--volume", "1.0"]));
+        assert_eq!(args.last().map(String::as_str), Some("-"));
+
+        let p_idx = args.iter().position(|a| a == "-P").unwrap();
+        let props: serde_json::Value = serde_json::from_str(&args[p_idx + 1]).unwrap();
+        assert_eq!(props["node.name"], "pipewire_recorder_multi_1234_1");
+        assert_eq!(props["node.autoconnect"], false);
+        assert_eq!(props["stream.dont-remix"], true);
+        assert_eq!(props["channelmix.disable"], true);
+        assert_eq!(props["dither.method"], "none");
+        assert_eq!(
+            props["audio.position"],
+            serde_json::json!(["AUX0", "AUX1", "AUX2", "AUX3", "AUX4"])
+        );
     }
 }
