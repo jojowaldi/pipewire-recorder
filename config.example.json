@@ -6,8 +6,15 @@
   "stream": {
     "mpris_player": "",
     "pipewire_target": "",
-    "sample_rate": 44100,
-    "channels": 2,
+    "sample_rate": "auto",
+    "channels": "auto",
+    "bit_depth": "auto",
+    "bit_exact": {
+      "audit": true,
+      "strict": false,
+      "match_clock_rate": false,
+      "verify_flac": true
+    },
     "enforce_unity_volume": true,
     "virtual_sink": {
       "enabled": false,

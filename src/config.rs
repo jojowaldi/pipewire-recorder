@@ -1,7 +1,9 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 pub const DEFAULT_YAML_WITH_COMMENTS: &str = r#"# ~/.config/pipewire-recorder/config.yaml
 #
@@ -28,9 +30,22 @@ stream:
   # REQUIRED, usually the same name as mpris_player
   pipewire_target: ""
 
-  # Capture PCM format (1:1 PipeWire PCM without resampling effects)
-  sample_rate: 44100
-  channels: 2
+  # Capture PCM format ("auto" follows the source stream's native rate/channels/bit depth)
+  sample_rate: "auto"
+  channels: "auto"
+  # Bit depth: "auto" | "16" | "24" | "32" | "f32"
+  bit_depth: "auto"
+
+  # Bit-exactness auditing & lossless verification
+  bit_exact:
+    # Detect & report PipeWire clock resampling or bit-depth/channel conversion
+    audit: true
+    # Discard automatic takes when bit-exact audit status != verified
+    strict: false
+    # Opt-in: temporarily set PipeWire clock.force-rate via pw-metadata (restored on idle/shutdown)
+    match_clock_rate: false
+    # Pass --verify to the flac encoder to verify every encoded frame against input PCM
+    verify_flac: true
 
   # IMPORTANT (1:1 signal / volume behavior & EasyEffects):
   # - System/master sink volume and EasyEffects act downstream of the app stream and do NOT
@@ -167,13 +182,202 @@ pub struct Config {
     pub enrichment: EnrichmentConfig,
 }
 
+/// Either `"auto"` (follow the source stream's native value) or an explicit positive integer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AutoOr<T> {
+    #[default]
+    Auto,
+    Value(T),
+}
+
+impl<T: Copy> AutoOr<T> {
+    pub fn value(self) -> Option<T> {
+        match self {
+            Self::Auto => None,
+            Self::Value(v) => Some(v),
+        }
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for AutoOr<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Value(v) => v.fmt(f),
+        }
+    }
+}
+
+impl<T: Serialize> Serialize for AutoOr<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Value(v) => v.serialize(serializer),
+        }
+    }
+}
+
+impl<'de, T> Deserialize<'de> for AutoOr<T>
+where
+    T: Copy + TryFrom<u64> + FromStr + PartialEq<T>,
+    u64: From<T>,
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct AutoOrVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T> de::Visitor<'de> for AutoOrVisitor<T>
+        where
+            T: Copy + TryFrom<u64> + FromStr + PartialEq<T>,
+            u64: From<T>,
+        {
+            type Value = AutoOr<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(r#""auto" or a positive integer"#)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                if v == 0 {
+                    return Err(E::custom("value must be greater than 0"));
+                }
+                T::try_from(v)
+                    .map(AutoOr::Value)
+                    .map_err(|_| E::custom(format!("integer {v} out of range")))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                if v <= 0 {
+                    return Err(E::custom("value must be greater than 0"));
+                }
+                self.visit_u64(v as u64)
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                let trimmed = v.trim();
+                if trimmed.eq_ignore_ascii_case("auto") {
+                    return Ok(AutoOr::Auto);
+                }
+                let parsed: u64 = trimmed
+                    .parse()
+                    .map_err(|_| E::custom(format!(r#"expected "auto" or integer, got "{v}""#)))?;
+                self.visit_u64(parsed)
+            }
+        }
+
+        deserializer.deserialize_any(AutoOrVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BitDepthConfig {
+    #[default]
+    Auto,
+    Bits16,
+    Bits24,
+    Bits32,
+    F32,
+}
+
+impl BitDepthConfig {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bits16 => "16",
+            Self::Bits24 => "24",
+            Self::Bits32 => "32",
+            Self::F32 => "f32",
+        }
+    }
+}
+
+impl fmt::Display for BitDepthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for BitDepthConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for BitDepthConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct BitDepthVisitor;
+
+        impl<'de> de::Visitor<'de> for BitDepthVisitor {
+            type Value = BitDepthConfig;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(r#""auto", "16", "24", "32", or "f32""#)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                match v {
+                    16 => Ok(BitDepthConfig::Bits16),
+                    24 => Ok(BitDepthConfig::Bits24),
+                    32 => Ok(BitDepthConfig::Bits32),
+                    _ => Err(E::custom(format!(
+                        "unsupported bit_depth {v}; expected 16, 24, or 32"
+                    ))),
+                }
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                if v < 0 {
+                    return Err(E::custom("bit_depth cannot be negative"));
+                }
+                self.visit_u64(v as u64)
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "auto" => Ok(BitDepthConfig::Auto),
+                    "16" | "s16" => Ok(BitDepthConfig::Bits16),
+                    "24" | "s24" => Ok(BitDepthConfig::Bits24),
+                    "32" | "s32" => Ok(BitDepthConfig::Bits32),
+                    "f32" => Ok(BitDepthConfig::F32),
+                    _ => Err(E::custom(format!(
+                        r#"unsupported bit_depth "{v}"; expected "auto", "16", "24", "32", or "f32""#
+                    ))),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(BitDepthVisitor)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BitExactConfig {
+    pub audit: bool,
+    pub strict: bool,
+    pub match_clock_rate: bool,
+    pub verify_flac: bool,
+}
+
+impl Default for BitExactConfig {
+    fn default() -> Self {
+        Self {
+            audit: true,
+            strict: false,
+            match_clock_rate: false,
+            verify_flac: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct StreamConfig {
     pub mpris_player: String,
     pub pipewire_target: String,
-    pub sample_rate: u32,
-    pub channels: u16,
+    pub sample_rate: AutoOr<u32>,
+    pub channels: AutoOr<u16>,
+    pub bit_depth: BitDepthConfig,
+    pub bit_exact: BitExactConfig,
     pub enforce_unity_volume: bool,
     pub virtual_sink: VirtualSinkConfig,
 }
@@ -280,8 +484,10 @@ impl Default for StreamConfig {
         Self {
             mpris_player: String::new(),
             pipewire_target: String::new(),
-            sample_rate: 44100,
-            channels: 2,
+            sample_rate: AutoOr::Auto,
+            channels: AutoOr::Auto,
+            bit_depth: BitDepthConfig::Auto,
+            bit_exact: BitExactConfig::default(),
             enforce_unity_volume: true,
             virtual_sink: VirtualSinkConfig::default(),
         }
@@ -565,6 +771,13 @@ mod tests {
         assert_eq!(cfg.audio.bitrate_kbps, 320);
         assert!(!cfg.audio.trim_silence);
         assert!(cfg.audio.add_replay_gain);
+        assert_eq!(cfg.stream.sample_rate, AutoOr::Auto);
+        assert_eq!(cfg.stream.channels, AutoOr::Auto);
+        assert_eq!(cfg.stream.bit_depth, BitDepthConfig::Auto);
+        assert!(cfg.stream.bit_exact.audit);
+        assert!(!cfg.stream.bit_exact.strict);
+        assert!(!cfg.stream.bit_exact.match_clock_rate);
+        assert!(cfg.stream.bit_exact.verify_flac);
         assert!(cfg.stream.enforce_unity_volume);
         assert!(!cfg.enrichment.enabled);
         assert!(cfg.enrichment.musicbrainz);
@@ -624,6 +837,13 @@ mod tests {
         assert_eq!(cfg.stream.mpris_player, "firefox");
         assert!(cfg.stream.pipewire_target.is_empty());
         assert!(!cfg.audio.trim_silence);
+        assert_eq!(cfg.stream.sample_rate, AutoOr::Auto);
+        assert_eq!(cfg.stream.channels, AutoOr::Auto);
+        assert_eq!(cfg.stream.bit_depth, BitDepthConfig::Auto);
+        assert!(cfg.stream.bit_exact.audit);
+        assert!(!cfg.stream.bit_exact.strict);
+        assert!(!cfg.stream.bit_exact.match_clock_rate);
+        assert!(cfg.stream.bit_exact.verify_flac);
         assert!(cfg.stream.enforce_unity_volume);
         assert!(!cfg.enrichment.enabled);
         assert!(cfg.enrichment.musicbrainz);
@@ -849,5 +1069,72 @@ mod tests {
         assert_eq!(language_code("de_DE.UTF-8"), "de");
         assert_eq!(language_code("C"), "en");
         assert_eq!(language_code(""), "en");
+    }
+
+    #[test]
+    fn backwards_compatible_legacy_integer_and_auto_stream_configs() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Legacy YAML with explicit integers and no bit_depth/bit_exact
+        let legacy_yaml = dir.path().join("legacy.yaml");
+        std::fs::write(
+            &legacy_yaml,
+            "stream:\n  mpris_player: vlc\n  pipewire_target: vlc\n  sample_rate: 44100\n  channels: 2\n",
+        )
+        .unwrap();
+        let cfg = Config::load_from_path(&legacy_yaml).unwrap();
+        assert_eq!(cfg.stream.sample_rate, AutoOr::Value(44_100));
+        assert_eq!(cfg.stream.channels, AutoOr::Value(2));
+        assert_eq!(cfg.stream.bit_depth, BitDepthConfig::Auto);
+        assert!(cfg.stream.bit_exact.audit);
+        assert!(!cfg.stream.bit_exact.strict);
+        assert!(!cfg.stream.bit_exact.match_clock_rate);
+        assert!(cfg.stream.bit_exact.verify_flac);
+
+        // New YAML with "auto", explicit bit_depth, and bit_exact options
+        let auto_yaml = dir.path().join("auto.yaml");
+        std::fs::write(
+            &auto_yaml,
+            "stream:\n  sample_rate: \"auto\"\n  channels: auto\n  bit_depth: \"24\"\n  bit_exact:\n    audit: true\n    strict: true\n    match_clock_rate: true\n    verify_flac: false\n",
+        )
+        .unwrap();
+        let auto_cfg = Config::load_from_path(&auto_yaml).unwrap();
+        assert_eq!(auto_cfg.stream.sample_rate, AutoOr::Auto);
+        assert_eq!(auto_cfg.stream.channels, AutoOr::Auto);
+        assert_eq!(auto_cfg.stream.bit_depth, BitDepthConfig::Bits24);
+        assert!(auto_cfg.stream.bit_exact.strict);
+        assert!(auto_cfg.stream.bit_exact.match_clock_rate);
+        assert!(!auto_cfg.stream.bit_exact.verify_flac);
+
+        // JSON roundtrip for both explicit integers and "auto" + f32 bit_depth
+        let json_path = dir.path().join("config.json");
+        let mut roundtrip = Config::default();
+        roundtrip.stream.sample_rate = AutoOr::Value(96_000);
+        roundtrip.stream.channels = AutoOr::Auto;
+        roundtrip.stream.bit_depth = BitDepthConfig::F32;
+        roundtrip.stream.bit_exact.strict = true;
+        roundtrip.save(&json_path).unwrap();
+        let reloaded = Config::load_from_path(&json_path).unwrap();
+        assert_eq!(reloaded, roundtrip);
+
+        // Unquoted integer bit_depth in YAML also parses cleanly
+        let int_bps = dir.path().join("int_bps.yaml");
+        std::fs::write(&int_bps, "stream:\n  bit_depth: 32\n").unwrap();
+        assert_eq!(
+            Config::load_from_path(&int_bps).unwrap().stream.bit_depth,
+            BitDepthConfig::Bits32
+        );
+
+        // Example configs stay in sync with Config::default()
+        let example_yaml = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml");
+        let example_json = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.json");
+        assert_eq!(
+            Config::load_from_path(&example_yaml).unwrap(),
+            Config::default()
+        );
+        assert_eq!(
+            Config::load_from_path(&example_json).unwrap(),
+            Config::default()
+        );
     }
 }

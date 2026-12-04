@@ -1,0 +1,616 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{BitDepthConfig, Config, OutputFormat};
+use crate::pipewire::{PipeWireClockInfo, PipeWireNode};
+
+pub const DEFAULT_FALLBACK_SAMPLE_RATE: u32 = 44_100;
+pub const DEFAULT_FALLBACK_CHANNELS: u16 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleFormat {
+    S16,
+    S24,
+    S32,
+    F32,
+}
+
+impl SampleFormat {
+    pub fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::S16 => 2,
+            Self::S24 => 3,
+            Self::S32 | Self::F32 => 4,
+        }
+    }
+
+    pub fn bit_depth(self) -> u16 {
+        match self {
+            Self::S16 => 16,
+            Self::S24 => 24,
+            Self::S32 | Self::F32 => 32,
+        }
+    }
+
+    /// Effective precision bits for lossless comparison (IEEE 754 float32 has a 24-bit mantissa).
+    pub fn effective_bits(self) -> u16 {
+        match self {
+            Self::S16 => 16,
+            Self::S24 | Self::F32 => 24,
+            Self::S32 => 32,
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::F32)
+    }
+
+    pub fn pw_record_format(self) -> &'static str {
+        match self {
+            Self::S16 => "s16",
+            Self::S24 => "s24",
+            Self::S32 => "s32",
+            Self::F32 => "f32",
+        }
+    }
+
+    pub fn ffmpeg_format(self) -> &'static str {
+        match self {
+            Self::S16 => "s16le",
+            Self::S24 => "s24le",
+            Self::S32 => "s32le",
+            Self::F32 => "f32le",
+        }
+    }
+
+    /// FLAC only supports integer PCM (16, 24, or 32 bits per sample).
+    pub fn flac_bps(self) -> Option<u16> {
+        match self {
+            Self::S16 => Some(16),
+            Self::S24 => Some(24),
+            Self::S32 => Some(32),
+            Self::F32 => None,
+        }
+    }
+
+    /// Parse PipeWire `pw-dump` format names (e.g. `S16LE`, `S24_32LE`, `S24P`, `S32LE`, `F32P`).
+    pub fn from_pw_dump_format(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "S16" | "S16LE" | "S16BE" | "S16P" => Some(Self::S16),
+            "S24" | "S24LE" | "S24BE" | "S24P" | "S24_32" | "S24_32LE" | "S24_32BE" | "S24_32P" => {
+                Some(Self::S24)
+            }
+            "S32" | "S32LE" | "S32BE" | "S32P" => Some(Self::S32),
+            "F32" | "F32LE" | "F32BE" | "F32P" => Some(Self::F32),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SampleFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.pw_record_format())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcmSpec {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub format: SampleFormat,
+    #[serde(default)]
+    pub channel_positions: Vec<String>,
+}
+
+impl Default for PcmSpec {
+    fn default() -> Self {
+        Self {
+            sample_rate: DEFAULT_FALLBACK_SAMPLE_RATE,
+            channels: DEFAULT_FALLBACK_CHANNELS,
+            format: SampleFormat::S16,
+            channel_positions: vec!["FL".to_string(), "FR".to_string()],
+        }
+    }
+}
+
+impl PcmSpec {
+    #[allow(dead_code)]
+    pub fn new(sample_rate: u32, channels: u16, format: SampleFormat) -> Self {
+        let channels = channels.max(1);
+        Self {
+            sample_rate: sample_rate.max(1),
+            channels,
+            format,
+            channel_positions: default_channel_positions(channels),
+        }
+    }
+
+    pub fn bytes_per_frame(&self) -> usize {
+        (self.channels.max(1) as usize) * self.format.bytes_per_sample()
+    }
+
+    pub fn bit_depth(&self) -> u16 {
+        self.format.bit_depth()
+    }
+}
+
+pub fn default_channel_positions(channels: u16) -> Vec<String> {
+    match channels {
+        1 => vec!["MONO".to_string()],
+        2 => vec!["FL".to_string(), "FR".to_string()],
+        _ => Vec::new(),
+    }
+}
+
+/// Negotiate the capture `PcmSpec` from user configuration, observed PipeWire node format, and graph clock.
+pub fn negotiate_pcm_spec(
+    config: &Config,
+    node: Option<&PipeWireNode>,
+    clock: Option<&PipeWireClockInfo>,
+) -> PcmSpec {
+    let sample_rate = config
+        .stream
+        .sample_rate
+        .value()
+        .or_else(|| node.and_then(|n| n.native_rate).filter(|&r| r > 0))
+        .or_else(|| clock.and_then(PipeWireClockInfo::effective_rate))
+        .unwrap_or(DEFAULT_FALLBACK_SAMPLE_RATE)
+        .max(1);
+
+    let channels = config
+        .stream
+        .channels
+        .value()
+        .or_else(|| node.and_then(|n| n.native_channels).filter(|&c| c > 0))
+        .unwrap_or(DEFAULT_FALLBACK_CHANNELS)
+        .max(1);
+
+    let raw_format = match config.stream.bit_depth {
+        BitDepthConfig::Bits16 => SampleFormat::S16,
+        BitDepthConfig::Bits24 => SampleFormat::S24,
+        BitDepthConfig::Bits32 => SampleFormat::S32,
+        BitDepthConfig::F32 => SampleFormat::F32,
+        BitDepthConfig::Auto => {
+            let detected = node
+                .and_then(|n| n.native_format.as_deref())
+                .and_then(SampleFormat::from_pw_dump_format);
+            match detected {
+                Some(SampleFormat::S16) => SampleFormat::S16,
+                Some(SampleFormat::S24) => SampleFormat::S24,
+                Some(SampleFormat::S32) => SampleFormat::S32,
+                Some(SampleFormat::F32) => match config.audio.format {
+                    // FLAC has no IEEE float support; S24 preserves full 24-bit float mantissa precision.
+                    OutputFormat::Flac => SampleFormat::S24,
+                    OutputFormat::Wav
+                    | OutputFormat::Mp3
+                    | OutputFormat::Opus
+                    | OutputFormat::Ogg
+                    | OutputFormat::M4a => SampleFormat::F32,
+                },
+                None => SampleFormat::S16,
+            }
+        }
+    };
+
+    // FLAC cannot encode IEEE float; map explicit F32 down to 24-bit integer (matching float32 mantissa).
+    let format = if config.audio.format == OutputFormat::Flac && raw_format == SampleFormat::F32 {
+        SampleFormat::S24
+    } else {
+        raw_format
+    };
+
+    let channel_positions = match node {
+        Some(n) if n.channel_positions.len() == channels as usize => n.channel_positions.clone(),
+        _ => default_channel_positions(channels),
+    };
+
+    PcmSpec {
+        sample_rate,
+        channels,
+        format,
+        channel_positions,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BitExactStatus {
+    Verified,
+    ClockResampled {
+        source_rate: u32,
+        graph_rate: u32,
+    },
+    BitDepthReduced {
+        source_format: String,
+        capture_format: SampleFormat,
+    },
+    ChannelCountChanged {
+        source_channels: u16,
+        capture_channels: u16,
+    },
+    Unverified,
+}
+
+impl BitExactStatus {
+    pub fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified)
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Verified => "verified".to_string(),
+            Self::ClockResampled {
+                source_rate,
+                graph_rate,
+            } => format!("resampled ({source_rate} Hz -> {graph_rate} Hz)"),
+            Self::BitDepthReduced {
+                source_format,
+                capture_format,
+            } => format!("bit depth reduced ({source_format} -> {capture_format})"),
+            Self::ChannelCountChanged {
+                source_channels,
+                capture_channels,
+            } => format!("channels changed ({source_channels}ch -> {capture_channels}ch)"),
+            Self::Unverified => "unverified".to_string(),
+        }
+    }
+}
+
+impl fmt::Display for BitExactStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.summary())
+    }
+}
+
+/// Frame-aligned raw little-endian PCM buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcmBuffer {
+    pub spec: PcmSpec,
+    pub data: Vec<u8>,
+}
+
+impl PcmBuffer {
+    pub fn new(spec: PcmSpec) -> Self {
+        Self {
+            spec,
+            data: Vec::new(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn from_bytes(spec: PcmSpec, mut data: Vec<u8>) -> Self {
+        let frame_bytes = spec.bytes_per_frame();
+        let aligned = data.len() - (data.len() % frame_bytes);
+        data.truncate(aligned);
+        Self { spec, data }
+    }
+
+    #[cfg(test)]
+    pub fn from_i16_samples(sample_rate: u32, channels: u16, samples: &[i16]) -> Self {
+        let spec = PcmSpec::new(sample_rate, channels, SampleFormat::S16);
+        let mut data = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            data.extend_from_slice(&s.to_le_bytes());
+        }
+        Self::from_bytes(spec, data)
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        let frame_bytes = self.spec.bytes_per_frame();
+        let usable = bytes.len() - (bytes.len() % frame_bytes);
+        if usable > 0 {
+            self.data.extend_from_slice(&bytes[..usable]);
+        }
+    }
+
+    pub fn push_bytes_capped(&mut self, bytes: &[u8], max_bytes: usize) {
+        let frame_bytes = self.spec.bytes_per_frame();
+        let remaining = max_bytes.saturating_sub(self.data.len());
+        let cap = remaining - (remaining % frame_bytes);
+        let usable = bytes.len().min(cap);
+        let aligned = usable - (usable % frame_bytes);
+        if aligned > 0 {
+            self.data.extend_from_slice(&bytes[..aligned]);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames() == 0
+    }
+
+    pub fn len_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn frames(&self) -> u64 {
+        let frame_bytes = self.spec.bytes_per_frame();
+        (self.data.len() / frame_bytes) as u64
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        let rate = self.spec.sample_rate.max(1) as u64;
+        self.frames().saturating_mul(1000) / rate
+    }
+
+    pub fn truncate_frames(&mut self, max_frames: u64) {
+        let frame_bytes = self.spec.bytes_per_frame();
+        let max_bytes = usize::try_from(max_frames)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(frame_bytes);
+        self.data.truncate(max_bytes);
+    }
+
+    pub fn clear(&mut self) {
+        self.data.clear();
+    }
+
+    pub fn clear_and_shrink(&mut self) {
+        self.data.clear();
+        self.data.shrink_to_fit();
+    }
+
+    pub fn trim_silence_frames(&self, threshold_db: f32, max_trim_ms: u64) -> &[u8] {
+        trim_silence_bytes(&self.data, &self.spec, threshold_db, max_trim_ms)
+    }
+}
+
+fn frame_exceeds_threshold(frame: &[u8], format: SampleFormat, threshold_linear: f64) -> bool {
+    match format {
+        SampleFormat::S16 => frame.as_chunks::<2>().0.iter().any(|&chunk| {
+            let sample = i16::from_le_bytes(chunk);
+            (sample.unsigned_abs() as f64) / 32_768.0 > threshold_linear
+        }),
+        SampleFormat::S24 => frame.as_chunks::<3>().0.iter().any(|&chunk| {
+            let raw = (chunk[0] as i32) | ((chunk[1] as i32) << 8) | ((chunk[2] as i32) << 16);
+            // Sign-extend 24-bit signed integer to i32
+            let signed = (raw << 8) >> 8;
+            (signed.unsigned_abs() as f64) / 8_388_608.0 > threshold_linear
+        }),
+        SampleFormat::S32 => frame.as_chunks::<4>().0.iter().any(|&chunk| {
+            let sample = i32::from_le_bytes(chunk);
+            (sample.unsigned_abs() as f64) / 2_147_483_648.0 > threshold_linear
+        }),
+        SampleFormat::F32 => frame.as_chunks::<4>().0.iter().any(|&chunk| {
+            let sample = f32::from_le_bytes(chunk);
+            sample.is_finite() && (sample as f64).abs() > threshold_linear
+        }),
+    }
+}
+
+/// Trim leading and trailing digital silence from frame-aligned raw LE PCM bytes.
+pub fn trim_silence_bytes<'a>(
+    data: &'a [u8],
+    spec: &PcmSpec,
+    threshold_db: f32,
+    max_trim_ms: u64,
+) -> &'a [u8] {
+    let frame_bytes = spec.bytes_per_frame();
+    let total_frames = data.len() / frame_bytes;
+    if total_frames == 0 {
+        return &data[..0];
+    }
+
+    let aligned = &data[..total_frames * frame_bytes];
+    let threshold_linear = 10.0_f64.powf((threshold_db as f64) / 20.0).clamp(0.0, 1.0);
+    let max_frames = ((spec.sample_rate.max(1) as u64).saturating_mul(max_trim_ms) / 1000) as usize;
+
+    let mut start_frame = 0usize;
+    while start_frame < total_frames && start_frame < max_frames {
+        let frame = &aligned[start_frame * frame_bytes..(start_frame + 1) * frame_bytes];
+        if frame_exceeds_threshold(frame, spec.format, threshold_linear) {
+            break;
+        }
+        start_frame += 1;
+    }
+
+    let mut end_frame = total_frames;
+    let mut trimmed_end = 0usize;
+    while end_frame > start_frame && trimmed_end < max_frames {
+        let frame = &aligned[(end_frame - 1) * frame_bytes..end_frame * frame_bytes];
+        if frame_exceeds_threshold(frame, spec.format, threshold_linear) {
+            break;
+        }
+        end_frame -= 1;
+        trimmed_end += 1;
+    }
+
+    &aligned[start_frame * frame_bytes..end_frame * frame_bytes]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AutoOr;
+    use crate::pipewire::NodeState;
+
+    fn encode_s24_le(val: i32) -> [u8; 3] {
+        let b = val.to_le_bytes();
+        [b[0], b[1], b[2]]
+    }
+
+    #[test]
+    fn sample_format_parses_all_pw_dump_variants_and_maps_encoder_strings() {
+        assert_eq!(
+            SampleFormat::from_pw_dump_format("S16LE"),
+            Some(SampleFormat::S16)
+        );
+        assert_eq!(
+            SampleFormat::from_pw_dump_format("S16P"),
+            Some(SampleFormat::S16)
+        );
+        assert_eq!(
+            SampleFormat::from_pw_dump_format("S24LE"),
+            Some(SampleFormat::S24)
+        );
+        assert_eq!(
+            SampleFormat::from_pw_dump_format("S24_32LE"),
+            Some(SampleFormat::S24)
+        );
+        assert_eq!(
+            SampleFormat::from_pw_dump_format("S24P"),
+            Some(SampleFormat::S24)
+        );
+        assert_eq!(
+            SampleFormat::from_pw_dump_format("S32LE"),
+            Some(SampleFormat::S32)
+        );
+        assert_eq!(
+            SampleFormat::from_pw_dump_format("S32P"),
+            Some(SampleFormat::S32)
+        );
+        assert_eq!(
+            SampleFormat::from_pw_dump_format("F32LE"),
+            Some(SampleFormat::F32)
+        );
+        assert_eq!(
+            SampleFormat::from_pw_dump_format("F32P"),
+            Some(SampleFormat::F32)
+        );
+        assert_eq!(SampleFormat::from_pw_dump_format("UNKNOWN"), None);
+
+        assert_eq!(SampleFormat::S16.bytes_per_sample(), 2);
+        assert_eq!(SampleFormat::S24.bytes_per_sample(), 3);
+        assert_eq!(SampleFormat::S32.bytes_per_sample(), 4);
+        assert_eq!(SampleFormat::F32.bytes_per_sample(), 4);
+
+        assert_eq!(SampleFormat::S16.pw_record_format(), "s16");
+        assert_eq!(SampleFormat::S24.pw_record_format(), "s24");
+        assert_eq!(SampleFormat::S32.pw_record_format(), "s32");
+        assert_eq!(SampleFormat::F32.pw_record_format(), "f32");
+
+        assert_eq!(SampleFormat::S16.ffmpeg_format(), "s16le");
+        assert_eq!(SampleFormat::S24.ffmpeg_format(), "s24le");
+        assert_eq!(SampleFormat::S32.ffmpeg_format(), "s32le");
+        assert_eq!(SampleFormat::F32.ffmpeg_format(), "f32le");
+
+        assert_eq!(SampleFormat::S16.flac_bps(), Some(16));
+        assert_eq!(SampleFormat::S24.flac_bps(), Some(24));
+        assert_eq!(SampleFormat::S32.flac_bps(), Some(32));
+        assert_eq!(SampleFormat::F32.flac_bps(), None);
+    }
+
+    #[test]
+    fn pcm_buffer_enforces_frame_alignment_duration_and_truncation() {
+        let spec = PcmSpec::new(48_000, 2, SampleFormat::S24);
+        assert_eq!(spec.bytes_per_frame(), 6);
+
+        // 10 frames = 60 bytes; pass 63 bytes (3 trailing partial bytes must be dropped)
+        let mut buf = PcmBuffer::from_bytes(spec.clone(), vec![0u8; 63]);
+        assert_eq!(buf.len_bytes(), 60);
+        assert_eq!(buf.frames(), 10);
+
+        // Push 1 second (48000 frames = 288000 bytes) + 5 trailing partial bytes
+        buf.push_bytes(&vec![1u8; 288_005]);
+        assert_eq!(buf.frames(), 48_010);
+        assert_eq!(buf.duration_ms(), 1000);
+
+        buf.truncate_frames(24_000);
+        assert_eq!(buf.frames(), 24_000);
+        assert_eq!(buf.duration_ms(), 500);
+        assert_eq!(buf.len_bytes(), 24_000 * 6);
+    }
+
+    #[test]
+    fn trim_silence_frames_works_for_s16_s24_s32_and_f32() {
+        // S16 stereo
+        let mut s16_samples = vec![0i16; 200]; // 100 silent frames
+        s16_samples.extend_from_slice(&[5000, -5000, 3000, -3000]); // 2 audible frames
+        s16_samples.extend(vec![0i16; 200]); // 100 silent frames
+        let s16_buf = PcmBuffer::from_i16_samples(44_100, 2, &s16_samples);
+        let s16_trimmed = s16_buf.trim_silence_frames(-60.0, 1500);
+        assert_eq!(s16_trimmed.len(), 2 * 4);
+        assert_eq!(i16::from_le_bytes([s16_trimmed[0], s16_trimmed[1]]), 5000);
+        assert_eq!(i16::from_le_bytes([s16_trimmed[2], s16_trimmed[3]]), -5000);
+
+        // S24 stereo (including negative 24-bit values)
+        let s24_spec = PcmSpec::new(96_000, 2, SampleFormat::S24);
+        let mut s24_bytes = vec![0u8; 50 * 6];
+        s24_bytes.extend_from_slice(&encode_s24_le(1_000_000));
+        s24_bytes.extend_from_slice(&encode_s24_le(-1_000_000));
+        s24_bytes.extend(vec![0u8; 50 * 6]);
+        let s24_buf = PcmBuffer::from_bytes(s24_spec, s24_bytes);
+        let s24_trimmed = s24_buf.trim_silence_frames(-60.0, 1500);
+        assert_eq!(s24_trimmed.len(), 6);
+        assert_eq!(&s24_trimmed[0..3], &encode_s24_le(1_000_000));
+        assert_eq!(&s24_trimmed[3..6], &encode_s24_le(-1_000_000));
+
+        // S32 stereo
+        let s32_spec = PcmSpec::new(48_000, 2, SampleFormat::S32);
+        let mut s32_bytes = vec![0u8; 40 * 8];
+        s32_bytes.extend_from_slice(&500_000_000i32.to_le_bytes());
+        s32_bytes.extend_from_slice(&(-500_000_000i32).to_le_bytes());
+        s32_bytes.extend(vec![0u8; 40 * 8]);
+        let s32_buf = PcmBuffer::from_bytes(s32_spec, s32_bytes);
+        let s32_trimmed = s32_buf.trim_silence_frames(-60.0, 1500);
+        assert_eq!(s32_trimmed.len(), 8);
+
+        // F32 stereo
+        let f32_spec = PcmSpec::new(48_000, 2, SampleFormat::F32);
+        let mut f32_bytes = Vec::new();
+        for _ in 0..30 {
+            f32_bytes.extend_from_slice(&0.0001f32.to_le_bytes());
+            f32_bytes.extend_from_slice(&(-0.0001f32).to_le_bytes());
+        }
+        f32_bytes.extend_from_slice(&0.25f32.to_le_bytes());
+        f32_bytes.extend_from_slice(&(-0.25f32).to_le_bytes());
+        for _ in 0..30 {
+            f32_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+            f32_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        let f32_buf = PcmBuffer::from_bytes(f32_spec, f32_bytes);
+        let f32_trimmed = f32_buf.trim_silence_frames(-60.0, 1500);
+        assert_eq!(f32_trimmed.len(), 8);
+        assert_eq!(
+            f32::from_le_bytes(f32_trimmed[0..4].try_into().unwrap()),
+            0.25
+        );
+    }
+
+    #[test]
+    fn negotiate_pcm_spec_respects_auto_f32_mapping_and_explicit_overrides() {
+        let mut cfg = Config::default();
+        let node = PipeWireNode {
+            id: 10,
+            serial: 100,
+            node_name: "Player".to_string(),
+            app_name: "Player".to_string(),
+            binary_name: "player".to_string(),
+            media_name: "Music".to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            state: NodeState::Running,
+            native_rate: Some(96_000),
+            native_channels: Some(2),
+            native_format: Some("F32P".to_string()),
+            channel_positions: vec!["FL".to_string(), "FR".to_string()],
+            channel_volumes: vec![1.0, 1.0],
+            mute: false,
+        };
+
+        // FLAC + auto + F32P -> S24 / 96 kHz / 2ch
+        cfg.audio.format = OutputFormat::Flac;
+        let flac_spec = negotiate_pcm_spec(&cfg, Some(&node), None);
+        assert_eq!(flac_spec.sample_rate, 96_000);
+        assert_eq!(flac_spec.channels, 2);
+        assert_eq!(flac_spec.format, SampleFormat::S24);
+
+        // WAV + auto + F32P -> F32 / 96 kHz / 2ch
+        cfg.audio.format = OutputFormat::Wav;
+        let wav_spec = negotiate_pcm_spec(&cfg, Some(&node), None);
+        assert_eq!(wav_spec.format, SampleFormat::F32);
+
+        // Explicit config values override auto
+        cfg.stream.sample_rate = AutoOr::Value(44_100);
+        cfg.stream.channels = AutoOr::Value(1);
+        cfg.stream.bit_depth = BitDepthConfig::Bits16;
+        let explicit_spec = negotiate_pcm_spec(&cfg, Some(&node), None);
+        assert_eq!(explicit_spec.sample_rate, 44_100);
+        assert_eq!(explicit_spec.channels, 1);
+        assert_eq!(explicit_spec.format, SampleFormat::S16);
+    }
+}

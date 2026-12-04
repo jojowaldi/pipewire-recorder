@@ -729,6 +729,7 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::PcmBuffer;
     use crate::mpris::TrackMetadata;
     use crate::tagger::encode_and_tag_audio;
 
@@ -741,6 +742,7 @@ mod tests {
             samples.push(val);
             samples.push(val);
         }
+        let pcm = PcmBuffer::from_i16_samples(44_100, 2, &samples);
         let mut cfg = Config::default();
         cfg.audio.add_replay_gain = false;
         let meta = TrackMetadata {
@@ -756,7 +758,7 @@ mod tests {
             length_us: 200_000,
             ..Default::default()
         };
-        encode_and_tag_audio(&samples, &meta, &cfg, path, None, None)
+        encode_and_tag_audio(pcm.as_bytes(), &pcm.spec, &meta, &cfg, path, None, None)
             .await
             .unwrap();
     }

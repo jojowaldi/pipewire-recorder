@@ -1,18 +1,62 @@
+use std::fmt;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use crate::audio::{BitExactStatus, PcmSpec, SampleFormat};
 use crate::config::VirtualSinkConfig;
 
 pub const RECORDER_ROLE_PROP: &str = "pipewire_recorder.role";
 pub const CAPTURE_SINK_ROLE: &str = "capture-sink";
 pub const LOOPBACK_PLAYBACK_ROLE: &str = "loopback-playback";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeState {
+    Running,
+    Idle,
+    Suspended,
+    Creating,
+    Error,
+    #[default]
+    Unknown,
+}
+
+impl NodeState {
+    pub fn from_pw_state(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "running" => Self::Running,
+            "idle" => Self::Idle,
+            "suspended" => Self::Suspended,
+            "creating" => Self::Creating,
+            "error" => Self::Error,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Idle => "idle",
+            Self::Suspended => "suspended",
+            Self::Creating => "creating",
+            Self::Error => "error",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for NodeState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipeWireNode {
@@ -23,8 +67,63 @@ pub struct PipeWireNode {
     pub binary_name: String,
     pub media_name: String,
     pub media_class: String,
+    pub state: NodeState,
+    pub native_rate: Option<u32>,
+    pub native_channels: Option<u16>,
+    pub native_format: Option<String>,
+    pub channel_positions: Vec<String>,
     pub channel_volumes: Vec<f64>,
     pub mute: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipeWireClockInfo {
+    pub rate: Option<u32>,
+    pub allowed_rates: Vec<u32>,
+    pub force_rate: Option<u32>,
+}
+
+impl PipeWireClockInfo {
+    pub fn effective_rate(&self) -> Option<u32> {
+        self.force_rate
+            .filter(|&r| r > 0)
+            .or_else(|| self.rate.filter(|&r| r > 0))
+    }
+
+    pub fn allows_rate(&self, target_rate: u32) -> bool {
+        if let Some(forced) = self.force_rate.filter(|&r| r > 0) {
+            return forced == target_rate;
+        }
+        if !self.allowed_rates.is_empty() {
+            return self.allowed_rates.contains(&target_rate);
+        }
+        self.rate == Some(target_rate)
+    }
+
+    pub fn display_summary(&self) -> String {
+        let rate = self
+            .rate
+            .map(|r| format!("{r} Hz"))
+            .unwrap_or_else(|| "unknown".to_string());
+        let allowed = if self.allowed_rates.is_empty() {
+            "none".to_string()
+        } else {
+            let parts: Vec<String> = self.allowed_rates.iter().map(u32::to_string).collect();
+            format!("[{}]", parts.join(", "))
+        };
+        let force = self
+            .force_rate
+            .filter(|&r| r > 0)
+            .map(|r| format!("{r} Hz"))
+            .unwrap_or_else(|| "none".to_string());
+        format!("rate={rate}, allowed={allowed}, force={force}")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PipeWireSnapshot {
+    pub nodes: Vec<PipeWireNode>,
+    pub clock: PipeWireClockInfo,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,6 +187,164 @@ impl PipeWireNode {
     pub fn display_volume(&self) -> String {
         format_volume(&self.channel_volumes, self.mute)
     }
+
+    pub fn display_format(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(rate) = self.native_rate {
+            if rate % 1000 == 0 {
+                parts.push(format!("{} kHz", rate / 1000));
+            } else {
+                parts.push(format!("{:.1} kHz", rate as f64 / 1000.0));
+            }
+        }
+        if let Some(ch) = self.native_channels {
+            parts.push(format!("{ch}ch"));
+        }
+        if let Some(ref fmt) = self.native_format {
+            parts.push(fmt.clone());
+        }
+        if parts.is_empty() {
+            "unknown".to_string()
+        } else {
+            parts.join(" / ")
+        }
+    }
+}
+
+/// Evaluate whether capturing `node` with `capture_spec` under PipeWire `clock` is bit-exact.
+/// Returns the status and an optional actionable remediation hint when not `Verified`.
+pub fn evaluate_bit_exact_status(
+    node: &PipeWireNode,
+    capture_spec: &PcmSpec,
+    clock: &PipeWireClockInfo,
+) -> (BitExactStatus, Option<String>) {
+    let Some(source_rate) = node.native_rate.filter(|&r| r > 0) else {
+        return (
+            BitExactStatus::Unverified,
+            Some(
+                "Source stream sample rate is not reported by PipeWire; bit-exactness cannot be verified."
+                    .to_string(),
+            ),
+        );
+    };
+
+    if capture_spec.sample_rate != source_rate {
+        return (
+            BitExactStatus::ClockResampled {
+                source_rate,
+                graph_rate: capture_spec.sample_rate,
+            },
+            Some(format!(
+                "Capture sample rate ({} Hz) differs from source rate ({source_rate} Hz). Set stream.sample_rate to \"auto\" or {source_rate}.",
+                capture_spec.sample_rate
+            )),
+        );
+    }
+
+    if let Some(forced) = clock.force_rate.filter(|&r| r > 0) {
+        if forced != source_rate {
+            return (
+                BitExactStatus::ClockResampled {
+                    source_rate,
+                    graph_rate: forced,
+                },
+                Some(format!(
+                    "PipeWire clock.force-rate is locked to {forced} Hz while source is {source_rate} Hz. Clear it with `pw-metadata -n settings 0 clock.force-rate 0` or add {source_rate} to default.clock.allowed-rates."
+                )),
+            );
+        }
+    } else if !clock.allowed_rates.is_empty() {
+        if !clock.allowed_rates.contains(&source_rate) && clock.rate != Some(source_rate) {
+            let graph_rate = clock.rate.unwrap_or(clock.allowed_rates[0]);
+            return (
+                BitExactStatus::ClockResampled {
+                    source_rate,
+                    graph_rate,
+                },
+                Some(format!(
+                    "Source rate ({source_rate} Hz) is not in PipeWire default.clock.allowed-rates ({:?}); graph resamples to {graph_rate} Hz. Add {source_rate} to default.clock.allowed-rates in PipeWire config (or enable stream.bit_exact.match_clock_rate).",
+                    clock.allowed_rates
+                )),
+            );
+        }
+    } else if let Some(graph_rate) = clock.rate.filter(|&r| r > 0) {
+        if graph_rate != source_rate {
+            return (
+                BitExactStatus::ClockResampled {
+                    source_rate,
+                    graph_rate,
+                },
+                Some(format!(
+                    "PipeWire graph clock is fixed at {graph_rate} Hz while source is {source_rate} Hz. Add {source_rate} to default.clock.allowed-rates in PipeWire config (or enable stream.bit_exact.match_clock_rate)."
+                )),
+            );
+        }
+    } else {
+        return (
+            BitExactStatus::Unverified,
+            Some(
+                "PipeWire graph clock rate is unavailable; bit-exactness cannot be verified."
+                    .to_string(),
+            ),
+        );
+    }
+
+    let Some(source_channels) = node.native_channels.filter(|&c| c > 0) else {
+        return (
+            BitExactStatus::Unverified,
+            Some(
+                "Source stream channel count is not reported by PipeWire; bit-exactness cannot be verified."
+                    .to_string(),
+            ),
+        );
+    };
+
+    if capture_spec.channels != source_channels {
+        return (
+            BitExactStatus::ChannelCountChanged {
+                source_channels,
+                capture_channels: capture_spec.channels,
+            },
+            Some(format!(
+                "Capture channel count ({}) differs from source ({source_channels}). Set stream.channels to \"auto\" or {source_channels}.",
+                capture_spec.channels
+            )),
+        );
+    }
+
+    let Some(ref raw_fmt) = node.native_format else {
+        return (
+            BitExactStatus::Unverified,
+            Some(
+                "Source stream sample format is not reported by PipeWire; bit-exactness cannot be verified."
+                    .to_string(),
+            ),
+        );
+    };
+
+    let Some(source_fmt) = SampleFormat::from_pw_dump_format(raw_fmt) else {
+        return (
+            BitExactStatus::Unverified,
+            Some(format!(
+                "Unrecognized PipeWire source format '{raw_fmt}'; bit-exactness cannot be verified."
+            )),
+        );
+    };
+
+    if capture_spec.format.effective_bits() < source_fmt.effective_bits() {
+        return (
+            BitExactStatus::BitDepthReduced {
+                source_format: raw_fmt.clone(),
+                capture_format: capture_spec.format,
+            },
+            Some(format!(
+                "Capture format ({}) reduces bit depth from source format ({raw_fmt}). Set stream.bit_depth to \"auto\" or a matching bit depth.",
+                capture_spec.format
+            )),
+        );
+    }
+
+    (BitExactStatus::Verified, None)
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,11 +352,22 @@ struct RawPwObject {
     id: u32,
     #[serde(rename = "type")]
     obj_type: Option<String>,
+    props: Option<serde_json::Value>,
+    metadata: Option<Vec<RawPwMetadataEntry>>,
     info: Option<RawPwInfo>,
 }
 
 #[derive(Debug, Deserialize)]
+struct RawPwMetadataEntry {
+    #[serde(default)]
+    subject: u32,
+    key: Option<String>,
+    value: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawPwInfo {
+    state: Option<String>,
     props: Option<serde_json::Value>,
     params: Option<RawPwParams>,
 }
@@ -108,6 +376,8 @@ struct RawPwInfo {
 struct RawPwParams {
     #[serde(rename = "Props")]
     props: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "Format")]
+    format: Option<Vec<serde_json::Value>>,
 }
 
 fn json_str(map: &serde_json::Value, key: &str) -> String {
@@ -117,22 +387,192 @@ fn json_str(map: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
-fn json_u32(map: &serde_json::Value, key: &str) -> Option<u32> {
-    let val = map.get(key)?;
+fn json_nonempty_str(map: &serde_json::Value, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn value_as_u32(val: &serde_json::Value) -> Option<u32> {
     if let Some(n) = val.as_u64() {
         u32::try_from(n).ok()
     } else if let Some(s) = val.as_str() {
-        s.parse::<u32>().ok()
+        s.trim().parse::<u32>().ok()
     } else {
         None
     }
 }
 
-fn extract_volume_and_mute(params: Option<RawPwParams>) -> (Vec<f64>, bool) {
+fn json_u32(map: &serde_json::Value, key: &str) -> Option<u32> {
+    value_as_u32(map.get(key)?)
+}
+
+fn json_u16(map: &serde_json::Value, key: &str) -> Option<u16> {
+    json_u32(map, key).and_then(|n| u16::try_from(n).ok())
+}
+
+fn parse_node_rate_value(val: &serde_json::Value) -> Option<u32> {
+    if let Some(n) = val.as_u64() {
+        return u32::try_from(n).ok().filter(|&r| r > 0);
+    }
+    let s = val.as_str()?.trim();
+    if let Some((num_s, denom_s)) = s.split_once('/') {
+        let num: u32 = num_s.trim().parse().ok()?;
+        let denom: u32 = denom_s.trim().parse().ok()?;
+        if num == 0 || denom == 0 {
+            return None;
+        }
+        return Some(denom / num).filter(|&r| r > 0);
+    }
+    s.parse::<u32>().ok().filter(|&r| r > 0)
+}
+
+fn parse_rate_list(val: &serde_json::Value) -> Vec<u32> {
+    if let Some(arr) = val.as_array() {
+        return arr
+            .iter()
+            .filter_map(value_as_u32)
+            .filter(|&r| r > 0)
+            .collect();
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(parsed) = serde_json::from_str::<Vec<u32>>(s) {
+            return parsed.into_iter().filter(|&r| r > 0).collect();
+        }
+        return s
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|tok| tok.trim().parse::<u32>().ok())
+            .filter(|&r| r > 0)
+            .collect();
+    }
+    Vec::new()
+}
+
+fn parse_position_list(val: &serde_json::Value) -> Vec<String> {
+    if let Some(arr) = val.as_array() {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(s) {
+            return parsed
+                .into_iter()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+        }
+        return s
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|tok| tok.trim().trim_matches('"').trim_matches('\''))
+            .filter(|tok| !tok.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    Vec::new()
+}
+
+struct ExtractedAudioFormat {
+    rate: Option<u32>,
+    channels: Option<u16>,
+    format: Option<String>,
+    positions: Vec<String>,
+}
+
+fn extract_audio_format(
+    params: Option<&RawPwParams>,
+    props: &serde_json::Value,
+) -> ExtractedAudioFormat {
+    let mut rate: Option<u32> = None;
+    let mut channels: Option<u16> = None;
+    let mut format: Option<String> = None;
+    let mut positions: Vec<String> = Vec::new();
+
+    if let Some(entries) = params.and_then(|p| p.format.as_deref()) {
+        for entry in entries {
+            if let Some(mt) = entry.get("mediaType").and_then(|v| v.as_str())
+                && !mt.eq_ignore_ascii_case("audio")
+            {
+                continue;
+            }
+            if let Some(ms) = entry.get("mediaSubtype").and_then(|v| v.as_str())
+                && !ms.eq_ignore_ascii_case("raw")
+            {
+                continue;
+            }
+            if rate.is_none()
+                && let Some(r) = json_u32(entry, "rate").filter(|&r| r > 0)
+            {
+                rate = Some(r);
+            }
+            if channels.is_none()
+                && let Some(c) = json_u16(entry, "channels").filter(|&c| c > 0)
+            {
+                channels = Some(c);
+            }
+            if let Some(f) = json_nonempty_str(entry, "format") {
+                match &format {
+                    None => format = Some(f),
+                    Some(existing)
+                        if existing.eq_ignore_ascii_case("F32P")
+                            && !f.eq_ignore_ascii_case("F32P") =>
+                    {
+                        // Prefer non-planar-DSP format when PipeWire reports both stream and graph formats
+                        format = Some(f);
+                    }
+                    _ => {}
+                }
+            }
+            if positions.is_empty()
+                && let Some(pos_val) = entry.get("position")
+            {
+                positions = parse_position_list(pos_val);
+            }
+        }
+    }
+
+    if rate.is_none() {
+        rate = json_u32(props, "audio.rate")
+            .filter(|&r| r > 0)
+            .or_else(|| props.get("node.rate").and_then(parse_node_rate_value));
+    }
+    if channels.is_none() {
+        channels = json_u16(props, "audio.channels").filter(|&c| c > 0);
+    }
+    if format.is_none() {
+        format = json_nonempty_str(props, "audio.format");
+    }
+    if positions.is_empty()
+        && let Some(pos_val) = props.get("audio.position")
+    {
+        positions = parse_position_list(pos_val);
+    }
+
+    ExtractedAudioFormat {
+        rate,
+        channels,
+        format,
+        positions,
+    }
+}
+
+fn extract_volume_and_mute(params: Option<&RawPwParams>) -> (Vec<f64>, bool) {
     let mut channel_volumes = Vec::new();
     let mut mute = false;
 
-    if let Some(entries) = params.and_then(|p| p.props) {
+    if let Some(entries) = params.and_then(|p| p.props.as_deref()) {
         for entry in entries {
             if let Some(m) = entry.get("mute").and_then(|v| v.as_bool()) {
                 mute = m;
@@ -149,10 +589,80 @@ fn extract_volume_and_mute(params: Option<RawPwParams>) -> (Vec<f64>, bool) {
     (channel_volumes, mute)
 }
 
-pub fn parse_pw_dump_output(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
-    let objects: Vec<RawPwObject> =
-        serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
+fn parse_clock_from_objects(objects: &[RawPwObject]) -> PipeWireClockInfo {
+    let mut clock = PipeWireClockInfo::default();
+    let mut fallback_rate: Option<u32> = None;
+    let mut fallback_allowed: Vec<u32> = Vec::new();
 
+    for obj in objects {
+        match obj.obj_type.as_deref() {
+            Some("PipeWire:Interface:Metadata") => {
+                let name_top = obj
+                    .props
+                    .as_ref()
+                    .and_then(|p| p.get("metadata.name"))
+                    .and_then(|v| v.as_str());
+                let name_info = obj
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.props.as_ref())
+                    .and_then(|p| p.get("metadata.name"))
+                    .and_then(|v| v.as_str());
+                if name_top != Some("settings") && name_info != Some("settings") {
+                    continue;
+                }
+                if let Some(ref entries) = obj.metadata {
+                    for entry in entries {
+                        if entry.subject != 0 {
+                            continue;
+                        }
+                        let Some(ref key) = entry.key else { continue };
+                        let Some(ref val) = entry.value else { continue };
+                        match key.as_str() {
+                            "clock.rate" => {
+                                clock.rate = value_as_u32(val).filter(|&r| r > 0);
+                            }
+                            "clock.force-rate" => {
+                                clock.force_rate = value_as_u32(val).filter(|&r| r > 0);
+                            }
+                            "clock.allowed-rates" => {
+                                let rates = parse_rate_list(val);
+                                if !rates.is_empty() {
+                                    clock.allowed_rates = rates;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Some("PipeWire:Interface:Core") => {
+                if let Some(props) = obj.info.as_ref().and_then(|i| i.props.as_ref()) {
+                    if fallback_rate.is_none() {
+                        fallback_rate = json_u32(props, "default.clock.rate").filter(|&r| r > 0);
+                    }
+                    if fallback_allowed.is_empty()
+                        && let Some(val) = props.get("default.clock.allowed-rates")
+                    {
+                        fallback_allowed = parse_rate_list(val);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if clock.rate.is_none() {
+        clock.rate = fallback_rate;
+    }
+    if clock.allowed_rates.is_empty() {
+        clock.allowed_rates = fallback_allowed;
+    }
+
+    clock
+}
+
+fn parse_nodes_from_objects(objects: &[RawPwObject]) -> Vec<PipeWireNode> {
     let mut nodes = Vec::new();
     for obj in objects {
         if let Some(ref ty) = obj.obj_type
@@ -160,11 +670,13 @@ pub fn parse_pw_dump_output(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
         {
             continue;
         }
-        let Some(info) = obj.info else { continue };
-        let Some(props) = info.props else { continue };
+        let Some(ref info) = obj.info else { continue };
+        let Some(ref props) = info.props else {
+            continue;
+        };
 
-        let media_class = json_str(&props, "media.class");
-        let role = json_str(&props, RECORDER_ROLE_PROP);
+        let media_class = json_str(props, "media.class");
+        let role = json_str(props, RECORDER_ROLE_PROP);
         let is_supported = match media_class.as_str() {
             // Never treat our own virtual-sink loopback playback stream as a recordable app stream
             "Stream/Output/Audio" => role != LOOPBACK_PLAYBACK_ROLE,
@@ -177,12 +689,12 @@ pub fn parse_pw_dump_output(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
             continue;
         }
 
-        let serial = json_u32(&props, "object.serial").unwrap_or(obj.id);
-        let node_name = json_str(&props, "node.name");
-        let mut app_name = json_str(&props, "application.name");
+        let serial = json_u32(props, "object.serial").unwrap_or(obj.id);
+        let node_name = json_str(props, "node.name");
+        let mut app_name = json_str(props, "application.name");
         if app_name.trim().is_empty() && media_class != "Stream/Output/Audio" {
-            let desc = json_str(&props, "node.description");
-            let nick = json_str(&props, "node.nick");
+            let desc = json_str(props, "node.description");
+            let nick = json_str(props, "node.nick");
             app_name = if !desc.trim().is_empty() {
                 desc
             } else if !nick.trim().is_empty() {
@@ -191,9 +703,15 @@ pub fn parse_pw_dump_output(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
                 node_name.clone()
             };
         }
-        let binary_name = json_str(&props, "application.process.binary");
-        let media_name = json_str(&props, "media.name");
-        let (channel_volumes, mute) = extract_volume_and_mute(info.params);
+        let binary_name = json_str(props, "application.process.binary");
+        let media_name = json_str(props, "media.name");
+        let state = info
+            .state
+            .as_deref()
+            .map(NodeState::from_pw_state)
+            .unwrap_or(NodeState::Unknown);
+        let extracted = extract_audio_format(info.params.as_ref(), props);
+        let (channel_volumes, mute) = extract_volume_and_mute(info.params.as_ref());
 
         nodes.push(PipeWireNode {
             id: obj.id,
@@ -203,12 +721,38 @@ pub fn parse_pw_dump_output(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
             binary_name,
             media_name,
             media_class,
+            state,
+            native_rate: extracted.rate,
+            native_channels: extracted.channels,
+            native_format: extracted.format,
+            channel_positions: extracted.positions,
             channel_volumes,
             mute,
         });
     }
+    nodes
+}
 
-    Ok(nodes)
+pub fn parse_pw_dump_output(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
+    let objects: Vec<RawPwObject> =
+        serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
+    Ok(parse_nodes_from_objects(&objects))
+}
+
+#[allow(dead_code)]
+pub fn parse_pw_dump_clock_info(json_str_raw: &str) -> Result<PipeWireClockInfo> {
+    let objects: Vec<RawPwObject> =
+        serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
+    Ok(parse_clock_from_objects(&objects))
+}
+
+pub fn parse_pw_dump_snapshot(json_str_raw: &str) -> Result<PipeWireSnapshot> {
+    let objects: Vec<RawPwObject> =
+        serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
+    Ok(PipeWireSnapshot {
+        nodes: parse_nodes_from_objects(&objects),
+        clock: parse_clock_from_objects(&objects),
+    })
 }
 
 pub fn parse_pw_dump_sinks(json_str_raw: &str) -> Result<Vec<PipeWireSink>> {
@@ -234,7 +778,7 @@ pub fn parse_pw_dump_sinks(json_str_raw: &str) -> Result<Vec<PipeWireSink>> {
         let description = json_str(&props, "node.description");
         let role = json_str(&props, RECORDER_ROLE_PROP);
         let recorder_role = if role.is_empty() { None } else { Some(role) };
-        let (channel_volumes, mute) = extract_volume_and_mute(info.params);
+        let (channel_volumes, mute) = extract_volume_and_mute(info.params.as_ref());
 
         sinks.push(PipeWireSink {
             id: obj.id,
@@ -277,7 +821,13 @@ pub fn parse_pw_dump_loopback_playbacks(json_str_raw: &str) -> Result<Vec<PipeWi
         let app_name = json_str(&props, "application.name");
         let binary_name = json_str(&props, "application.process.binary");
         let media_name = json_str(&props, "media.name");
-        let (channel_volumes, mute) = extract_volume_and_mute(info.params);
+        let state = info
+            .state
+            .as_deref()
+            .map(NodeState::from_pw_state)
+            .unwrap_or(NodeState::Unknown);
+        let extracted = extract_audio_format(info.params.as_ref(), &props);
+        let (channel_volumes, mute) = extract_volume_and_mute(info.params.as_ref());
 
         nodes.push(PipeWireNode {
             id: obj.id,
@@ -287,6 +837,11 @@ pub fn parse_pw_dump_loopback_playbacks(json_str_raw: &str) -> Result<Vec<PipeWi
             binary_name,
             media_name,
             media_class,
+            state,
+            native_rate: extracted.rate,
+            native_channels: extracted.channels,
+            native_format: extracted.format,
+            channel_positions: extracted.positions,
             channel_volumes,
             mute,
         });
@@ -366,6 +921,38 @@ pub async fn list_audio_output_streams() -> Result<Vec<PipeWireNode>> {
     parse_pw_dump_output(&stdout)
 }
 
+pub async fn query_pipewire_snapshot() -> Result<PipeWireSnapshot> {
+    let stdout = run_pw_dump().await?;
+    parse_pw_dump_snapshot(&stdout)
+}
+
+pub async fn set_clock_force_rate(rate: u32) -> Result<()> {
+    let rate_str = rate.to_string();
+    let out = Command::new("pw-metadata")
+        .args(["-n", "settings", "0", "clock.force-rate", &rate_str])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("failed to execute pw-metadata to set clock.force-rate")?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!(
+            "pw-metadata failed setting clock.force-rate to {}: {}",
+            rate,
+            stderr.trim()
+        );
+    }
+
+    debug!(rate, "Updated PipeWire clock.force-rate via pw-metadata");
+    Ok(())
+}
+
+pub async fn clear_clock_force_rate() -> Result<()> {
+    set_clock_force_rate(0).await
+}
+
 pub async fn list_audio_sinks() -> Result<Vec<PipeWireSink>> {
     let stdout = run_pw_dump().await?;
     parse_pw_dump_sinks(&stdout)
@@ -394,6 +981,7 @@ pub async fn wait_for_virtual_sink(sink_name: &str, timeout: Duration) -> Option
     }
 }
 
+#[allow(dead_code)]
 pub async fn find_target_node(target: &str) -> Result<Option<PipeWireNode>> {
     let nodes = list_audio_output_streams().await?;
     Ok(find_matching_node(&nodes, target))
@@ -470,7 +1058,7 @@ pub async fn clear_stream_route(node_id: u32) -> Result<()> {
 
 pub fn build_loopback_props(
     cfg: &VirtualSinkConfig,
-    _sample_rate: u32,
+    sample_rate: u32,
     channels: u16,
 ) -> (String, String) {
     let mut capture_map = serde_json::Map::new();
@@ -484,6 +1072,8 @@ pub fn build_loopback_props(
     capture_map.insert("priority.session".into(), serde_json::json!(0));
     capture_map.insert("priority.driver".into(), serde_json::json!(0));
     capture_map.insert("monitor.channel-volumes".into(), serde_json::json!(false));
+    capture_map.insert("audio.rate".into(), serde_json::json!(sample_rate));
+    capture_map.insert("audio.channels".into(), serde_json::json!(channels));
     capture_map.insert(
         RECORDER_ROLE_PROP.into(),
         serde_json::json!(CAPTURE_SINK_ROLE),
@@ -517,6 +1107,8 @@ pub fn build_loopback_props(
         serde_json::json!(cfg.playback_name),
     );
     playback_map.insert("node.passive".into(), serde_json::json!(true));
+    playback_map.insert("audio.rate".into(), serde_json::json!(sample_rate));
+    playback_map.insert("audio.channels".into(), serde_json::json!(channels));
     playback_map.insert(
         RECORDER_ROLE_PROP.into(),
         serde_json::json!(LOOPBACK_PLAYBACK_ROLE),
@@ -536,6 +1128,8 @@ pub fn build_loopback_props(
 
 pub struct PwLoopbackProcess {
     pub sink_name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
     child: Child,
     stderr_task: tokio::task::JoinHandle<()>,
 }
@@ -581,6 +1175,8 @@ impl PwLoopbackProcess {
 
         Ok(Self {
             sink_name: cfg.sink_name.clone(),
+            sample_rate,
+            channels,
             child,
             stderr_task,
         })
@@ -645,47 +1241,78 @@ pub async fn enforce_node_unity_volume(node: &PipeWireNode) -> Result<()> {
 
 #[derive(Debug)]
 pub enum PwStreamEvent {
-    Samples(Vec<i16>),
+    Bytes(Vec<u8>),
     Ended(Option<String>),
 }
 
 pub struct PwRecorderProcess {
     pub target_serial: u32,
     pub node_id: u32,
+    pub spec: PcmSpec,
     child: Child,
     reader_task: tokio::task::JoinHandle<()>,
     stderr_task: tokio::task::JoinHandle<()>,
 }
 
-fn build_pw_record_args(node: &PipeWireNode, sample_rate: u32, channels: u16) -> Vec<String> {
-    let mut args = vec![
+fn build_pw_record_props(node: &PipeWireNode) -> String {
+    let mut props = serde_json::Map::new();
+    props.insert("dither.method".into(), serde_json::json!("none"));
+    props.insert("channelmix.upmix".into(), serde_json::json!(false));
+    props.insert("channelmix.normalize".into(), serde_json::json!(false));
+    props.insert("stream.dont-remix".into(), serde_json::json!(true));
+    if node.media_class == "Audio/Sink" {
+        props.insert("stream.capture.sink".into(), serde_json::json!(true));
+    }
+    serde_json::Value::Object(props).to_string()
+}
+
+pub fn build_pw_record_args(node: &PipeWireNode, spec: &PcmSpec) -> Vec<String> {
+    vec![
         "--raw".to_string(),
         "--target".to_string(),
         node.serial.to_string(),
         "--format".to_string(),
-        "s16".to_string(),
+        spec.format.pw_record_format().to_string(),
         "--rate".to_string(),
-        sample_rate.to_string(),
+        spec.sample_rate.max(1).to_string(),
         "--channels".to_string(),
-        channels.to_string(),
+        spec.channels.max(1).to_string(),
         "--volume".to_string(),
         "1.0".to_string(),
-    ];
-    if node.media_class == "Audio/Sink" {
-        args.push("-P".to_string());
-        args.push(r#"{"stream.capture.sink":true}"#.to_string());
+        "-P".to_string(),
+        build_pw_record_props(node),
+        "-".to_string(),
+    ]
+}
+
+fn align_pcm_chunk(
+    pending: &mut Vec<u8>,
+    incoming: &[u8],
+    bytes_per_frame: usize,
+) -> Option<Vec<u8>> {
+    let frame = bytes_per_frame.max(1);
+    let total = pending.len() + incoming.len();
+    let aligned_len = total - (total % frame);
+    if aligned_len == 0 {
+        pending.extend_from_slice(incoming);
+        return None;
     }
-    args.push("-".to_string());
-    args
+
+    let mut out = Vec::with_capacity(aligned_len);
+    out.extend_from_slice(pending);
+    let from_incoming = aligned_len - pending.len();
+    out.extend_from_slice(&incoming[..from_incoming]);
+    pending.clear();
+    pending.extend_from_slice(&incoming[from_incoming..]);
+    Some(out)
 }
 
 impl PwRecorderProcess {
     pub async fn spawn(
         node: &PipeWireNode,
-        sample_rate: u32,
-        channels: u16,
+        spec: PcmSpec,
     ) -> Result<(Self, mpsc::Receiver<PwStreamEvent>)> {
-        let args = build_pw_record_args(node, sample_rate, channels);
+        let args = build_pw_record_args(node, &spec);
 
         let mut child = Command::new("pw-record")
             .args(&args)
@@ -715,14 +1342,14 @@ impl PwRecorderProcess {
             }
         });
 
-        // Read in chunks aligned to frame boundaries (~100ms chunks for 44100Hz stereo: 17640 bytes)
-        let bytes_per_frame = (channels as usize) * 2;
-        let chunk_bytes = ((sample_rate as usize / 10) * bytes_per_frame).max(4096);
-        let chunk_bytes = chunk_bytes - (chunk_bytes % bytes_per_frame);
+        // Read in chunks aligned to frame boundaries (~100ms chunks)
+        let bytes_per_frame = spec.bytes_per_frame().max(1);
+        let chunk_bytes = ((spec.sample_rate as usize / 10) * bytes_per_frame).max(4096);
+        let chunk_bytes = (chunk_bytes / bytes_per_frame).max(1) * bytes_per_frame;
 
         let reader_task = tokio::spawn(async move {
             let mut buf = vec![0u8; chunk_bytes];
-            let mut leftover: Option<u8> = None;
+            let mut pending: Vec<u8> = Vec::with_capacity(bytes_per_frame);
             loop {
                 match stdout.read(&mut buf).await {
                     Ok(0) => {
@@ -730,25 +1357,9 @@ impl PwRecorderProcess {
                         break;
                     }
                     Ok(n) => {
-                        let mut samples = Vec::with_capacity(n.div_ceil(2));
-                        let mut start = 0usize;
-
-                        if let Some(prev) = leftover.take() {
-                            samples.push(i16::from_le_bytes([prev, buf[0]]));
-                            start = 1;
-                        }
-
-                        let remaining = &buf[start..n];
-                        let (pairs, rem) = remaining.as_chunks::<2>();
-                        for pair in pairs {
-                            samples.push(i16::from_le_bytes(*pair));
-                        }
-                        if let Some(&b) = rem.first() {
-                            leftover = Some(b);
-                        }
-
-                        if !samples.is_empty()
-                            && tx.send(PwStreamEvent::Samples(samples)).await.is_err()
+                        if let Some(chunk) =
+                            align_pcm_chunk(&mut pending, &buf[..n], bytes_per_frame)
+                            && tx.send(PwStreamEvent::Bytes(chunk)).await.is_err()
                         {
                             break;
                         }
@@ -766,6 +1377,7 @@ impl PwRecorderProcess {
             Self {
                 target_serial: node.serial,
                 node_id: node.id,
+                spec,
                 child,
                 reader_task,
                 stderr_task,
@@ -976,6 +1588,11 @@ mod tests {
                 binary_name: String::new(),
                 media_name: String::new(),
                 media_class: "Audio/Sink".to_string(),
+                state: NodeState::Running,
+                native_rate: None,
+                native_channels: None,
+                native_format: None,
+                channel_positions: vec![],
                 channel_volumes: vec![],
                 mute: false,
             },
@@ -987,6 +1604,11 @@ mod tests {
                 binary_name: "studio".to_string(),
                 media_name: String::new(),
                 media_class: "Stream/Output/Audio".to_string(),
+                state: NodeState::Running,
+                native_rate: None,
+                native_channels: None,
+                native_format: None,
+                channel_positions: vec![],
                 channel_volumes: vec![],
                 mute: false,
             },
@@ -998,22 +1620,42 @@ mod tests {
     }
 
     #[test]
-    fn pw_record_args_enable_sink_monitor_capture_only_for_sinks() {
+    fn pw_record_args_include_anti_dsp_props_and_sink_flag_only_for_sinks() {
         let nodes = parse_pw_dump_output(SAMPLE_PW_DUMP).unwrap();
         let sink = nodes.iter().find(|n| n.id == 42).unwrap();
         let stream = nodes.iter().find(|n| n.id == 77).unwrap();
         let mic = nodes.iter().find(|n| n.id == 130).unwrap();
 
-        let sink_args = build_pw_record_args(sink, 48000, 2);
-        assert!(sink_args.contains(&"-P".to_string()));
-        assert!(sink_args.contains(&r#"{"stream.capture.sink":true}"#.to_string()));
+        let extract_props = |args: &[String]| -> serde_json::Value {
+            let idx = args.iter().position(|a| a == "-P").expect("-P flag");
+            serde_json::from_str(&args[idx + 1]).expect("valid JSON props")
+        };
+
+        let spec24 = PcmSpec::new(96_000, 2, SampleFormat::S24);
+        let sink_args = build_pw_record_args(sink, &spec24);
+        assert!(sink_args.windows(2).any(|w| w == ["--format", "s24"]));
+        assert!(sink_args.windows(2).any(|w| w == ["--rate", "96000"]));
         assert_eq!(sink_args.last().map(String::as_str), Some("-"));
+        let sink_props = extract_props(&sink_args);
+        assert_eq!(sink_props["dither.method"], "none");
+        assert_eq!(sink_props["channelmix.upmix"], false);
+        assert_eq!(sink_props["channelmix.normalize"], false);
+        assert_eq!(sink_props["stream.dont-remix"], true);
+        assert_eq!(sink_props["stream.capture.sink"], true);
 
-        let stream_args = build_pw_record_args(stream, 48000, 2);
-        assert!(!stream_args.contains(&"-P".to_string()));
+        let spec16 = PcmSpec::new(48_000, 2, SampleFormat::S16);
+        let stream_args = build_pw_record_args(stream, &spec16);
+        let stream_props = extract_props(&stream_args);
+        assert_eq!(stream_props["dither.method"], "none");
+        assert_eq!(stream_props["channelmix.upmix"], false);
+        assert_eq!(stream_props["channelmix.normalize"], false);
+        assert_eq!(stream_props["stream.dont-remix"], true);
+        assert!(stream_props.get("stream.capture.sink").is_none());
 
-        let mic_args = build_pw_record_args(mic, 48000, 2);
-        assert!(!mic_args.contains(&"-P".to_string()));
+        let mic_args = build_pw_record_args(mic, &spec16);
+        let mic_props = extract_props(&mic_args);
+        assert_eq!(mic_props["dither.method"], "none");
+        assert!(mic_props.get("stream.capture.sink").is_none());
     }
 
     #[test]
@@ -1045,7 +1687,7 @@ mod tests {
             ..Default::default()
         };
 
-        let (cap_raw, play_raw) = build_loopback_props(&cfg, 44100, 2);
+        let (cap_raw, play_raw) = build_loopback_props(&cfg, 96_000, 2);
         let cap: serde_json::Value = serde_json::from_str(&cap_raw).unwrap();
         let play: serde_json::Value = serde_json::from_str(&play_raw).unwrap();
 
@@ -1054,13 +1696,231 @@ mod tests {
         assert_eq!(cap["priority.session"], 0);
         assert_eq!(cap["priority.driver"], 0);
         assert_eq!(cap["monitor.channel-volumes"], false);
+        assert_eq!(cap["audio.rate"], 96_000);
+        assert_eq!(cap["audio.channels"], 2);
         assert_eq!(cap[RECORDER_ROLE_PROP], CAPTURE_SINK_ROLE);
         assert_eq!(cap["audio.position"], serde_json::json!(["FL", "FR"]));
 
         assert_eq!(play["media.class"], "Stream/Output/Audio");
         assert_eq!(play["node.name"], "pipewire_recorder_capture.playback");
         assert_eq!(play["node.passive"], true);
+        assert_eq!(play["audio.rate"], 96_000);
+        assert_eq!(play["audio.channels"], 2);
         assert_eq!(play[RECORDER_ROLE_PROP], LOOPBACK_PLAYBACK_ROLE);
         assert_eq!(play["target.object"], "easyeffects_sink");
+    }
+
+    #[test]
+    fn parses_node_state_format_props_and_settings_clock_metadata() {
+        let fixture = r#"[
+          {
+            "id": 0,
+            "type": "PipeWire:Interface:Core",
+            "info": {
+              "props": {
+                "default.clock.rate": 48000,
+                "default.clock.allowed-rates": "[ 44100, 48000 ]"
+              }
+            }
+          },
+          {
+            "id": 41,
+            "type": "PipeWire:Interface:Metadata",
+            "props": {
+              "metadata.name": "settings"
+            },
+            "metadata": [
+              { "subject": 0, "key": "clock.rate", "type": "", "value": 48000 },
+              { "subject": 0, "key": "clock.allowed-rates", "type": "", "value": "[ 44100, 48000, 96000 ]" },
+              { "subject": 0, "key": "clock.force-rate", "type": "", "value": 0 }
+            ]
+          },
+          {
+            "id": 200,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "object.serial": 500,
+                "application.name": "Strawberry",
+                "application.process.binary": "strawberry",
+                "node.name": "Strawberry",
+                "node.rate": "1/96000"
+              },
+              "params": {
+                "Format": [
+                  {
+                    "mediaType": "audio",
+                    "mediaSubtype": "raw",
+                    "format": "S24LE",
+                    "rate": 96000,
+                    "channels": 2,
+                    "position": ["FL", "FR"]
+                  }
+                ],
+                "Props": [
+                  { "mute": false, "channelVolumes": [1.0, 1.0] }
+                ]
+              }
+            }
+          },
+          {
+            "id": 201,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "suspended",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "object.serial": 501,
+                "application.name": "MPV",
+                "node.name": "mpv",
+                "node.rate": "1/44100",
+                "audio.channels": 6,
+                "audio.format": "S16LE"
+              }
+            }
+          }
+        ]"#;
+
+        let snap = parse_pw_dump_snapshot(fixture).unwrap();
+        assert_eq!(snap.clock.rate, Some(48_000));
+        assert_eq!(snap.clock.allowed_rates, vec![44_100, 48_000, 96_000]);
+        assert_eq!(snap.clock.force_rate, None);
+
+        let strawberry = snap.nodes.iter().find(|n| n.id == 200).unwrap();
+        assert_eq!(strawberry.state, NodeState::Running);
+        assert_eq!(strawberry.native_rate, Some(96_000));
+        assert_eq!(strawberry.native_channels, Some(2));
+        assert_eq!(strawberry.native_format.as_deref(), Some("S24LE"));
+        assert_eq!(strawberry.channel_positions, vec!["FL", "FR"]);
+
+        let mpv = snap.nodes.iter().find(|n| n.id == 201).unwrap();
+        assert_eq!(mpv.state, NodeState::Suspended);
+        assert_eq!(mpv.native_rate, Some(44_100));
+        assert_eq!(mpv.native_channels, Some(6));
+        assert_eq!(mpv.native_format.as_deref(), Some("S16LE"));
+    }
+
+    #[test]
+    fn evaluate_bit_exact_status_covers_all_variants() {
+        let mut node = PipeWireNode {
+            id: 1,
+            serial: 10,
+            node_name: "Player".to_string(),
+            app_name: "Player".to_string(),
+            binary_name: "player".to_string(),
+            media_name: "Music".to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            state: NodeState::Running,
+            native_rate: Some(96_000),
+            native_channels: Some(2),
+            native_format: Some("S24LE".to_string()),
+            channel_positions: vec!["FL".to_string(), "FR".to_string()],
+            channel_volumes: vec![1.0, 1.0],
+            mute: false,
+        };
+        let clock_ok = PipeWireClockInfo {
+            rate: Some(48_000),
+            allowed_rates: vec![44_100, 48_000, 96_000],
+            force_rate: None,
+        };
+        let spec_ok = PcmSpec::new(96_000, 2, SampleFormat::S24);
+
+        // Verified
+        let (st, detail) = evaluate_bit_exact_status(&node, &spec_ok, &clock_ok);
+        assert_eq!(st, BitExactStatus::Verified);
+        assert!(detail.is_none());
+
+        // Verified when F32P source captured as S24 (FLAC lossless mantissa preservation)
+        node.native_format = Some("F32P".to_string());
+        let (st, _) = evaluate_bit_exact_status(&node, &spec_ok, &clock_ok);
+        assert_eq!(st, BitExactStatus::Verified);
+        node.native_format = Some("S24LE".to_string());
+
+        // ClockResampled (forced clock mismatch)
+        let clock_forced = PipeWireClockInfo {
+            rate: Some(48_000),
+            allowed_rates: vec![44_100, 48_000, 96_000],
+            force_rate: Some(48_000),
+        };
+        let (st, detail) = evaluate_bit_exact_status(&node, &spec_ok, &clock_forced);
+        assert_eq!(
+            st,
+            BitExactStatus::ClockResampled {
+                source_rate: 96_000,
+                graph_rate: 48_000,
+            }
+        );
+        assert!(detail.unwrap().contains("clock.force-rate"));
+
+        // ClockResampled (source rate not in allowed_rates)
+        let clock_limited = PipeWireClockInfo {
+            rate: Some(48_000),
+            allowed_rates: vec![48_000],
+            force_rate: None,
+        };
+        let (st, detail) = evaluate_bit_exact_status(&node, &spec_ok, &clock_limited);
+        assert_eq!(
+            st,
+            BitExactStatus::ClockResampled {
+                source_rate: 96_000,
+                graph_rate: 48_000,
+            }
+        );
+        assert!(detail.unwrap().contains("default.clock.allowed-rates"));
+
+        // BitDepthReduced (S24LE captured as S16)
+        let spec_s16 = PcmSpec::new(96_000, 2, SampleFormat::S16);
+        let (st, detail) = evaluate_bit_exact_status(&node, &spec_s16, &clock_ok);
+        assert_eq!(
+            st,
+            BitExactStatus::BitDepthReduced {
+                source_format: "S24LE".to_string(),
+                capture_format: SampleFormat::S16,
+            }
+        );
+        assert!(detail.is_some());
+
+        // ChannelCountChanged (6ch captured as 2ch)
+        node.native_channels = Some(6);
+        let (st, detail) = evaluate_bit_exact_status(&node, &spec_ok, &clock_ok);
+        assert_eq!(
+            st,
+            BitExactStatus::ChannelCountChanged {
+                source_channels: 6,
+                capture_channels: 2,
+            }
+        );
+        assert!(detail.is_some());
+
+        // Unverified (missing native_rate)
+        node.native_rate = None;
+        let (st, detail) = evaluate_bit_exact_status(&node, &spec_ok, &clock_ok);
+        assert_eq!(st, BitExactStatus::Unverified);
+        assert!(detail.is_some());
+    }
+
+    #[test]
+    fn align_pcm_chunk_preserves_frame_boundaries_across_arbitrary_splits() {
+        // S24 stereo = 6 bytes per frame
+        let bytes_per_frame = 6;
+        let original: Vec<u8> = (0u8..24).collect(); // 4 complete frames
+        let mut pending = Vec::new();
+        let mut reassembled = Vec::new();
+
+        for chunk in [
+            &original[0..5],
+            &original[5..7],
+            &original[7..14],
+            &original[14..24],
+        ] {
+            if let Some(aligned) = align_pcm_chunk(&mut pending, chunk, bytes_per_frame) {
+                assert_eq!(aligned.len() % bytes_per_frame, 0);
+                reassembled.extend_from_slice(&aligned);
+            }
+        }
+        assert!(pending.is_empty());
+        assert_eq!(reassembled, original);
     }
 }

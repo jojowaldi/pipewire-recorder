@@ -1,3 +1,4 @@
+mod audio;
 mod config;
 mod enrich_cmd;
 mod enrichment;
@@ -15,12 +16,14 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::audio::negotiate_pcm_spec;
 use crate::config::{Config, ConfigFormat, OutputFormat, normalize_language, pick_language};
 use crate::index::RecordedIndex;
 use crate::mpris::{find_active_player_bus, list_mpris_players, query_player_snapshot};
 use crate::pipewire::{
-    CAPTURE_SINK_ROLE, find_matching_node, find_sink_by_name, list_audio_output_streams,
-    list_audio_sinks, list_loopback_playback_nodes,
+    CAPTURE_SINK_ROLE, evaluate_bit_exact_status, find_matching_node, find_sink_by_name,
+    list_audio_output_streams, list_audio_sinks, list_loopback_playback_nodes,
+    query_pipewire_snapshot,
 };
 use crate::tagger::check_format_requirements;
 
@@ -66,6 +69,16 @@ struct Cli {
         require_equals = true
     )]
     enforce_unity_volume: Option<bool>,
+
+    /// Override strict bit-exact mode (`--strict-bit-exact` or `--strict-bit-exact=false`)
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    strict_bit_exact: Option<bool>,
 
     /// Override how close to the end of a track a jump back counts as the track ending, in ms (0 = off)
     #[arg(long, global = true)]
@@ -293,6 +306,9 @@ async fn main() -> Result<()> {
     if let Some(unity) = cli.enforce_unity_volume {
         cfg.stream.enforce_unity_volume = unity;
     }
+    if let Some(strict) = cli.strict_bit_exact {
+        cfg.stream.bit_exact.strict = strict;
+    }
     if let Some(grace) = cli.track_end_grace_ms {
         cfg.completeness.track_end_grace_ms = grace;
     }
@@ -432,7 +448,10 @@ fn cmd_format(
                 println!("Compression   : level {}", cfg.audio.flac_compression_level);
             }
             OutputFormat::Wav => {
-                println!("Encoding      : PCM 16-bit LE (lossless)");
+                println!(
+                    "Encoding      : Lossless PCM/Float (bit_depth: {})",
+                    cfg.stream.bit_depth
+                );
             }
             OutputFormat::Mp3 | OutputFormat::Opus | OutputFormat::Ogg | OutputFormat::M4a => {
                 println!("Bitrate       : {} kbps", cfg.audio.bitrate_kbps);
@@ -493,9 +512,11 @@ async fn cmd_list_streams() -> Result<()> {
             } else {
                 for node in nodes {
                     println!(
-                        "  - serial: {:<5} id: {:<4} class: {:<20} app: {:<18} binary: {:<14} node: {:<18} media: {:<16} vol: {}",
+                        "  - serial: {:<5} id: {:<4} state: {:<9} fmt: {:<22} class: {:<20} app: {:<18} binary: {:<14} node: {:<18} media: {:<16} vol: {}",
                         node.serial,
                         node.id,
+                        node.state.as_str(),
+                        node.display_format(),
                         node.media_class,
                         node.app_name,
                         node.binary_name,
@@ -564,15 +585,29 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
     println!("Target PW stream    : {}", cfg.stream.pipewire_target);
     match cfg.audio.format {
         OutputFormat::Flac => println!(
-            "Output format       : flac (compression level {})",
-            cfg.audio.flac_compression_level
+            "Output format       : flac (compression level {}, verify={})",
+            cfg.audio.flac_compression_level, cfg.stream.bit_exact.verify_flac
         ),
-        OutputFormat::Wav => println!("Output format       : wav (PCM 16-bit lossless)"),
+        OutputFormat::Wav => println!(
+            "Output format       : wav (lossless PCM/Float, bit_depth={})",
+            cfg.stream.bit_depth
+        ),
         fmt => println!(
             "Output format       : {} ({} kbps)",
             fmt, cfg.audio.bitrate_kbps
         ),
     }
+    println!(
+        "Capture format      : rate={}, channels={}, bit_depth={}",
+        cfg.stream.sample_rate, cfg.stream.channels, cfg.stream.bit_depth
+    );
+    println!(
+        "Bit-exact options   : audit={}, strict={}, match_clock_rate={}, verify_flac={}",
+        cfg.stream.bit_exact.audit,
+        cfg.stream.bit_exact.strict,
+        cfg.stream.bit_exact.match_clock_rate,
+        cfg.stream.bit_exact.verify_flac
+    );
     println!("ReplayGain tags     : {}", cfg.audio.add_replay_gain);
     println!("Trim silence        : {}", cfg.audio.trim_silence);
     println!("Enforce 100% volume : {}", cfg.stream.enforce_unity_volume);
@@ -625,18 +660,41 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
         println!("Matched MPRIS bus   : (no D-Bus session available)");
     }
 
-    if let Ok(nodes) = list_audio_output_streams().await {
-        match find_matching_node(&nodes, &cfg.stream.pipewire_target) {
-            Some(node) => println!(
-                "Matched PW stream   : id={} serial={} app=\"{}\" vol={}",
-                node.id,
-                node.serial,
-                node.app_name,
-                node.display_volume()
-            ),
+    if let Ok(pw_snap) = query_pipewire_snapshot().await {
+        println!("PipeWire clock      : {}", pw_snap.clock.display_summary());
+        match find_matching_node(&pw_snap.nodes, &cfg.stream.pipewire_target) {
+            Some(node) => {
+                println!(
+                    "Matched PW stream   : id={} serial={} app=\"{}\" state={} fmt=\"{}\" vol={}",
+                    node.id,
+                    node.serial,
+                    node.app_name,
+                    node.state,
+                    node.display_format(),
+                    node.display_volume()
+                );
+                let spec = negotiate_pcm_spec(cfg, Some(&node), Some(&pw_snap.clock));
+                println!(
+                    "Negotiated capture  : {} Hz / {}ch / {} ({}-bit)",
+                    spec.sample_rate,
+                    spec.channels,
+                    spec.format,
+                    spec.bit_depth()
+                );
+                if cfg.stream.bit_exact.audit || cfg.stream.bit_exact.strict {
+                    let (status, detail) = evaluate_bit_exact_status(&node, &spec, &pw_snap.clock);
+                    match detail {
+                        Some(hint) => println!("Bit-exact audit     : {status} — {hint}"),
+                        None => println!("Bit-exact audit     : {status}"),
+                    }
+                } else {
+                    println!("Bit-exact audit     : disabled");
+                }
+            }
             None => println!("Matched PW stream   : (no active PipeWire stream found)"),
         }
     } else {
+        println!("PipeWire clock      : (pw-dump unavailable)");
         println!("Matched PW stream   : (pw-dump unavailable)");
     }
 
@@ -768,6 +826,15 @@ mod tests {
             .expect("--virtual-sink run");
         assert_eq!(vs_run.virtual_sink, Some(true));
         assert!(matches!(vs_run.command, Some(Commands::Run { .. })));
+
+        let strict_on = Cli::try_parse_from(["pipewire-recorder", "--strict-bit-exact", "run"])
+            .expect("--strict-bit-exact run");
+        assert_eq!(strict_on.strict_bit_exact, Some(true));
+
+        let strict_off =
+            Cli::try_parse_from(["pipewire-recorder", "--strict-bit-exact=false", "status"])
+                .expect("--strict-bit-exact=false status");
+        assert_eq!(strict_off.strict_bit_exact, Some(false));
 
         let enr_toggle = Cli::try_parse_from(["pipewire-recorder", "enrichment", "toggle"])
             .expect("enrichment toggle");
