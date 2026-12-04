@@ -422,6 +422,24 @@ pub struct SilenceDetectionConfig {
     pub min_audible_ratio: f32,
 }
 
+impl SilenceDetectionConfig {
+    pub fn effective_min_audible_ratio(&self) -> f32 {
+        if !self.min_audible_ratio.is_finite() {
+            Self::default().min_audible_ratio
+        } else {
+            self.min_audible_ratio.clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn effective_threshold_db(&self) -> f32 {
+        if self.threshold_db.is_nan() || self.threshold_db >= 0.0 {
+            Self::default().threshold_db
+        } else {
+            self.threshold_db
+        }
+    }
+}
+
 impl Default for SilenceDetectionConfig {
     fn default() -> Self {
         Self {
@@ -1259,5 +1277,41 @@ mod tests {
         };
         custom.save(&json_path).unwrap();
         assert_eq!(Config::load_from_path(&json_path).unwrap(), custom);
+    }
+
+    #[test]
+    fn silence_detection_config_sanitizes_out_of_range_and_non_finite_values() {
+        let mut sd = SilenceDetectionConfig {
+            min_audible_ratio: 0.25,
+            ..Default::default()
+        };
+
+        // min_audible_ratio clamping & non-finite fallback
+        assert_eq!(sd.effective_min_audible_ratio(), 0.25);
+        sd.min_audible_ratio = 1.5;
+        assert_eq!(sd.effective_min_audible_ratio(), 1.0);
+        sd.min_audible_ratio = -0.2;
+        assert_eq!(sd.effective_min_audible_ratio(), 0.0);
+        sd.min_audible_ratio = f32::NAN;
+        assert_eq!(sd.effective_min_audible_ratio(), 0.05);
+        sd.min_audible_ratio = f32::INFINITY;
+        assert_eq!(sd.effective_min_audible_ratio(), 0.05);
+        sd.min_audible_ratio = f32::NEG_INFINITY;
+        assert_eq!(sd.effective_min_audible_ratio(), 0.05);
+
+        // threshold_db validation: negative finite & -inf kept; 0, positive, +inf, NaN fall back to -80.0
+        sd.threshold_db = -65.0;
+        assert_eq!(sd.effective_threshold_db(), -65.0);
+        sd.threshold_db = f32::NEG_INFINITY;
+        assert!(sd.effective_threshold_db().is_infinite());
+        assert!(sd.effective_threshold_db().is_sign_negative());
+        for invalid in [0.0, 3.0, f32::INFINITY, f32::NAN] {
+            sd.threshold_db = invalid;
+            assert_eq!(
+                sd.effective_threshold_db(),
+                -80.0,
+                "threshold_db={invalid:?} should fall back to -80.0"
+            );
+        }
     }
 }

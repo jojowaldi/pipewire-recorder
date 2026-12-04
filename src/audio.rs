@@ -445,7 +445,7 @@ pub fn trim_silence_bytes<'a>(
 pub const DEFAULT_SILENCE_THRESHOLD_DB: f32 = -80.0;
 
 fn db_to_linear(threshold_db: f32) -> f32 {
-    let db = if threshold_db.is_nan() {
+    let db = if threshold_db.is_nan() || threshold_db >= 0.0 {
         DEFAULT_SILENCE_THRESHOLD_DB as f64
     } else {
         threshold_db as f64
@@ -1021,5 +1021,32 @@ mod tests {
         assert_eq!(tracker.audible_ms, 2560);
         assert_eq!(tracker.continuous_silence_ms, 0);
         assert!((tracker.audible_ratio() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn silence_tracker_sanitizes_invalid_and_extreme_threshold_db() {
+        let default_linear = db_to_linear(DEFAULT_SILENCE_THRESHOLD_DB);
+        assert!((default_linear - 1e-4).abs() < 1e-7);
+
+        // NaN, 0.0, positive values, and +inf fall back to the safe -80.0 dBFS default
+        for invalid_db in [f32::NAN, 0.0, 6.0, f32::INFINITY] {
+            let tracker = SilenceTracker::new(invalid_db);
+            assert!(
+                (tracker.threshold_linear - default_linear).abs() < 1e-7,
+                "invalid threshold_db={invalid_db:?} should fall back to default"
+            );
+        }
+
+        // -inf dBFS is valid (0.0 linear): only exact digital zero is silent, smallest non-zero sample is audible
+        let mut neg_inf = SilenceTracker::new(f32::NEG_INFINITY);
+        assert_eq!(neg_inf.threshold_linear, 0.0);
+        let spec = PcmSpec::new(48_000, 2, SampleFormat::S16);
+        let zeros = vec![0u8; 480 * spec.bytes_per_frame()];
+        neg_inf.analyze_chunk(&zeros, &spec);
+        assert!(!neg_inf.ever_audible);
+
+        let tiny = PcmBuffer::from_i16_samples(48_000, 2, &[1, 0, 0, -1]);
+        neg_inf.analyze_chunk(tiny.as_bytes(), &spec);
+        assert!(neg_inf.ever_audible);
     }
 }

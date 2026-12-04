@@ -619,6 +619,19 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
             cfg.completeness.track_end_grace_ms
         );
     }
+    let sd = &cfg.completeness.silence_detection;
+    if sd.enabled {
+        println!(
+            "Silence detection   : enabled (threshold={:.1} dBFS, no_stream={} ms, leading={} ms, mid_track={} ms, min_audible={:.0}%)",
+            sd.effective_threshold_db(),
+            sd.no_stream_timeout_ms,
+            sd.max_leading_silence_ms,
+            sd.max_mid_track_silence_ms,
+            sd.effective_min_audible_ratio() * 100.0,
+        );
+    } else {
+        println!("Silence detection   : disabled");
+    }
     let effective_lang = pick_language(cfg.language.as_deref());
     match normalize_language(cfg.language.as_deref()) {
         Some(configured) if configured == effective_lang => {
