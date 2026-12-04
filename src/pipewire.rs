@@ -591,6 +591,7 @@ fn extract_volume_and_mute(params: Option<&RawPwParams>) -> (Vec<f64>, bool) {
 
 fn parse_clock_from_objects(objects: &[RawPwObject]) -> PipeWireClockInfo {
     let mut clock = PipeWireClockInfo::default();
+    let mut seen_settings_allowed = false;
     let mut fallback_rate: Option<u32> = None;
     let mut fallback_allowed: Vec<u32> = Vec::new();
 
@@ -626,10 +627,8 @@ fn parse_clock_from_objects(objects: &[RawPwObject]) -> PipeWireClockInfo {
                                 clock.force_rate = value_as_u32(val).filter(|&r| r > 0);
                             }
                             "clock.allowed-rates" => {
-                                let rates = parse_rate_list(val);
-                                if !rates.is_empty() {
-                                    clock.allowed_rates = rates;
-                                }
+                                seen_settings_allowed = true;
+                                clock.allowed_rates = parse_rate_list(val);
                             }
                             _ => {}
                         }
@@ -655,7 +654,7 @@ fn parse_clock_from_objects(objects: &[RawPwObject]) -> PipeWireClockInfo {
     if clock.rate.is_none() {
         clock.rate = fallback_rate;
     }
-    if clock.allowed_rates.is_empty() {
+    if !seen_settings_allowed && clock.allowed_rates.is_empty() {
         clock.allowed_rates = fallback_allowed;
     }
 
@@ -1058,7 +1057,7 @@ pub async fn clear_stream_route(node_id: u32) -> Result<()> {
 
 pub fn build_loopback_props(
     cfg: &VirtualSinkConfig,
-    sample_rate: u32,
+    sample_rate: Option<u32>,
     channels: u16,
 ) -> (String, String) {
     let mut capture_map = serde_json::Map::new();
@@ -1072,7 +1071,14 @@ pub fn build_loopback_props(
     capture_map.insert("priority.session".into(), serde_json::json!(0));
     capture_map.insert("priority.driver".into(), serde_json::json!(0));
     capture_map.insert("monitor.channel-volumes".into(), serde_json::json!(false));
-    capture_map.insert("audio.rate".into(), serde_json::json!(sample_rate));
+    capture_map.insert("dither.method".into(), serde_json::json!("none"));
+    capture_map.insert("channelmix.upmix".into(), serde_json::json!(false));
+    capture_map.insert("channelmix.normalize".into(), serde_json::json!(false));
+    if let Some(rate) = sample_rate {
+        capture_map.insert("audio.rate".into(), serde_json::json!(rate));
+    } else {
+        capture_map.insert("resample.disable".into(), serde_json::json!(true));
+    }
     capture_map.insert("audio.channels".into(), serde_json::json!(channels));
     capture_map.insert(
         RECORDER_ROLE_PROP.into(),
@@ -1107,7 +1113,14 @@ pub fn build_loopback_props(
         serde_json::json!(cfg.playback_name),
     );
     playback_map.insert("node.passive".into(), serde_json::json!(true));
-    playback_map.insert("audio.rate".into(), serde_json::json!(sample_rate));
+    playback_map.insert("dither.method".into(), serde_json::json!("none"));
+    playback_map.insert("channelmix.upmix".into(), serde_json::json!(false));
+    playback_map.insert("channelmix.normalize".into(), serde_json::json!(false));
+    if let Some(rate) = sample_rate {
+        playback_map.insert("audio.rate".into(), serde_json::json!(rate));
+    } else {
+        playback_map.insert("resample.disable".into(), serde_json::json!(true));
+    }
     playback_map.insert("audio.channels".into(), serde_json::json!(channels));
     playback_map.insert(
         RECORDER_ROLE_PROP.into(),
@@ -1128,14 +1141,18 @@ pub fn build_loopback_props(
 
 pub struct PwLoopbackProcess {
     pub sink_name: String,
-    pub sample_rate: u32,
+    pub sample_rate: Option<u32>,
     pub channels: u16,
     child: Child,
     stderr_task: tokio::task::JoinHandle<()>,
 }
 
 impl PwLoopbackProcess {
-    pub async fn spawn(cfg: &VirtualSinkConfig, sample_rate: u32, channels: u16) -> Result<Self> {
+    pub async fn spawn(
+        cfg: &VirtualSinkConfig,
+        sample_rate: Option<u32>,
+        channels: u16,
+    ) -> Result<Self> {
         let channels_arg = channels.to_string();
         let (capture_props, playback_props) = build_loopback_props(cfg, sample_rate, channels);
 
@@ -1687,7 +1704,7 @@ mod tests {
             ..Default::default()
         };
 
-        let (cap_raw, play_raw) = build_loopback_props(&cfg, 96_000, 2);
+        let (cap_raw, play_raw) = build_loopback_props(&cfg, Some(96_000), 2);
         let cap: serde_json::Value = serde_json::from_str(&cap_raw).unwrap();
         let play: serde_json::Value = serde_json::from_str(&play_raw).unwrap();
 
@@ -1696,7 +1713,11 @@ mod tests {
         assert_eq!(cap["priority.session"], 0);
         assert_eq!(cap["priority.driver"], 0);
         assert_eq!(cap["monitor.channel-volumes"], false);
+        assert_eq!(cap["dither.method"], "none");
+        assert_eq!(cap["channelmix.upmix"], false);
+        assert_eq!(cap["channelmix.normalize"], false);
         assert_eq!(cap["audio.rate"], 96_000);
+        assert!(cap.get("resample.disable").is_none());
         assert_eq!(cap["audio.channels"], 2);
         assert_eq!(cap[RECORDER_ROLE_PROP], CAPTURE_SINK_ROLE);
         assert_eq!(cap["audio.position"], serde_json::json!(["FL", "FR"]));
@@ -1704,10 +1725,21 @@ mod tests {
         assert_eq!(play["media.class"], "Stream/Output/Audio");
         assert_eq!(play["node.name"], "pipewire_recorder_capture.playback");
         assert_eq!(play["node.passive"], true);
+        assert_eq!(play["dither.method"], "none");
         assert_eq!(play["audio.rate"], 96_000);
         assert_eq!(play["audio.channels"], 2);
         assert_eq!(play[RECORDER_ROLE_PROP], LOOPBACK_PLAYBACK_ROLE);
         assert_eq!(play["target.object"], "easyeffects_sink");
+
+        // Auto sample rate (None): do not pin audio.rate; disable resampling so loopback follows graph clock
+        let (auto_cap_raw, auto_play_raw) = build_loopback_props(&cfg, None, 2);
+        let auto_cap: serde_json::Value = serde_json::from_str(&auto_cap_raw).unwrap();
+        let auto_play: serde_json::Value = serde_json::from_str(&auto_play_raw).unwrap();
+        assert!(auto_cap.get("audio.rate").is_none());
+        assert_eq!(auto_cap["resample.disable"], true);
+        assert_eq!(auto_cap["dither.method"], "none");
+        assert!(auto_play.get("audio.rate").is_none());
+        assert_eq!(auto_play["resample.disable"], true);
     }
 
     #[test]
@@ -1800,6 +1832,32 @@ mod tests {
         assert_eq!(mpv.native_rate, Some(44_100));
         assert_eq!(mpv.native_channels, Some(6));
         assert_eq!(mpv.native_format.as_deref(), Some("S16LE"));
+
+        // Explicit empty clock.allowed-rates in settings must override Core's default.clock.allowed-rates
+        let empty_override = r#"[
+          {
+            "id": 0,
+            "type": "PipeWire:Interface:Core",
+            "info": {
+              "props": {
+                "default.clock.rate": 48000,
+                "default.clock.allowed-rates": "[ 44100, 48000 ]"
+              }
+            }
+          },
+          {
+            "id": 41,
+            "type": "PipeWire:Interface:Metadata",
+            "props": { "metadata.name": "settings" },
+            "metadata": [
+              { "subject": 0, "key": "clock.rate", "type": "", "value": 48000 },
+              { "subject": 0, "key": "clock.allowed-rates", "type": "", "value": "[]" }
+            ]
+          }
+        ]"#;
+        let clock_empty = parse_pw_dump_clock_info(empty_override).unwrap();
+        assert_eq!(clock_empty.rate, Some(48_000));
+        assert!(clock_empty.allowed_rates.is_empty());
     }
 
     #[test]

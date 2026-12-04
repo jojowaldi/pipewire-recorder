@@ -383,6 +383,27 @@ fn frame_exceeds_threshold(frame: &[u8], format: SampleFormat, threshold_linear:
     }
 }
 
+/// Convert raw little-endian 32-bit IEEE float PCM (`[-1.0, 1.0]`) to packed 24-bit signed LE PCM.
+/// Used as a lossless-mantissa fallback when encoding an in-flight `F32` capture to FLAC.
+pub fn convert_f32le_to_s24le(f32_bytes: &[u8]) -> Vec<u8> {
+    let (chunks, _) = f32_bytes.as_chunks::<4>();
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for &chunk in chunks {
+        let sample = f32::from_le_bytes(chunk);
+        let scaled = if sample.is_nan() {
+            0i32
+        } else {
+            let clamped = (sample as f64).clamp(-1.0, 1.0);
+            (clamped * 8_388_608.0)
+                .round()
+                .clamp(-8_388_608.0, 8_388_607.0) as i32
+        };
+        let le = scaled.to_le_bytes();
+        out.extend_from_slice(&le[..3]);
+    }
+    out
+}
+
 /// Trim leading and trailing digital silence from frame-aligned raw LE PCM bytes.
 pub fn trim_silence_bytes<'a>(
     data: &'a [u8],
@@ -398,7 +419,9 @@ pub fn trim_silence_bytes<'a>(
 
     let aligned = &data[..total_frames * frame_bytes];
     let threshold_linear = 10.0_f64.powf((threshold_db as f64) / 20.0).clamp(0.0, 1.0);
-    let max_frames = ((spec.sample_rate.max(1) as u64).saturating_mul(max_trim_ms) / 1000) as usize;
+    let max_frames =
+        usize::try_from((spec.sample_rate.max(1) as u64).saturating_mul(max_trim_ms) / 1000)
+            .unwrap_or(usize::MAX);
 
     let mut start_frame = 0usize;
     while start_frame < total_frames && start_frame < max_frames {
@@ -612,5 +635,28 @@ mod tests {
         assert_eq!(explicit_spec.sample_rate, 44_100);
         assert_eq!(explicit_spec.channels, 1);
         assert_eq!(explicit_spec.format, SampleFormat::S16);
+    }
+
+    #[test]
+    fn convert_f32le_to_s24le_clamps_and_preserves_mantissa() {
+        let mut input = Vec::new();
+        for sample in [0.0f32, 1.0, -1.0, 0.5, -0.5, 2.5, -2.5, f32::NAN] {
+            input.extend_from_slice(&sample.to_le_bytes());
+        }
+        let converted = convert_f32le_to_s24le(&input);
+        assert_eq!(converted.len(), 8 * 3);
+        let decode_s24 = |idx: usize| -> i32 {
+            let b = &converted[idx * 3..(idx + 1) * 3];
+            let raw = (b[0] as i32) | ((b[1] as i32) << 8) | ((b[2] as i32) << 16);
+            (raw << 8) >> 8
+        };
+        assert_eq!(decode_s24(0), 0);
+        assert_eq!(decode_s24(1), 8_388_607);
+        assert_eq!(decode_s24(2), -8_388_608);
+        assert_eq!(decode_s24(3), 4_194_304);
+        assert_eq!(decode_s24(4), -4_194_304);
+        assert_eq!(decode_s24(5), 8_388_607);
+        assert_eq!(decode_s24(6), -8_388_608);
+        assert_eq!(decode_s24(7), 0);
     }
 }
