@@ -47,15 +47,6 @@ impl SampleFormat {
         matches!(self, Self::F32)
     }
 
-    pub fn pw_record_format(self) -> &'static str {
-        match self {
-            Self::S16 => "s16",
-            Self::S24 => "s24",
-            Self::S32 => "s32",
-            Self::F32 => "f32",
-        }
-    }
-
     /// Format argument passed to `pw-record --raw --format`.
     ///
     /// PipeWire's `pw-record --raw --format s24` actually outputs 4-byte `S32LE` (`samplesize=4`)
@@ -112,7 +103,12 @@ impl SampleFormat {
 
 impl fmt::Display for SampleFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.pw_record_format())
+        f.write_str(match self {
+            Self::S16 => "s16",
+            Self::S24 => "s24",
+            Self::S32 => "s32",
+            Self::F32 => "f32",
+        })
     }
 }
 
@@ -902,10 +898,10 @@ mod tests {
         assert_eq!(SampleFormat::S32.bytes_per_sample(), 4);
         assert_eq!(SampleFormat::F32.bytes_per_sample(), 4);
 
-        assert_eq!(SampleFormat::S16.pw_record_format(), "s16");
-        assert_eq!(SampleFormat::S24.pw_record_format(), "s24");
-        assert_eq!(SampleFormat::S32.pw_record_format(), "s32");
-        assert_eq!(SampleFormat::F32.pw_record_format(), "f32");
+        assert_eq!(SampleFormat::S16.to_string(), "s16");
+        assert_eq!(SampleFormat::S24.to_string(), "s24");
+        assert_eq!(SampleFormat::S32.to_string(), "s32");
+        assert_eq!(SampleFormat::F32.to_string(), "f32");
 
         assert_eq!(SampleFormat::S16.ffmpeg_format(), "s16le");
         assert_eq!(SampleFormat::S24.ffmpeg_format(), "s24le");
