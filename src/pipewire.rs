@@ -1354,7 +1354,10 @@ pub async fn clear_stream_route(node_id: u32) -> Result<()> {
     Ok(())
 }
 
-fn loopback_channel_positions(channels: u16, explicit_positions: &[String]) -> Option<Vec<String>> {
+pub fn loopback_channel_positions(
+    channels: u16,
+    explicit_positions: &[String],
+) -> Option<Vec<String>> {
     let expected = channels.max(1) as usize;
     if explicit_positions.len() == expected
         && !explicit_positions
@@ -1482,7 +1485,7 @@ pub fn build_loopback_args(
     ];
     if let Some(positions) = loopback_channel_positions(channels, channel_positions) {
         args.push("--channel-map".to_string());
-        args.push(positions.join(","));
+        args.push(format!("[ {} ]", positions.join(", ")));
     }
     args.extend([
         "--capture-props".to_string(),
@@ -1497,6 +1500,7 @@ pub struct PwLoopbackProcess {
     pub sink_name: String,
     pub sample_rate: Option<u32>,
     pub channels: u16,
+    pub channel_positions: Option<Vec<String>>,
     child: Child,
     stderr_task: tokio::task::JoinHandle<()>,
 }
@@ -1508,6 +1512,8 @@ impl PwLoopbackProcess {
         channels: u16,
         channel_positions: &[String],
     ) -> Result<Self> {
+        let channels = channels.max(1);
+        let normalized_positions = loopback_channel_positions(channels, channel_positions);
         let args = build_loopback_args(cfg, sample_rate, channels, channel_positions);
 
         let mut child = Command::new("pw-loopback")
@@ -1539,6 +1545,7 @@ impl PwLoopbackProcess {
             sink_name: cfg.sink_name.clone(),
             sample_rate,
             channels,
+            channel_positions: normalized_positions,
             child,
             stderr_task,
         })
@@ -3393,7 +3400,7 @@ mod tests {
         assert!(
             args_6ch
                 .windows(2)
-                .any(|w| w == ["--channel-map", "FL,FR,FC,LFE,RL,RR"])
+                .any(|w| w == ["--channel-map", "[ FL, FR, FC, LFE, RL, RR ]"])
         );
         let (cap6_raw, play6_raw) = build_loopback_props(&cfg, None, 6, &[]);
         let cap6: serde_json::Value = serde_json::from_str(&cap6_raw).unwrap();
@@ -3407,7 +3414,7 @@ mod tests {
         assert!(
             args_8ch
                 .windows(2)
-                .any(|w| w == ["--channel-map", "FL,FR,FC,LFE,RL,RR,SL,SR"])
+                .any(|w| w == ["--channel-map", "[ FL, FR, FC, LFE, RL, RR, SL, SR ]"])
         );
 
         // Explicit 4ch 3.1 positions override default quad layout
@@ -3416,7 +3423,7 @@ mod tests {
         assert!(
             args_3_1
                 .windows(2)
-                .any(|w| w == ["--channel-map", "FL,FR,FC,LFE"])
+                .any(|w| w == ["--channel-map", "[ FL, FR, FC, LFE ]"])
         );
         let (cap4_raw, play4_raw) = build_loopback_props(&cfg, None, 4, &explicit_3_1);
         let cap4: serde_json::Value = serde_json::from_str(&cap4_raw).unwrap();

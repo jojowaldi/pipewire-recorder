@@ -22,7 +22,7 @@ use crate::enrichment::{EnrichmentClient, PROVIDER_LRCLIB, TrackLookupQuery, wri
 #[cfg(test)]
 use crate::index::render_track_path;
 use crate::index::{
-    EnrichmentRecord, RecordedIndex, now_unix, render_track_path_with_ext,
+    EnrichmentRecord, RecordedIndex, file_exists_non_empty, now_unix, render_track_path_with_ext,
     unique_track_path_with_ext,
 };
 use rust_i18n::t;
@@ -41,8 +41,8 @@ use crate::pipewire::{
     PipeWireSnapshot, PwLoopbackProcess, PwMultiRecorderProcess, PwRecorderProcess, PwStreamEvent,
     build_channel_sources, clear_stream_route, enforce_node_unity_volume,
     evaluate_bit_exact_status, find_matching_node, find_sink_by_name, list_audio_output_streams,
-    query_pipewire_snapshot, resolve_source_ports, route_stream_to_sink, set_clock_force_rate,
-    wait_for_virtual_sink,
+    loopback_channel_positions, query_pipewire_snapshot, resolve_source_ports,
+    route_stream_to_sink, set_clock_force_rate, wait_for_virtual_sink,
 };
 use crate::tagger::{
     CoverArtCache, MultiStreamEncodingPlan, check_multi_stream_plan_requirements,
@@ -802,12 +802,15 @@ fn desired_loopback_params(
     (sample_rate, channels)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn should_respawn_loopback(
     is_alive: bool,
     current_rate: Option<u32>,
     current_channels: u16,
+    current_positions: Option<&[String]>,
     desired_rate: Option<u32>,
     desired_channels: u16,
+    desired_positions: Option<&[String]>,
     active_recording: bool,
 ) -> bool {
     if !is_alive {
@@ -816,7 +819,9 @@ fn should_respawn_loopback(
     if active_recording {
         return false;
     }
-    current_rate != desired_rate || current_channels != desired_channels
+    current_rate != desired_rate
+        || current_channels != desired_channels
+        || current_positions != desired_positions
 }
 
 /// Update `stream.bit_exact.strict`, re-run the bit-exact audit against current PipeWire state
@@ -1218,18 +1223,24 @@ async fn run_daemon_inner(
                 .as_ref()
                 .map(|lb| (lb.sample_rate, lb.channels)),
         );
-        let sink_positions: &[String] = current_pw_node
+        let sink_positions: Vec<String> = current_pw_node
             .as_ref()
             .filter(|n| n.channel_positions.len() == sink_channels as usize)
-            .map(|n| n.channel_positions.as_slice())
-            .unwrap_or(&[]);
+            .map(|n| n.channel_positions.clone())
+            .or_else(|| {
+                active_loopback
+                    .as_ref()
+                    .filter(|lb| lb.channels == sink_channels)
+                    .and_then(|lb| lb.channel_positions.clone())
+            })
+            .unwrap_or_default();
         ensure_virtual_sink_running(
             &conn,
             active_bus.as_deref(),
             &config,
             sink_rate,
             sink_channels,
-            sink_positions,
+            &sink_positions,
             false,
             &mut active_loopback,
             &mut active_virtual_sink,
@@ -1464,18 +1475,24 @@ async fn run_daemon_inner(
                                     .as_ref()
                                     .map(|lb| (lb.sample_rate, lb.channels)),
                             );
-                            let sink_positions: &[String] = current_pw_node
+                            let sink_positions: Vec<String> = current_pw_node
                                 .as_ref()
                                 .filter(|n| n.channel_positions.len() == sink_channels as usize)
-                                .map(|n| n.channel_positions.as_slice())
-                                .unwrap_or(&[]);
+                                .map(|n| n.channel_positions.clone())
+                                .or_else(|| {
+                                    active_loopback
+                                        .as_ref()
+                                        .filter(|lb| lb.channels == sink_channels)
+                                        .and_then(|lb| lb.channel_positions.clone())
+                                })
+                                .unwrap_or_default();
                             ensure_virtual_sink_running(
                                 &conn,
                                 active_bus.as_deref(),
                                 &config,
                                 sink_rate,
                                 sink_channels,
-                                sink_positions,
+                                &sink_positions,
                                 active_recording,
                                 &mut active_loopback,
                                 &mut active_virtual_sink,
@@ -1910,6 +1927,8 @@ async fn run_daemon_inner(
                             &mut active_pw,
                             &mut current_pw_node,
                             &mut multi_any_source_running,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
                             &mut forced_clock_rate,
                         )
                         .await;
@@ -1921,6 +1940,8 @@ async fn run_daemon_inner(
                             &mut active_pw,
                             &mut current_pw_node,
                             &mut multi_any_source_running,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
                             &mut forced_clock_rate,
                         )
                         .await;
@@ -1943,6 +1964,8 @@ async fn run_daemon_inner(
                                 &mut active_pw,
                                 &mut current_pw_node,
                                 &mut multi_any_source_running,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
                                 &mut forced_clock_rate,
                             )
                             .await;
@@ -2084,6 +2107,8 @@ async fn run_daemon_inner(
                                 &mut active_pw,
                                 &mut current_pw_node,
                                 &mut multi_any_source_running,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
                                 &mut forced_clock_rate,
                             )
                             .await;
@@ -2130,11 +2155,15 @@ async fn run_daemon_inner(
                                 &mut active_pw,
                                 &mut current_pw_node,
                                 &mut multi_any_source_running,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
                                 &mut forced_clock_rate,
                             )
                             .await;
                             current_pw_node = None;
                             multi_any_source_running = None;
+                            bit_exact_status = None;
+                            bit_exact_detail = None;
                             emit_snapshot_if_changed(
                                 emitter.as_ref(),
                                 &mut last_emitted,
@@ -2159,6 +2188,8 @@ async fn run_daemon_inner(
                             }
                             current_pw_node = None;
                             multi_any_source_running = None;
+                            bit_exact_status = None;
+                            bit_exact_detail = None;
                             emit_snapshot_if_changed(
                                 emitter.as_ref(),
                                 &mut last_emitted,
@@ -2458,18 +2489,24 @@ async fn run_daemon_inner(
                             .as_ref()
                             .map(|lb| (lb.sample_rate, lb.channels)),
                     );
-                    let sink_positions: &[String] = current_pw_node
+                    let sink_positions: Vec<String> = current_pw_node
                         .as_ref()
                         .filter(|n| n.channel_positions.len() == sink_channels as usize)
-                        .map(|n| n.channel_positions.as_slice())
-                        .unwrap_or(&[]);
+                        .map(|n| n.channel_positions.clone())
+                        .or_else(|| {
+                            active_loopback
+                                .as_ref()
+                                .filter(|lb| lb.channels == sink_channels)
+                                .and_then(|lb| lb.channel_positions.clone())
+                        })
+                        .unwrap_or_default();
                     ensure_virtual_sink_running(
                         &conn,
                         active_bus.as_deref(),
                         &config,
                         sink_rate,
                         sink_channels,
-                        sink_positions,
+                        &sink_positions,
                         should_capture,
                         &mut active_loopback,
                         &mut active_virtual_sink,
@@ -2874,13 +2911,16 @@ async fn ensure_virtual_sink_running(
         return;
     }
 
+    let desired_positions = loopback_channel_positions(channels.max(1), channel_positions);
     let needs_spawn = match active_loopback.as_mut() {
         Some(lb) => should_respawn_loopback(
             lb.is_alive(),
             lb.sample_rate,
             lb.channels,
+            lb.channel_positions.as_deref(),
             sample_rate,
             channels,
+            desired_positions.as_deref(),
             active_recording,
         ),
         None => true,
@@ -3379,6 +3419,11 @@ fn classify_paused_or_stopped_session(
         ) => PausedOrStoppedAction::Invalidate(reason),
         Err(reason @ InvalidationReason::NotBitExact { .. }) => {
             if *status == PlaybackStatus::Stopped
+                && session.just_started()
+                && session.bit_exact == BitExactStatus::Unverified
+            {
+                PausedOrStoppedAction::RestartTake
+            } else if *status == PlaybackStatus::Stopped
                 || !config.completeness.allow_pause
                 || session.bit_exact != BitExactStatus::Unverified
                 || session.is_track_end(config.completeness.duration_tolerance_ms)
@@ -3488,6 +3533,14 @@ async fn maybe_finalize_session(
         info!("{msg}");
     }
     let output_path = render_track_path_with_ext(config, &session.meta, plan.extension());
+    if plan.extension() != config.audio.format.extension() && file_exists_non_empty(&output_path) {
+        info!(
+            title = %session.meta.title,
+            existing = %output_path.display(),
+            "Skipping duplicate fallback recording already on disk"
+        );
+        return;
+    }
     let reservation = PathReservation::reserve(output_path.clone());
     let captured_ms = session.captured_ms();
     spawn_save_session(
@@ -4183,6 +4236,8 @@ fn clear_stale_manual_pw_node(
     was_multi_pw: bool,
     current_pw_node: &mut Option<PipeWireNode>,
     multi_any_source_running: &mut Option<bool>,
+    bit_exact_status: &mut Option<BitExactStatus>,
+    bit_exact_detail: &mut Option<String>,
 ) {
     *multi_any_source_running = None;
     let clear_node = was_multi_pw
@@ -4194,6 +4249,8 @@ fn clear_stale_manual_pw_node(
         });
     if clear_node {
         *current_pw_node = None;
+        *bit_exact_status = None;
+        *bit_exact_detail = None;
     }
 }
 
@@ -4210,6 +4267,8 @@ async fn stop_manual_recording(
     active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
     current_pw_node: &mut Option<PipeWireNode>,
     multi_any_source_running: &mut Option<bool>,
+    bit_exact_status: &mut Option<BitExactStatus>,
+    bit_exact_detail: &mut Option<String>,
     forced_clock_rate: &mut Option<ForcedClockRate>,
 ) {
     if !active_session.as_ref().is_some_and(|s| s.manual) {
@@ -4223,6 +4282,8 @@ async fn stop_manual_recording(
         was_multi_pw,
         current_pw_node,
         multi_any_source_running,
+        bit_exact_status,
+        bit_exact_detail,
     );
 
     if let Some(session) = active_session.take() {
@@ -4244,12 +4305,15 @@ async fn stop_manual_recording(
     maybe_restore_clock_rate(forced_clock_rate).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cancel_manual_recording(
     config: &Config,
     active_session: &mut Option<RecordingSession>,
     active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
     current_pw_node: &mut Option<PipeWireNode>,
     multi_any_source_running: &mut Option<bool>,
+    bit_exact_status: &mut Option<BitExactStatus>,
+    bit_exact_detail: &mut Option<String>,
     forced_clock_rate: &mut Option<ForcedClockRate>,
 ) {
     if !active_session.as_ref().is_some_and(|s| s.manual) {
@@ -4263,6 +4327,8 @@ async fn cancel_manual_recording(
         was_multi_pw,
         current_pw_node,
         multi_any_source_running,
+        bit_exact_status,
+        bit_exact_detail,
     );
 
     if let Some(session) = active_session.take() {
@@ -5173,19 +5239,60 @@ mod tests {
             (Some(96_000), 6)
         );
 
-        // Alive loopback must NEVER respawn mid-recording even if desired params change
-        assert!(!should_respawn_loopback(true, None, 2, None, 6, true));
+        let quad = vec!["FL".into(), "FR".into(), "RL".into(), "RR".into()];
+        let layout_3_1 = vec!["FL".into(), "FR".into(), "FC".into(), "LFE".into()];
+
+        // Alive loopback must NEVER respawn mid-recording even if desired params or layout change
+        assert!(!should_respawn_loopback(
+            true, None, 2, None, None, 6, None, true
+        ));
         assert!(!should_respawn_loopback(
             true,
             Some(44_100),
             2,
+            None,
             Some(96_000),
             2,
+            None,
             true
         ));
-        // When idle, mismatch triggers respawn cleanly; dead loopback always respawns
-        assert!(should_respawn_loopback(true, None, 2, None, 6, false));
-        assert!(should_respawn_loopback(false, None, 2, None, 2, true));
+        assert!(!should_respawn_loopback(
+            true,
+            None,
+            4,
+            Some(&quad),
+            None,
+            4,
+            Some(&layout_3_1),
+            true
+        ));
+        // When idle, channel/rate/layout mismatch triggers respawn cleanly; dead loopback always respawns
+        assert!(should_respawn_loopback(
+            true, None, 2, None, None, 6, None, false
+        ));
+        assert!(should_respawn_loopback(
+            true,
+            None,
+            4,
+            Some(&quad),
+            None,
+            4,
+            Some(&layout_3_1),
+            false
+        ));
+        assert!(!should_respawn_loopback(
+            true,
+            None,
+            4,
+            Some(&quad),
+            None,
+            4,
+            Some(&quad),
+            false
+        ));
+        assert!(should_respawn_loopback(
+            false, None, 2, None, None, 2, None, true
+        ));
     }
 
     #[test]
@@ -6664,15 +6771,21 @@ mod tests {
         );
         let mut current_pw_node = rep;
         let mut multi_running = Some(true);
+        let mut bit_exact_status = Some(BitExactStatus::Verified);
+        let mut bit_exact_detail = Some("stale detail".to_string());
         clear_stale_manual_pw_node(
             &cfg,
             Some(&multi_session),
             true,
             &mut current_pw_node,
             &mut multi_running,
+            &mut bit_exact_status,
+            &mut bit_exact_detail,
         );
         assert!(current_pw_node.is_none());
         assert_eq!(multi_running, None);
+        assert_eq!(bit_exact_status, None);
+        assert_eq!(bit_exact_detail, None);
     }
 
     #[test]
@@ -6719,6 +6832,32 @@ mod tests {
         ));
         assert!(matches!(
             classify_paused_or_stopped_session(&not_exact, &cfg, &PlaybackStatus::Stopped),
+            PausedOrStoppedAction::Invalidate(InvalidationReason::NotBitExact { .. })
+        ));
+
+        // 1b. Transient skip-Stopped while just_started(): Unverified restarts take cleanly,
+        //     while a concrete ClockResampled mismatch still invalidates immediately.
+        let mut just_started_unverified = make_session_with_duration(test_meta(180_000), 500, 0);
+        just_started_unverified.bit_exact = BitExactStatus::Unverified;
+        assert_eq!(
+            classify_paused_or_stopped_session(
+                &just_started_unverified,
+                &cfg,
+                &PlaybackStatus::Stopped
+            ),
+            PausedOrStoppedAction::RestartTake
+        );
+        let mut just_started_resampled = make_session_with_duration(test_meta(180_000), 500, 0);
+        just_started_resampled.bit_exact = BitExactStatus::ClockResampled {
+            source_rate: 44_100,
+            graph_rate: 48_000,
+        };
+        assert!(matches!(
+            classify_paused_or_stopped_session(
+                &just_started_resampled,
+                &cfg,
+                &PlaybackStatus::Stopped
+            ),
             PausedOrStoppedAction::Invalidate(InvalidationReason::NotBitExact { .. })
         ));
 
@@ -6908,6 +7047,35 @@ mod tests {
             expected_wav.display()
         );
         assert!(std::fs::metadata(&expected_wav).unwrap().len() > 0);
+
+        // If the fallback .wav exists on disk but is unindexed, a subsequent auto-recording
+        // must skip instead of silently overwriting it.
+        let sentinel = b"existing-unindexed-fallback-wav";
+        std::fs::write(&expected_wav, sentinel).unwrap();
+        let empty_index = Arc::new(Mutex::new(RecordedIndex::default()));
+        let mut second_session = RecordingSession::new(
+            meta,
+            spec_10ch,
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg.completeness.silence_detection.effective_threshold_db(),
+        );
+        second_session.push_bytes(buf.as_bytes());
+        maybe_finalize_session(
+            second_session,
+            &cfg,
+            &empty_index,
+            &index_path,
+            &art_cache,
+            &enricher,
+            &mut save_tasks,
+            None,
+        )
+        .await;
+        assert!(save_tasks.is_empty());
+        assert_eq!(std::fs::read(&expected_wav).unwrap(), sentinel);
     }
 
     #[test]
