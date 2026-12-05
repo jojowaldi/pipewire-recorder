@@ -38,6 +38,8 @@ in
         ExecStart = "${lib.getExe cfg.package} run";
         Restart = "on-failure";
         RestartSec = 5;
+        # SIGTERM only the recorder, so it can pause the player before pw-loopback goes
+        KillMode = "mixed";
       };
     };
   };

@@ -717,7 +717,7 @@ pub fn trim_silence_bytes<'a>(
     }
 
     let aligned = &data[..total_frames * frame_bytes];
-    let threshold_linear = 10.0_f64.powf((threshold_db as f64) / 20.0).clamp(0.0, 1.0);
+    let threshold_linear = db_to_linear(threshold_db);
     let max_frames =
         usize::try_from((spec.sample_rate.max(1) as u64).saturating_mul(max_trim_ms) / 1000)
             .unwrap_or(usize::MAX);
@@ -1432,5 +1432,23 @@ mod tests {
         let s32_r = i32::from_le_bytes(s32_out[4..8].try_into().unwrap());
         assert!((s32_l - 1_000_000_000).abs() <= 2);
         assert!((s32_r - 500_000_000).abs() <= 2);
+    }
+
+    #[test]
+    fn trim_silence_bytes_sanitizes_invalid_thresholds() {
+        let spec = PcmSpec::new(1000, 1, SampleFormat::S16);
+        let mut samples = vec![0i16; 10];
+        samples.extend(vec![1000i16; 20]);
+        samples.extend(vec![0i16; 10]);
+        let pcm = PcmBuffer::from_i16_samples(1000, 1, &samples);
+
+        for invalid_db in [f32::NAN, 0.0, 6.0, f32::INFINITY] {
+            let trimmed = trim_silence_bytes(pcm.as_bytes(), &spec, invalid_db, 5000);
+            assert_eq!(
+                trimmed.len(),
+                20 * spec.bytes_per_frame(),
+                "threshold {invalid_db:?} should sanitize to default and preserve audible frames"
+            );
+        }
     }
 }

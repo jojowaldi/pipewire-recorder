@@ -1390,11 +1390,16 @@ fn build_ffmpeg_args(
             ]);
         }
         OutputFormat::Opus => {
+            let effective_kbps = if spec.channels <= 1 {
+                format.clamp_bitrate(config.audio.bitrate_kbps).min(256)
+            } else {
+                format.clamp_bitrate(config.audio.bitrate_kbps)
+            };
             args.extend([
                 "-c:a".to_string(),
                 "libopus".to_string(),
                 "-b:a".to_string(),
-                bitrate,
+                format!("{effective_kbps}k"),
             ]);
             if spec.channels > 2 {
                 // Opus mapping family 255 supports arbitrary discrete unmapped channels (3..255ch)
@@ -1402,12 +1407,22 @@ fn build_ffmpeg_args(
             }
         }
         OutputFormat::Ogg => {
+            let effective_kbps = if spec.channels <= 1 {
+                format.clamp_bitrate(config.audio.bitrate_kbps).min(240)
+            } else {
+                format.clamp_bitrate(config.audio.bitrate_kbps)
+            };
             args.extend([
                 "-c:a".to_string(),
                 "libvorbis".to_string(),
                 "-b:a".to_string(),
-                bitrate,
+                format!("{effective_kbps}k"),
             ]);
+            if spec.sample_rate > 48_000 {
+                args.extend(["-ar".to_string(), "48000".to_string()]);
+            } else if spec.sample_rate < 44_100 {
+                args.extend(["-ar".to_string(), "44100".to_string()]);
+            }
         }
         OutputFormat::M4a => {
             args.extend([
@@ -4106,6 +4121,159 @@ mod tests {
             .await
             .unwrap();
             assert!(out_s32.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn ogg_and_opus_clamp_mono_bitrate_and_ogg_out_of_range_sample_rates() {
+        let mut cfg = Config::default();
+        cfg.audio.bitrate_kbps = 320;
+        let meta = TrackMetadata::manual_fallback("Codec Edge Cases", 1_700_000_000);
+
+        // Verify build_ffmpeg_args flags directly
+        let spec_ogg_96k = PcmSpec::new(96_000, 2, SampleFormat::S16);
+        let ogg_96k_args = build_ffmpeg_args(
+            &spec_ogg_96k,
+            &meta,
+            None,
+            &cfg,
+            OutputFormat::Ogg,
+            Path::new("/tmp/out.ogg"),
+            None,
+            None,
+            &[],
+        );
+        // Output -ar 48000 appears after -i pipe:0
+        let i_idx = ogg_96k_args.iter().position(|a| a == "-i").unwrap();
+        assert!(
+            ogg_96k_args[i_idx..]
+                .windows(2)
+                .any(|w| w == ["-ar", "48000"])
+        );
+        assert!(ogg_96k_args.windows(2).any(|w| w == ["-b:a", "320k"]));
+
+        let spec_ogg_low = PcmSpec::new(22_050, 2, SampleFormat::S16);
+        let ogg_low_args = build_ffmpeg_args(
+            &spec_ogg_low,
+            &meta,
+            None,
+            &cfg,
+            OutputFormat::Ogg,
+            Path::new("/tmp/out_low.ogg"),
+            None,
+            None,
+            &[],
+        );
+        let i_idx = ogg_low_args.iter().position(|a| a == "-i").unwrap();
+        assert!(
+            ogg_low_args[i_idx..]
+                .windows(2)
+                .any(|w| w == ["-ar", "44100"])
+        );
+
+        let spec_mono = PcmSpec::new(48_000, 1, SampleFormat::S16);
+        let ogg_mono_args = build_ffmpeg_args(
+            &spec_mono,
+            &meta,
+            None,
+            &cfg,
+            OutputFormat::Ogg,
+            Path::new("/tmp/out_mono.ogg"),
+            None,
+            None,
+            &[],
+        );
+        assert!(ogg_mono_args.windows(2).any(|w| w == ["-b:a", "240k"]));
+
+        let opus_mono_args = build_ffmpeg_args(
+            &spec_mono,
+            &meta,
+            None,
+            &cfg,
+            OutputFormat::Opus,
+            Path::new("/tmp/out_mono.opus"),
+            None,
+            None,
+            &[],
+        );
+        assert!(opus_mono_args.windows(2).any(|w| w == ["-b:a", "256k"]));
+
+        // End-to-end ffmpeg encoding verification
+        if binary_in_path("ffmpeg") {
+            let dir = tempfile::tempdir().unwrap();
+
+            // 1. Ogg 96 kHz stereo with default 320k bitrate
+            cfg.audio.format = OutputFormat::Ogg;
+            let raw_96k = vec![0u8; 9_600 * spec_ogg_96k.bytes_per_frame()];
+            let out_ogg_96k = dir.path().join("hires_96k.ogg");
+            encode_and_tag_audio_with_plan(
+                &raw_96k,
+                &spec_ogg_96k,
+                &meta,
+                &cfg,
+                &out_ogg_96k,
+                None,
+                None,
+                &[],
+                MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Ogg),
+            )
+            .await
+            .expect("Ogg 96 kHz stereo should encode cleanly via output -ar 48000");
+            assert!(std::fs::metadata(&out_ogg_96k).unwrap().len() > 0);
+
+            // 2. Ogg 48 kHz mono with default 320k bitrate (clamped <= 240k)
+            let raw_mono = vec![0u8; 4_800 * spec_mono.bytes_per_frame()];
+            let out_ogg_mono = dir.path().join("mono_48k.ogg");
+            encode_and_tag_audio_with_plan(
+                &raw_mono,
+                &spec_mono,
+                &meta,
+                &cfg,
+                &out_ogg_mono,
+                None,
+                None,
+                &[],
+                MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Ogg),
+            )
+            .await
+            .expect("Ogg 48 kHz mono with 320k default should encode cleanly via 240k clamp");
+            assert!(std::fs::metadata(&out_ogg_mono).unwrap().len() > 0);
+
+            // 3. Ogg 22.05 kHz stereo with default 320k bitrate (resampled to 44.1 kHz)
+            let raw_low = vec![0u8; 2_205 * spec_ogg_low.bytes_per_frame()];
+            let out_ogg_low = dir.path().join("low_22k.ogg");
+            encode_and_tag_audio_with_plan(
+                &raw_low,
+                &spec_ogg_low,
+                &meta,
+                &cfg,
+                &out_ogg_low,
+                None,
+                None,
+                &[],
+                MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Ogg),
+            )
+            .await
+            .expect("Ogg 22.05 kHz stereo should encode cleanly via output -ar 44100");
+            assert!(std::fs::metadata(&out_ogg_low).unwrap().len() > 0);
+
+            // 4. Opus 48 kHz mono with default 320k bitrate (clamped <= 256k)
+            cfg.audio.format = OutputFormat::Opus;
+            let out_opus_mono = dir.path().join("mono_48k.opus");
+            encode_and_tag_audio_with_plan(
+                &raw_mono,
+                &spec_mono,
+                &meta,
+                &cfg,
+                &out_opus_mono,
+                None,
+                None,
+                &[],
+                MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Opus),
+            )
+            .await
+            .expect("Opus 48 kHz mono with 320k default should encode cleanly via 256k clamp");
+            assert!(std::fs::metadata(&out_opus_mono).unwrap().len() > 0);
         }
     }
 }
