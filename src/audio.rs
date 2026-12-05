@@ -442,6 +442,103 @@ pub fn trim_silence_bytes<'a>(
     &aligned[start_frame * frame_bytes..end_frame * frame_bytes]
 }
 
+pub const DEFAULT_SILENCE_THRESHOLD_DB: f32 = -80.0;
+
+pub fn sanitize_silence_threshold_db(threshold_db: f32) -> f32 {
+    if threshold_db.is_nan() || threshold_db >= 0.0 {
+        DEFAULT_SILENCE_THRESHOLD_DB
+    } else {
+        threshold_db
+    }
+}
+
+fn db_to_linear(threshold_db: f32) -> f64 {
+    let db = sanitize_silence_threshold_db(threshold_db) as f64;
+    10.0_f64.powf(db / 20.0).clamp(0.0, 1.0)
+}
+
+fn frames_to_ms(frames: u64, sample_rate: u32) -> u64 {
+    let rate = sample_rate.max(1) as u64;
+    frames.saturating_mul(1000) / rate
+}
+
+/// Zero-allocation, frame-accurate real-time PCM silence analyzer across S16, S24, S32, and F32.
+#[derive(Debug, Clone)]
+pub struct SilenceTracker {
+    threshold_linear: f64,
+    total_frames: u64,
+    audible_frames: u64,
+    continuous_silence_frames: u64,
+    pub audible_ms: u64,
+    pub continuous_silence_ms: u64,
+    pub ever_audible: bool,
+}
+
+impl Default for SilenceTracker {
+    fn default() -> Self {
+        Self::new(DEFAULT_SILENCE_THRESHOLD_DB)
+    }
+}
+
+impl SilenceTracker {
+    pub fn new(threshold_db: f32) -> Self {
+        Self {
+            threshold_linear: db_to_linear(threshold_db),
+            total_frames: 0,
+            audible_frames: 0,
+            continuous_silence_frames: 0,
+            audible_ms: 0,
+            continuous_silence_ms: 0,
+            ever_audible: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.total_frames = 0;
+        self.audible_frames = 0;
+        self.continuous_silence_frames = 0;
+        self.audible_ms = 0;
+        self.continuous_silence_ms = 0;
+        self.ever_audible = false;
+    }
+
+    /// Fraction of analyzed frames that exceeded the silence threshold (`0.0..=1.0`).
+    pub fn audible_ratio(&self) -> f32 {
+        if self.total_frames == 0 {
+            0.0
+        } else {
+            (self.audible_frames as f64 / self.total_frames as f64) as f32
+        }
+    }
+
+    /// Analyze a raw little-endian PCM chunk in-place without allocating.
+    pub fn analyze_chunk(&mut self, bytes: &[u8], spec: &PcmSpec) {
+        let frame_bytes = spec.bytes_per_frame();
+        if frame_bytes == 0 {
+            return;
+        }
+        let chunk_frames = bytes.len() / frame_bytes;
+        if chunk_frames == 0 {
+            return;
+        }
+
+        let aligned = &bytes[..chunk_frames * frame_bytes];
+        for frame in aligned.chunks_exact(frame_bytes) {
+            self.total_frames += 1;
+            if frame_exceeds_threshold(frame, spec.format, self.threshold_linear) {
+                self.audible_frames += 1;
+                self.ever_audible = true;
+                self.continuous_silence_frames = 0;
+            } else {
+                self.continuous_silence_frames += 1;
+            }
+        }
+
+        self.audible_ms = frames_to_ms(self.audible_frames, spec.sample_rate);
+        self.continuous_silence_ms = frames_to_ms(self.continuous_silence_frames, spec.sample_rate);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,5 +751,173 @@ mod tests {
         assert_eq!(decode_s24(5), 8_388_607);
         assert_eq!(decode_s24(6), -8_388_608);
         assert_eq!(decode_s24(7), 0);
+    }
+
+    fn make_pcm_frames(spec: &PcmSpec, frames: usize, normalized_amp: f64) -> Vec<u8> {
+        let channels = spec.channels as usize;
+        let mut out = Vec::with_capacity(frames * spec.bytes_per_frame());
+        for frame_idx in 0..frames {
+            let sign = if frame_idx % 2 == 0 { 1.0 } else { -1.0 };
+            let val = sign * normalized_amp;
+            for _ in 0..channels {
+                match spec.format {
+                    SampleFormat::S16 => {
+                        let s = (val * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16;
+                        out.extend_from_slice(&s.to_le_bytes());
+                    }
+                    SampleFormat::S24 => {
+                        let s = (val * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+                        out.extend_from_slice(&encode_s24_le(s));
+                    }
+                    SampleFormat::S32 => {
+                        let s = (val * 2_147_483_648.0)
+                            .round()
+                            .clamp(-2_147_483_648.0, 2_147_483_647.0)
+                            as i32;
+                        out.extend_from_slice(&s.to_le_bytes());
+                    }
+                    SampleFormat::F32 => {
+                        out.extend_from_slice(&(val as f32).to_le_bytes());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn silence_tracker_handles_zero_below_threshold_and_audible_across_all_formats() {
+        for format in [
+            SampleFormat::S16,
+            SampleFormat::S24,
+            SampleFormat::S32,
+            SampleFormat::F32,
+        ] {
+            let spec = PcmSpec::new(48_000, 2, format);
+
+            // 1. Digital zero (500 ms)
+            let mut tracker = SilenceTracker::new(-80.0);
+            assert!((tracker.threshold_linear - 1e-4).abs() < 1e-7);
+            let zeros = vec![0u8; 24_000 * spec.bytes_per_frame()];
+            tracker.analyze_chunk(&zeros, &spec);
+            assert!(!tracker.ever_audible);
+            assert_eq!(tracker.audible_ms, 0);
+            assert_eq!(tracker.continuous_silence_ms, 500);
+            assert_eq!(tracker.audible_ratio(), 0.0);
+
+            // 2. Below-threshold dither/noise (-90 dBFS -> ~3.16e-5 < 1e-4)
+            let quiet = make_pcm_frames(&spec, 24_000, 3.16e-5);
+            tracker.analyze_chunk(&quiet, &spec);
+            assert!(
+                !tracker.ever_audible,
+                "format={format:?} should stay silent"
+            );
+            assert_eq!(tracker.audible_ms, 0);
+            assert_eq!(tracker.continuous_silence_ms, 1000);
+            assert_eq!(tracker.audible_ratio(), 0.0);
+
+            // 3. Audible signal (500 ms at -6 dBFS -> ~0.5 amplitude)
+            let loud = make_pcm_frames(&spec, 24_000, 0.5);
+            tracker.analyze_chunk(&loud, &spec);
+            assert!(tracker.ever_audible, "format={format:?} must be audible");
+            assert_eq!(tracker.audible_ms, 500);
+            assert_eq!(tracker.continuous_silence_ms, 0);
+            assert!((tracker.audible_ratio() - (1.0 / 3.0)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn silence_tracker_tracks_mid_track_silence_and_resets_on_signal_return() {
+        let spec = PcmSpec::new(48_000, 2, SampleFormat::F32);
+        let mut tracker = SilenceTracker::new(-80.0);
+
+        // 200 ms leading silence
+        tracker.analyze_chunk(&make_pcm_frames(&spec, 9_600, 0.0), &spec);
+        assert!(!tracker.ever_audible);
+        assert_eq!(tracker.continuous_silence_ms, 200);
+
+        // Non-finite F32 samples (NaN/Inf) are treated as silent
+        let mut bad_f32 = Vec::new();
+        for s in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            bad_f32.extend_from_slice(&s.to_le_bytes());
+        }
+        tracker.analyze_chunk(&bad_f32, &spec);
+        assert!(!tracker.ever_audible);
+
+        // 500 ms audible
+        tracker.analyze_chunk(&make_pcm_frames(&spec, 24_000, 0.25), &spec);
+        assert!(tracker.ever_audible);
+        assert_eq!(tracker.audible_ms, 500);
+        assert_eq!(tracker.continuous_silence_ms, 0);
+
+        // 1500 ms mid-track silence
+        tracker.analyze_chunk(&make_pcm_frames(&spec, 72_000, 0.0), &spec);
+        assert_eq!(tracker.continuous_silence_ms, 1500);
+
+        // Signal returns for 300 ms -> continuous_silence resets
+        tracker.analyze_chunk(&make_pcm_frames(&spec, 14_400, 0.1), &spec);
+        assert_eq!(tracker.continuous_silence_ms, 0);
+        assert_eq!(tracker.audible_ms, 800);
+
+        // Another shorter 400 ms silence
+        tracker.analyze_chunk(&make_pcm_frames(&spec, 19_200, 0.0), &spec);
+        assert_eq!(tracker.continuous_silence_ms, 400);
+        // Total = 200 + 500 + 1500 + 300 + 400 = 2900 ms (+ 2 bad frames); audible = 800 ms
+        assert!((tracker.audible_ratio() - (800.0 / 2900.0)).abs() < 1e-4);
+
+        tracker.reset();
+        assert!(!tracker.ever_audible);
+        assert_eq!(tracker.audible_ms, 0);
+        assert_eq!(tracker.continuous_silence_ms, 0);
+        assert_eq!(tracker.audible_ratio(), 0.0);
+    }
+
+    #[test]
+    fn silence_tracker_fractional_chunks_avoid_integer_truncation_drift() {
+        // 44.1 kHz with 256-frame chunks (~5.80499 ms each):
+        // Naive per-chunk integer ms truncation would drop 0.805 ms/chunk (~14% error!).
+        // 441 chunks * 256 frames = 112_896 frames = 2560 ms exact.
+        let spec = PcmSpec::new(44_100, 2, SampleFormat::S16);
+        let mut tracker = SilenceTracker::new(-80.0);
+        let silent_chunk = vec![0u8; 256 * spec.bytes_per_frame()];
+        for _ in 0..441 {
+            tracker.analyze_chunk(&silent_chunk, &spec);
+        }
+        assert_eq!(tracker.continuous_silence_ms, 2560);
+
+        let loud_chunk = make_pcm_frames(&spec, 256, 0.25);
+        for _ in 0..441 {
+            tracker.analyze_chunk(&loud_chunk, &spec);
+        }
+        assert_eq!(tracker.audible_ms, 2560);
+        assert_eq!(tracker.continuous_silence_ms, 0);
+        assert!((tracker.audible_ratio() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn silence_tracker_sanitizes_invalid_and_extreme_threshold_db() {
+        let default_linear = db_to_linear(DEFAULT_SILENCE_THRESHOLD_DB);
+        assert!((default_linear - 1e-4).abs() < 1e-7);
+
+        // NaN, 0.0, positive values, and +inf fall back to the safe -80.0 dBFS default
+        for invalid_db in [f32::NAN, 0.0, 6.0, f32::INFINITY] {
+            let tracker = SilenceTracker::new(invalid_db);
+            assert!(
+                (tracker.threshold_linear - default_linear).abs() < 1e-7,
+                "invalid threshold_db={invalid_db:?} should fall back to default"
+            );
+        }
+
+        // -inf dBFS is valid (0.0 linear): only exact digital zero is silent, smallest non-zero sample is audible
+        let mut neg_inf = SilenceTracker::new(f32::NEG_INFINITY);
+        assert_eq!(neg_inf.threshold_linear, 0.0);
+        let spec = PcmSpec::new(48_000, 2, SampleFormat::S16);
+        let zeros = vec![0u8; 480 * spec.bytes_per_frame()];
+        neg_inf.analyze_chunk(&zeros, &spec);
+        assert!(!neg_inf.ever_audible);
+
+        let tiny = PcmBuffer::from_i16_samples(48_000, 2, &[1, 0, 0, -1]);
+        neg_inf.analyze_chunk(tiny.as_bytes(), &spec);
+        assert!(neg_inf.ever_audible);
     }
 }

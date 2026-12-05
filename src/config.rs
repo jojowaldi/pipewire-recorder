@@ -81,6 +81,18 @@ completeness:
   duration_tolerance_ms: 3000
   min_completion_ratio: 0.97
   allow_pause: false
+  # Detect silent audio streams (remote playback device / muted stream)
+  silence_detection:
+    enabled: true
+    threshold_db: -80.0
+    # MPRIS Playing with 0 ms audio & missing/suspended PipeWire node (remote playback; 0 = disabled)
+    no_stream_timeout_ms: 5000
+    # Continuous silence from track start before aborting (0 = disabled)
+    max_leading_silence_ms: 10000
+    # Continuous silence mid-track before aborting (0 = disabled)
+    max_mid_track_silence_ms: 15000
+    # Finalize-time guard: minimum fraction of audible frames required to save
+    min_audible_ratio: 0.05
 
 # Audio encoding & capture process lifecycle
 audio:
@@ -401,12 +413,51 @@ impl VirtualSinkConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct SilenceDetectionConfig {
+    pub enabled: bool,
+    pub threshold_db: f32,
+    pub no_stream_timeout_ms: u64,
+    pub max_leading_silence_ms: u64,
+    pub max_mid_track_silence_ms: u64,
+    pub min_audible_ratio: f32,
+}
+
+impl SilenceDetectionConfig {
+    pub fn effective_min_audible_ratio(&self) -> f32 {
+        if !self.min_audible_ratio.is_finite() {
+            Self::default().min_audible_ratio
+        } else {
+            self.min_audible_ratio.clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn effective_threshold_db(&self) -> f32 {
+        crate::audio::sanitize_silence_threshold_db(self.threshold_db)
+    }
+}
+
+impl Default for SilenceDetectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_db: crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+            no_stream_timeout_ms: 5000,
+            max_leading_silence_ms: 10000,
+            max_mid_track_silence_ms: 15000,
+            min_audible_ratio: 0.05,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct CompletenessConfig {
     pub max_start_offset_ms: u64,
     pub track_end_grace_ms: u64,
     pub duration_tolerance_ms: u64,
     pub min_completion_ratio: f64,
     pub allow_pause: bool,
+    pub silence_detection: SilenceDetectionConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -515,6 +566,7 @@ impl Default for CompletenessConfig {
             duration_tolerance_ms: 3000,
             min_completion_ratio: 0.97,
             allow_pause: false,
+            silence_detection: SilenceDetectionConfig::default(),
         }
     }
 }
@@ -1136,5 +1188,126 @@ mod tests {
             Config::load_from_path(&example_json).unwrap(),
             Config::default()
         );
+    }
+
+    #[test]
+    fn silence_detection_defaults_and_backwards_compatible_parsing() {
+        let cfg = Config::default();
+        let sd = &cfg.completeness.silence_detection;
+        assert!(sd.enabled);
+        assert_eq!(sd.threshold_db, -80.0);
+        assert_eq!(sd.no_stream_timeout_ms, 5000);
+        assert_eq!(sd.max_leading_silence_ms, 10000);
+        assert_eq!(sd.max_mid_track_silence_ms, 15000);
+        assert_eq!(sd.min_audible_ratio, 0.05);
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Legacy YAML without silence_detection under completeness still parses with defaults
+        let legacy_yaml = dir.path().join("legacy.yaml");
+        std::fs::write(
+            &legacy_yaml,
+            "completeness:\n  max_start_offset_ms: 1000\n  allow_pause: true\n",
+        )
+        .unwrap();
+        let loaded_legacy = Config::load_from_path(&legacy_yaml).unwrap();
+        assert_eq!(loaded_legacy.completeness.max_start_offset_ms, 1000);
+        assert!(loaded_legacy.completeness.allow_pause);
+        assert_eq!(
+            loaded_legacy.completeness.silence_detection,
+            SilenceDetectionConfig::default()
+        );
+
+        // Partial silence_detection block populates omitted fields with defaults
+        let partial_yaml = dir.path().join("partial.yaml");
+        std::fs::write(
+            &partial_yaml,
+            "completeness:\n  silence_detection:\n    enabled: false\n    no_stream_timeout_ms: 0\n",
+        )
+        .unwrap();
+        let loaded_partial = Config::load_from_path(&partial_yaml).unwrap();
+        assert!(!loaded_partial.completeness.silence_detection.enabled);
+        assert_eq!(
+            loaded_partial
+                .completeness
+                .silence_detection
+                .no_stream_timeout_ms,
+            0
+        );
+        assert_eq!(
+            loaded_partial.completeness.silence_detection.threshold_db,
+            -80.0
+        );
+        assert_eq!(
+            loaded_partial
+                .completeness
+                .silence_detection
+                .max_leading_silence_ms,
+            10000
+        );
+        assert_eq!(
+            loaded_partial
+                .completeness
+                .silence_detection
+                .max_mid_track_silence_ms,
+            15000
+        );
+        assert_eq!(
+            loaded_partial
+                .completeness
+                .silence_detection
+                .min_audible_ratio,
+            0.05
+        );
+
+        // JSON roundtrip preserves custom silence_detection settings
+        let json_path = dir.path().join("custom.json");
+        let mut custom = Config::default();
+        custom.completeness.silence_detection = SilenceDetectionConfig {
+            enabled: false,
+            threshold_db: -72.0,
+            no_stream_timeout_ms: 3000,
+            max_leading_silence_ms: 8000,
+            max_mid_track_silence_ms: 12000,
+            min_audible_ratio: 0.1,
+        };
+        custom.save(&json_path).unwrap();
+        assert_eq!(Config::load_from_path(&json_path).unwrap(), custom);
+    }
+
+    #[test]
+    fn silence_detection_config_sanitizes_out_of_range_and_non_finite_values() {
+        let mut sd = SilenceDetectionConfig {
+            min_audible_ratio: 0.25,
+            ..Default::default()
+        };
+
+        // min_audible_ratio clamping & non-finite fallback
+        assert_eq!(sd.effective_min_audible_ratio(), 0.25);
+        sd.min_audible_ratio = 1.5;
+        assert_eq!(sd.effective_min_audible_ratio(), 1.0);
+        sd.min_audible_ratio = -0.2;
+        assert_eq!(sd.effective_min_audible_ratio(), 0.0);
+        sd.min_audible_ratio = f32::NAN;
+        assert_eq!(sd.effective_min_audible_ratio(), 0.05);
+        sd.min_audible_ratio = f32::INFINITY;
+        assert_eq!(sd.effective_min_audible_ratio(), 0.05);
+        sd.min_audible_ratio = f32::NEG_INFINITY;
+        assert_eq!(sd.effective_min_audible_ratio(), 0.05);
+
+        // threshold_db validation: negative finite & -inf kept; 0, positive, +inf, NaN fall back to -80.0
+        sd.threshold_db = -65.0;
+        assert_eq!(sd.effective_threshold_db(), -65.0);
+        sd.threshold_db = f32::NEG_INFINITY;
+        assert!(sd.effective_threshold_db().is_infinite());
+        assert!(sd.effective_threshold_db().is_sign_negative());
+        for invalid in [0.0, 3.0, f32::INFINITY, f32::NAN] {
+            sd.threshold_db = invalid;
+            assert_eq!(
+                sd.effective_threshold_db(),
+                -80.0,
+                "threshold_db={invalid:?} should fall back to -80.0"
+            );
+        }
     }
 }

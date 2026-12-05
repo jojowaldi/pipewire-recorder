@@ -182,6 +182,38 @@ in
               default = false;
               description = "Whether mid-track pausing keeps the take valid (false ensures splice-free captures).";
             };
+            silence_detection = {
+              enabled = lib.mkOption {
+                type = lib.types.bool;
+                default = true;
+                description = "Detect silent audio streams (remote playback device / muted stream) and discard silent automatic takes.";
+              };
+              threshold_db = lib.mkOption {
+                type = lib.types.float;
+                default = -80.0;
+                description = "Amplitude threshold in dBFS below which audio frames are treated as silence.";
+              };
+              no_stream_timeout_ms = lib.mkOption {
+                type = lib.types.ints.unsigned;
+                default = 5000;
+                description = "Timeout (ms) when MPRIS is Playing with 0 ms audio and a missing/suspended PipeWire node (0 disables it).";
+              };
+              max_leading_silence_ms = lib.mkOption {
+                type = lib.types.ints.unsigned;
+                default = 10000;
+                description = "Maximum continuous silence (ms) from track start before aborting an automatic take (0 disables it).";
+              };
+              max_mid_track_silence_ms = lib.mkOption {
+                type = lib.types.ints.unsigned;
+                default = 15000;
+                description = "Maximum continuous silence (ms) mid-track before aborting an automatic take (0 disables it).";
+              };
+              min_audible_ratio = lib.mkOption {
+                type = lib.types.float;
+                default = 0.05;
+                description = "Minimum fraction of audible frames (0.0-1.0) required at finalization to save an automatic take.";
+              };
+            };
           };
 
           audio = {

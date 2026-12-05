@@ -36,6 +36,12 @@ reason:
   not_bit_exact:
     en: "recording is not bit-exact: %{detail}"
     de: "Aufnahme ist nicht bit-exakt: %{detail}"
+  stream_silent_no_audio:
+    en: "no local audio stream (playing on another device or muted)"
+    de: "kein lokaler Audiostream (Wiedergabe auf anderem Gerät oder stummgeschaltet)"
+  stream_silent_pcm:
+    en: "audio stream is silent for %{duration}, skipping silent take"
+    de: "Audiostream ist seit %{duration} stumm, leere Aufnahme wird verworfen"
 error:
   save_index:
     en: "could not save the recordings index: %{err}"

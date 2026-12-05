@@ -12,7 +12,8 @@ use zbus::message::Type;
 use zbus::{Connection, MatchRule, MessageStream};
 
 use crate::audio::{
-    BitExactStatus, DEFAULT_FALLBACK_CHANNELS, PcmBuffer, PcmSpec, negotiate_pcm_spec,
+    BitExactStatus, DEFAULT_FALLBACK_CHANNELS, PcmBuffer, PcmSpec, SilenceTracker,
+    negotiate_pcm_spec,
 };
 use crate::config::Config;
 use crate::enrichment::{EnrichmentClient, PROVIDER_LRCLIB, TrackLookupQuery, write_lrc_sidecar};
@@ -40,6 +41,9 @@ use crate::tagger::{CoverArtCache, encode_and_tag_audio, fetch_cover_art};
 
 /// A take with at most this much audio has just started: position resets and stops here are not user actions.
 const JUST_STARTED_MS: u64 = 1500;
+
+/// Minimum continuous silence (ms) before reporting `stream_silent: true` in IPC track state.
+pub const STREAM_SILENT_WARNING_MS: u64 = 2_000;
 
 // shortcut: manual takes buffer PCM in RAM (~512 MiB cap); stream to a temp file if multi-hour manual sessions are needed
 const MAX_MANUAL_PCM_BYTES: usize = 512 * 1024 * 1024;
@@ -79,14 +83,30 @@ impl Drop for PathReservation {
 pub enum InvalidationReason {
     Advertisement,
     Duplicate(PathBuf),
-    IncompleteStart { offset_ms: u64, max_allowed_ms: u64 },
-    SeekDetected { jump_ms: i64 },
+    IncompleteStart {
+        offset_ms: u64,
+        max_allowed_ms: u64,
+    },
+    SeekDetected {
+        jump_ms: i64,
+    },
     PausedMidTrack,
     VolumeAttenuated,
-    PlaybackRateChanged { rate_milli: u32 },
-    TooShort { captured_ms: u64, expected_ms: u64 },
+    PlaybackRateChanged {
+        rate_milli: u32,
+    },
+    TooShort {
+        captured_ms: u64,
+        expected_ms: u64,
+    },
     MissingMetadata,
-    NotBitExact { detail: String },
+    NotBitExact {
+        detail: String,
+    },
+    StreamSilent {
+        silent_ms: u64,
+        no_audio_stream: bool,
+    },
 }
 
 impl std::fmt::Display for InvalidationReason {
@@ -141,6 +161,18 @@ impl InvalidationReason {
             Self::NotBitExact { detail } => {
                 t!("reason.not_bit_exact", locale = locale, detail = detail)
             }
+            Self::StreamSilent {
+                no_audio_stream: true,
+                ..
+            } => t!("reason.stream_silent_no_audio", locale = locale),
+            Self::StreamSilent {
+                silent_ms,
+                no_audio_stream: false,
+            } => t!(
+                "reason.stream_silent_pcm",
+                locale = locale,
+                duration = secs(*silent_ms as i64)
+            ),
         }
         .into_owned()
     }
@@ -171,6 +203,8 @@ pub struct RecordingSession {
     pub meta: TrackMetadata,
     pub pcm: PcmBuffer,
     pub bit_exact: BitExactStatus,
+    pub started_at: Instant,
+    pub last_pcm_at: Option<Instant>,
     pub started_at_offset_ms: u64,
     pub invalidated: Option<InvalidationReason>,
     pub skip_buffering: bool,
@@ -178,6 +212,7 @@ pub struct RecordingSession {
     pub last_position_at: Instant,
     pub manual: bool,
     pub has_mpris_metadata: bool,
+    pub silence: SilenceTracker,
 }
 
 impl RecordingSession {
@@ -188,19 +223,24 @@ impl RecordingSession {
         started_at_offset_ms: u64,
         position_us: i64,
         skip_reason: Option<InvalidationReason>,
+        silence_threshold_db: f32,
     ) -> Self {
+        let now = Instant::now();
         let skip_buffering = skip_reason.is_some();
         Self {
             meta,
             pcm: PcmBuffer::new(spec),
             bit_exact,
+            started_at: now,
+            last_pcm_at: None,
             started_at_offset_ms,
             invalidated: skip_reason,
             skip_buffering,
             last_known_position_us: position_us,
-            last_position_at: Instant::now(),
+            last_position_at: now,
             manual: false,
             has_mpris_metadata: true,
+            silence: SilenceTracker::new(silence_threshold_db),
         }
     }
 
@@ -209,27 +249,74 @@ impl RecordingSession {
         has_mpris_metadata: bool,
         spec: PcmSpec,
         bit_exact: BitExactStatus,
+        silence_threshold_db: f32,
     ) -> Self {
+        let now = Instant::now();
         Self {
             meta,
             pcm: PcmBuffer::new(spec),
             bit_exact,
+            started_at: now,
+            last_pcm_at: None,
             started_at_offset_ms: 0,
             invalidated: None,
             skip_buffering: false,
             last_known_position_us: 0,
-            last_position_at: Instant::now(),
+            last_position_at: now,
             manual: true,
             has_mpris_metadata,
+            silence: SilenceTracker::new(silence_threshold_db),
         }
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) {
+        let before = self.pcm.len_bytes();
         if self.manual {
             self.pcm.push_bytes_capped(bytes, MAX_MANUAL_PCM_BYTES);
         } else if !self.skip_buffering && self.invalidated.is_none() {
             self.pcm.push_bytes(bytes);
+        } else {
+            return;
         }
+        let pushed = self.pcm.len_bytes().saturating_sub(before);
+        if pushed > 0 {
+            self.last_pcm_at = Some(Instant::now());
+            self.silence.analyze_chunk(&bytes[..pushed], &self.pcm.spec);
+        }
+    }
+
+    pub fn live_silence_state(
+        &self,
+        recording_enabled: bool,
+        is_paused: bool,
+        node_running: bool,
+        now: Instant,
+    ) -> (bool, u64) {
+        if let Some(InvalidationReason::StreamSilent { silent_ms, .. }) = self.invalidated {
+            return (true, silent_ms);
+        }
+        if !self.manual
+            && (self.invalidated.is_some()
+                || self.skip_buffering
+                || !recording_enabled
+                || is_paused)
+        {
+            return (false, 0);
+        }
+
+        let silent_ms = if !node_running {
+            if self.captured_ms() == 0 {
+                now.saturating_duration_since(self.started_at).as_millis() as u64
+            } else {
+                let stall_ms = now
+                    .saturating_duration_since(self.last_pcm_at.unwrap_or(self.started_at))
+                    .as_millis() as u64;
+                self.silence.continuous_silence_ms.saturating_add(stall_ms)
+            }
+        } else {
+            self.silence.continuous_silence_ms
+        };
+        (silent_ms >= STREAM_SILENT_WARNING_MS, silent_ms)
     }
 
     pub fn is_at_manual_limit(&self) -> bool {
@@ -279,14 +366,21 @@ impl RecordingSession {
 
     /// Drops what was captured so far; a stopped player that plays again starts the track from 0.
     pub fn restart_take(&mut self) {
+        let now = Instant::now();
         self.pcm.clear();
+        self.silence.reset();
+        self.started_at = now;
+        self.last_pcm_at = None;
         self.last_known_position_us = 0;
-        self.last_position_at = Instant::now();
+        self.last_position_at = now;
     }
 
     pub fn reset_spec(&mut self, spec: PcmSpec, bit_exact: BitExactStatus) {
         self.pcm = PcmBuffer::new(spec);
         self.bit_exact = bit_exact;
+        self.silence.reset();
+        self.started_at = Instant::now();
+        self.last_pcm_at = None;
     }
 }
 
@@ -333,7 +427,150 @@ pub fn validate_completeness(
         });
     }
 
+    let sd = &config.completeness.silence_detection;
+    let min_audible_ratio = sd.effective_min_audible_ratio();
+    if !session.manual
+        && sd.enabled
+        && (!session.silence.ever_audible || session.silence.audible_ratio() < min_audible_ratio)
+    {
+        let silent_ms = if !session.silence.ever_audible {
+            captured_ms
+        } else {
+            captured_ms.saturating_sub(session.silence.audible_ms)
+        };
+        return Err(InvalidationReason::StreamSilent {
+            silent_ms,
+            no_audio_stream: false,
+        });
+    }
+
     Ok(())
+}
+
+/// Layer 1 silence check: invalidate automatic takes when no running local PipeWire node delivers
+/// audio within `no_stream_timeout_ms` at track start, or when the stream disappears/stalls
+/// after bytes arrived (using `max_leading_silence_ms` before audio begins, or
+/// `max_mid_track_silence_ms` mid-track).
+fn check_no_audio_stream_timeout(
+    session: &mut RecordingSession,
+    config: &Config,
+    recording_enabled: bool,
+    is_paused: bool,
+    current_pw_node: Option<&PipeWireNode>,
+    now: Instant,
+) -> bool {
+    let sd = &config.completeness.silence_detection;
+    if !sd.enabled
+        || session.manual
+        || !recording_enabled
+        || session.skip_buffering
+        || session.invalidated.is_some()
+        || is_paused
+    {
+        return false;
+    }
+
+    let node_running = current_pw_node.is_some_and(|n| n.state == NodeState::Running);
+    if node_running {
+        return false;
+    }
+
+    if session.captured_ms() == 0 {
+        if sd.no_stream_timeout_ms == 0 {
+            return false;
+        }
+        let elapsed_ms = now
+            .saturating_duration_since(session.started_at)
+            .as_millis() as u64;
+        if elapsed_ms >= sd.no_stream_timeout_ms {
+            warn!(
+                title = %session.meta.title,
+                elapsed_ms,
+                node_state = ?current_pw_node.map(|n| n.state),
+                "Invalidating take: no local running PipeWire audio stream"
+            );
+            session.invalidate(InvalidationReason::StreamSilent {
+                silent_ms: elapsed_ms,
+                no_audio_stream: true,
+            });
+            return true;
+        }
+    } else {
+        let limit_ms = if !session.silence.ever_audible {
+            sd.max_leading_silence_ms
+        } else {
+            sd.max_mid_track_silence_ms
+        };
+        if limit_ms == 0 {
+            return false;
+        }
+        let stall_ms = now
+            .saturating_duration_since(session.last_pcm_at.unwrap_or(session.started_at))
+            .as_millis() as u64;
+        let total_silent_ms = session
+            .silence
+            .continuous_silence_ms
+            .saturating_add(stall_ms);
+        if total_silent_ms >= limit_ms {
+            warn!(
+                title = %session.meta.title,
+                stall_ms,
+                silent_ms = total_silent_ms,
+                ever_audible = session.silence.ever_audible,
+                node_state = ?current_pw_node.map(|n| n.state),
+                "Invalidating take: local PipeWire audio stream disappeared/stalled"
+            );
+            session.invalidate(InvalidationReason::StreamSilent {
+                silent_ms: total_silent_ms,
+                no_audio_stream: true,
+            });
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Layer 2 silence check: invalidate automatic takes on prolonged leading or mid-track PCM silence.
+fn check_live_pcm_silence(
+    session: &mut RecordingSession,
+    config: &Config,
+    recording_enabled: bool,
+    is_paused: bool,
+) -> bool {
+    let sd = &config.completeness.silence_detection;
+    if !sd.enabled
+        || session.manual
+        || !recording_enabled
+        || session.skip_buffering
+        || session.invalidated.is_some()
+        || is_paused
+    {
+        return false;
+    }
+
+    let limit_ms = if !session.silence.ever_audible {
+        sd.max_leading_silence_ms
+    } else {
+        sd.max_mid_track_silence_ms
+    };
+    let silent_ms = session.silence.continuous_silence_ms;
+
+    if limit_ms > 0 && silent_ms >= limit_ms {
+        warn!(
+            title = %session.meta.title,
+            silent_ms,
+            ever_audible = session.silence.ever_audible,
+            "Invalidating take: PCM audio stream is silent"
+        );
+        session.invalidate(InvalidationReason::StreamSilent {
+            silent_ms,
+            no_audio_stream: false,
+        });
+        return true;
+    }
+
+    false
 }
 
 fn audit_bit_exact(
@@ -689,6 +926,7 @@ async fn emit_snapshot_if_changed(
 ) {
     let Some(emitter) = emitter else { return };
     let index_count = index.lock().await.entries.len();
+    let node_running = current_pw_node.is_some_and(|n| n.state == NodeState::Running);
     let event = IpcEvent::Snapshot {
         capabilities: IPC_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
         recording_enabled,
@@ -703,6 +941,7 @@ async fn emit_snapshot_if_changed(
         bit_exact_strict: config.stream.bit_exact.strict,
         bit_exact_status: bit_exact_status.cloned(),
         bit_exact_detail: bit_exact_detail.map(str::to_string),
+        silence_detection_enabled: config.completeness.silence_detection.enabled,
         track_end_grace_ms: config.completeness.track_end_grace_ms,
         language: rust_i18n::locale().to_string(),
         enrichment_enabled: config.enrichment.enabled,
@@ -719,8 +958,9 @@ async fn emit_snapshot_if_changed(
             playback_node_name: config.stream.virtual_sink.playback_node_name(),
             routed: routed_stream.is_some(),
         },
-        track: active_session
-            .map(|s| IpcTrackState::from_session(s, recording_enabled, paused_since.is_some())),
+        track: active_session.map(|s| {
+            IpcTrackState::from_session(s, recording_enabled, paused_since.is_some(), node_running)
+        }),
         index_count,
     };
 
@@ -750,6 +990,7 @@ async fn run_daemon_inner(
         mpris_player = %config.stream.mpris_player,
         pipewire_target = %config.stream.pipewire_target,
         trim_silence = config.audio.trim_silence,
+        silence_detection_enabled = config.completeness.silence_detection.enabled,
         enforce_unity_volume = config.stream.enforce_unity_volume,
         virtual_sink_enabled = config.stream.virtual_sink.enabled,
         enrichment_enabled = config.enrichment.enabled,
@@ -1128,6 +1369,40 @@ async fn run_daemon_inner(
                             active_session.as_mut(),
                         );
                         if invalidated {
+                            maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                        }
+                    }
+                    IpcCommand::SetSilenceDetection { enabled } => {
+                        config.completeness.silence_detection.enabled = enabled;
+                        persist_setting(
+                            &config_path,
+                            "silence_detection.enabled",
+                            emitter.as_ref(),
+                            |c| c.completeness.silence_detection.enabled = enabled,
+                        );
+                        info!(
+                            enabled,
+                            "Updated completeness.silence_detection.enabled via IPC"
+                        );
+                        if enabled
+                            && let Some(ref mut session) = active_session
+                            && (check_no_audio_stream_timeout(
+                                session,
+                                &config,
+                                recording_enabled,
+                                paused_since.is_some(),
+                                current_pw_node.as_ref(),
+                                Instant::now(),
+                            ) || check_live_pcm_silence(
+                                session,
+                                &config,
+                                recording_enabled,
+                                paused_since.is_some(),
+                            ))
+                        {
+                            if let Some((pw, _)) = active_pw.take() {
+                                pw.stop().await;
+                            }
                             maybe_restore_clock_rate(&mut forced_clock_rate).await;
                         }
                     }
@@ -1513,15 +1788,46 @@ async fn run_daemon_inner(
             } => {
                 match pw_event {
                     PwStreamEvent::Bytes(bytes) => {
-                        let hit_manual_limit = if let Some(ref mut session) = active_session
-                            && (session.manual || recording_enabled)
+                        let mut hit_manual_limit = false;
+                        let mut invalidated_by_silence = false;
+                        if let Some(ref mut session) = active_session
+                            && (session.manual || (recording_enabled && paused_since.is_none()))
                         {
                             session.push_bytes(&bytes);
-                            session.is_at_manual_limit()
-                        } else {
-                            false
-                        };
-                        if hit_manual_limit {
+                            if session.manual {
+                                hit_manual_limit = session.is_at_manual_limit();
+                            } else {
+                                invalidated_by_silence = check_live_pcm_silence(
+                                    session,
+                                    &config,
+                                    recording_enabled,
+                                    paused_since.is_some(),
+                                );
+                            }
+                        }
+                        if invalidated_by_silence {
+                            if let Some((pw, _)) = active_pw.take() {
+                                pw.stop().await;
+                            }
+                            maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                            emit_snapshot_if_changed(
+                                emitter.as_ref(),
+                                &mut last_emitted,
+                                &config,
+                                recording_enabled,
+                                active_pw.is_some(),
+                                last_player.as_ref(),
+                                current_pw_node.as_ref(),
+                                bit_exact_status.as_ref(),
+                                bit_exact_detail.as_deref(),
+                                active_virtual_sink.as_ref(),
+                                routed_stream,
+                                active_session.as_ref(),
+                                paused_since,
+                                &index,
+                            )
+                            .await;
+                        } else if hit_manual_limit {
                             warn!(
                                 max_bytes = MAX_MANUAL_PCM_BYTES,
                                 "Manual recording reached in-memory buffer limit; saving and stopping"
@@ -2077,6 +2383,23 @@ async fn run_daemon_inner(
                     }
                 }
 
+                // Layer 1 silence detection: no running local PipeWire node producing audio
+                if let Some(ref mut session) = active_session
+                    && check_no_audio_stream_timeout(
+                        session,
+                        &config,
+                        recording_enabled,
+                        paused_since.is_some(),
+                        current_pw_node.as_ref(),
+                        Instant::now(),
+                    )
+                {
+                    if let Some((pw, _)) = active_pw.take() {
+                        pw.stop().await;
+                    }
+                    maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                }
+
                 let still_capturing = active_session.as_ref().is_some_and(|s| {
                     s.manual || (recording_enabled && !s.skip_buffering && paused_since.is_none())
                 });
@@ -2358,8 +2681,14 @@ async fn handle_snapshot(
                                 jump_ms: (snap.position_us - current.last_known_position_us) / 1000,
                             });
                         } else {
+                            let now = Instant::now();
                             current.last_known_position_us = snap.position_us;
-                            current.last_position_at = Instant::now();
+                            current.last_position_at = now;
+                            if current.captured_ms() == 0 {
+                                current.started_at = now;
+                            } else {
+                                current.last_pcm_at = Some(now);
+                            }
                         }
                     }
                     return;
@@ -2532,6 +2861,10 @@ async fn handle_snapshot(
                 offset_ms,
                 snap.position_us,
                 skip_reason,
+                config
+                    .completeness
+                    .silence_detection
+                    .effective_threshold_db(),
             );
             if !recording_enabled {
                 session.skip_buffering = true;
@@ -2548,41 +2881,56 @@ async fn handle_snapshot(
                 && let Some(session) = active_session.as_mut()
                 && !session.skip_buffering
             {
-                if validate_completeness(session, config).is_ok() {
-                    // Track reached its full length (e.g. end of album/queue)
-                    if let Some(finished) = active_session.take() {
-                        maybe_finalize_session(
-                            finished,
-                            config,
-                            index,
-                            index_path,
-                            art_cache,
-                            enrichment_client,
-                            save_tasks,
-                            emitter.cloned(),
-                        )
-                        .await;
-                    }
-                } else if snap.status == PlaybackStatus::Stopped && session.just_started() {
-                    // some players report Stopped for a moment while skipping to the next track;
-                    // start the take over instead of discarding it, so a replay from 0 is not saved twice
-                    session.restart_take();
-                } else if snap.status == PlaybackStatus::Stopped || !config.completeness.allow_pause
-                {
-                    let reason = if snap.status == PlaybackStatus::Stopped {
-                        InvalidationReason::TooShort {
-                            captured_ms: session.captured_ms(),
-                            expected_ms: session.meta.duration_ms(),
+                match validate_completeness(session, config) {
+                    Ok(()) => {
+                        // Track reached its full length (e.g. end of album/queue)
+                        if let Some(finished) = active_session.take() {
+                            maybe_finalize_session(
+                                finished,
+                                config,
+                                index,
+                                index_path,
+                                art_cache,
+                                enrichment_client,
+                                save_tasks,
+                                emitter.cloned(),
+                            )
+                            .await;
                         }
-                    } else {
-                        InvalidationReason::PausedMidTrack
-                    };
-                    info!(
-                        title = %session.meta.title,
-                        reason = %reason,
-                        "Discarding incomplete recording"
-                    );
-                    session.invalidate(reason);
+                    }
+                    Err(reason @ InvalidationReason::StreamSilent { .. }) => {
+                        info!(
+                            title = %session.meta.title,
+                            reason = %reason,
+                            "Discarding silent recording"
+                        );
+                        session.invalidate(reason);
+                    }
+                    Err(_) if snap.status == PlaybackStatus::Stopped && session.just_started() => {
+                        // some players report Stopped for a moment while skipping to the next track;
+                        // start the take over instead of discarding it, so a replay from 0 is not saved twice
+                        session.restart_take();
+                    }
+                    Err(_)
+                        if snap.status == PlaybackStatus::Stopped
+                            || !config.completeness.allow_pause =>
+                    {
+                        let reason = if snap.status == PlaybackStatus::Stopped {
+                            InvalidationReason::TooShort {
+                                captured_ms: session.captured_ms(),
+                                expected_ms: session.meta.duration_ms(),
+                            }
+                        } else {
+                            InvalidationReason::PausedMidTrack
+                        };
+                        info!(
+                            title = %session.meta.title,
+                            reason = %reason,
+                            "Discarding incomplete recording"
+                        );
+                        session.invalidate(reason);
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -3042,6 +3390,10 @@ async fn start_manual_recording(
         has_mpris_metadata,
         spec,
         session_bit_exact,
+        config
+            .completeness
+            .silence_detection
+            .effective_threshold_db(),
     ));
 }
 
@@ -3180,10 +3532,12 @@ mod tests {
             start_offset_ms,
             (start_offset_ms as i64) * 1000,
             None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
         );
         let frames = ((spec.sample_rate as u64) * captured_ms) / 1000;
         let samples = vec![1000i16; (frames as usize) * (spec.channels as usize)];
-        session.pcm = PcmBuffer::from_i16_samples(spec.sample_rate, spec.channels, &samples);
+        let buf = PcmBuffer::from_i16_samples(spec.sample_rate, spec.channels, &samples);
+        session.push_bytes(buf.as_bytes());
         session
     }
 
@@ -3248,6 +3602,38 @@ mod tests {
             }
             .localized("de"),
             "Aufnahme ist nicht bit-exakt: resampled (44100 Hz -> 48000 Hz)"
+        );
+        assert_eq!(
+            InvalidationReason::StreamSilent {
+                silent_ms: 5_000,
+                no_audio_stream: true,
+            }
+            .localized("en"),
+            "no local audio stream (playing on another device or muted)"
+        );
+        assert_eq!(
+            InvalidationReason::StreamSilent {
+                silent_ms: 5_000,
+                no_audio_stream: true,
+            }
+            .localized("de"),
+            "kein lokaler Audiostream (Wiedergabe auf anderem Gerät oder stummgeschaltet)"
+        );
+        assert_eq!(
+            InvalidationReason::StreamSilent {
+                silent_ms: 10_000,
+                no_audio_stream: false,
+            }
+            .localized("en"),
+            "audio stream is silent for 10.0 s, skipping silent take"
+        );
+        assert_eq!(
+            InvalidationReason::StreamSilent {
+                silent_ms: 15_000,
+                no_audio_stream: false,
+            }
+            .localized("de"),
+            "Audiostream ist seit 15,0 s stumm, leere Aufnahme wird verworfen"
         );
     }
 
@@ -3418,8 +3804,13 @@ mod tests {
     fn manual_session_is_immune_to_automatic_invalidations() {
         let meta = TrackMetadata::manual_fallback("System Output", 1_700_000_000);
         let spec = PcmSpec::new(44_100, 2, crate::audio::SampleFormat::S16);
-        let mut session =
-            RecordingSession::new_manual(meta, false, spec.clone(), BitExactStatus::Unverified);
+        let mut session = RecordingSession::new_manual(
+            meta,
+            false,
+            spec.clone(),
+            BitExactStatus::Unverified,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
         let chunk1 = PcmBuffer::from_i16_samples(44_100, 2, &[1000, -1000, 500, -500]);
         session.push_bytes(chunk1.as_bytes());
         assert!(session.manual);
@@ -3471,14 +3862,20 @@ mod tests {
             false,
             spec.clone(),
             BitExactStatus::Verified,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
         );
         adopt_mpris_metadata_for_manual(&mut mic_session, mpris_meta.clone(), true);
         assert!(!mic_session.has_mpris_metadata);
         assert_eq!(mic_session.meta.album, "Manual Recordings");
 
         // Non-input source (stream or sink) adopts arriving MPRIS metadata once
-        let mut sink_session =
-            RecordingSession::new_manual(fallback, false, spec, BitExactStatus::Verified);
+        let mut sink_session = RecordingSession::new_manual(
+            fallback,
+            false,
+            spec,
+            BitExactStatus::Verified,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
         adopt_mpris_metadata_for_manual(&mut sink_session, mpris_meta.clone(), false);
         assert!(sink_session.has_mpris_metadata);
         assert_eq!(sink_session.meta.title, "Complete Song");
@@ -3546,8 +3943,13 @@ mod tests {
 
         let meta = TrackMetadata::manual_fallback("Blue Yeti", 1_700_000_000);
         let spec = PcmSpec::new(44_100, 2, crate::audio::SampleFormat::S16);
-        let session =
-            RecordingSession::new_manual(meta.clone(), false, spec, BitExactStatus::Verified);
+        let session = RecordingSession::new_manual(
+            meta.clone(),
+            false,
+            spec,
+            BitExactStatus::Verified,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
 
         finalize_manual_session(
             session,
@@ -3662,6 +4064,7 @@ mod tests {
             0,
             0,
             None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
         );
         let mut status = None;
         let mut detail = None;
@@ -3698,6 +4101,7 @@ mod tests {
             0,
             0,
             None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
         );
         let mut status2 = None;
         let mut detail2 = None;
@@ -3860,5 +4264,717 @@ mod tests {
         .await;
         assert_eq!(restored_to, Some(48_000));
         assert_eq!(forced, None);
+    }
+
+    fn test_pw_node(state: NodeState) -> PipeWireNode {
+        PipeWireNode {
+            id: 42,
+            serial: 420,
+            node_name: "Player".to_string(),
+            app_name: "Player".to_string(),
+            binary_name: "player".to_string(),
+            media_name: "Music".to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            state,
+            native_rate: Some(48_000),
+            native_channels: Some(2),
+            native_format: Some("S16LE".to_string()),
+            channel_positions: vec!["FL".to_string(), "FR".to_string()],
+            channel_volumes: vec![1.0, 1.0],
+            mute: false,
+        }
+    }
+
+    fn s16_bytes(sample_rate: u32, duration_ms: u64, sample_val: i16) -> Vec<u8> {
+        let frames = (sample_rate as u64 * duration_ms / 1000) as usize;
+        let samples = vec![sample_val; frames * 2];
+        PcmBuffer::from_i16_samples(sample_rate, 2, &samples).data
+    }
+
+    #[test]
+    fn layer1_invalidates_auto_take_when_node_missing_or_suspended_past_timeout() {
+        let cfg = Config::default(); // no_stream_timeout_ms = 5000
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+
+        // 1. Missing node before timeout does NOT invalidate; at/past timeout DOES invalidate
+        let mut session_missing = RecordingSession::new(
+            test_meta(180_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg.completeness.silence_detection.threshold_db,
+        );
+        let t_before = session_missing.started_at + Duration::from_millis(4_999);
+        assert!(!check_no_audio_stream_timeout(
+            &mut session_missing,
+            &cfg,
+            true,
+            false,
+            None,
+            t_before,
+        ));
+        assert!(session_missing.invalidated.is_none());
+
+        let t_after = session_missing.started_at + Duration::from_millis(5_100);
+        assert!(check_no_audio_stream_timeout(
+            &mut session_missing,
+            &cfg,
+            true,
+            false,
+            None,
+            t_after,
+        ));
+        assert_eq!(
+            session_missing.invalidated,
+            Some(InvalidationReason::StreamSilent {
+                silent_ms: 5_100,
+                no_audio_stream: true,
+            })
+        );
+        assert!(session_missing.skip_buffering);
+        assert_eq!(
+            session_missing.live_silence_state(true, false, false, t_after),
+            (true, 5_100)
+        );
+
+        // 2. Suspended or Idle node past timeout ALSO invalidates
+        let suspended_node = test_pw_node(NodeState::Suspended);
+        let mut session_suspended = RecordingSession::new(
+            test_meta(180_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg.completeness.silence_detection.threshold_db,
+        );
+        let t_susp = session_suspended.started_at + Duration::from_millis(5_000);
+        assert!(check_no_audio_stream_timeout(
+            &mut session_suspended,
+            &cfg,
+            true,
+            false,
+            Some(&suspended_node),
+            t_susp,
+        ));
+        assert_eq!(
+            session_suspended.invalidated,
+            Some(InvalidationReason::StreamSilent {
+                silent_ms: 5_000,
+                no_audio_stream: true,
+            })
+        );
+
+        // 3. Running node does NOT trigger Layer 1
+        let running_node = test_pw_node(NodeState::Running);
+        let mut session_running = RecordingSession::new(
+            test_meta(180_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg.completeness.silence_detection.threshold_db,
+        );
+        let t_run = session_running.started_at + Duration::from_millis(8_000);
+        assert!(!check_no_audio_stream_timeout(
+            &mut session_running,
+            &cfg,
+            true,
+            false,
+            Some(&running_node),
+            t_run,
+        ));
+        assert!(session_running.invalidated.is_none());
+
+        // 4. Disabled silence_detection or paused state does NOT trigger Layer 1
+        let mut disabled_cfg = cfg.clone();
+        disabled_cfg.completeness.silence_detection.enabled = false;
+        assert!(!check_no_audio_stream_timeout(
+            &mut session_running,
+            &disabled_cfg,
+            true,
+            false,
+            None,
+            t_run,
+        ));
+        assert!(!check_no_audio_stream_timeout(
+            &mut session_running,
+            &cfg,
+            true,
+            true,
+            None,
+            t_run,
+        ));
+        assert!(session_running.invalidated.is_none());
+    }
+
+    #[test]
+    fn layer2_invalidates_auto_take_on_leading_and_mid_track_silence_and_drops_pcm() {
+        let mut cfg = Config::default();
+        cfg.completeness.silence_detection.max_leading_silence_ms = 2_000;
+        cfg.completeness.silence_detection.max_mid_track_silence_ms = 3_000;
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+
+        // 1. Leading silence >= max_leading_silence_ms -> invalidate & clear PCM
+        let mut leading = RecordingSession::new(
+            test_meta(180_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg.completeness.silence_detection.threshold_db,
+        );
+        leading.push_bytes(&s16_bytes(48_000, 1_500, 0));
+        assert!(!check_live_pcm_silence(&mut leading, &cfg, true, false));
+        assert!(!leading.pcm.is_empty());
+
+        leading.push_bytes(&s16_bytes(48_000, 600, 0));
+        // Paused takes must not be invalidated by live PCM silence checks
+        assert!(!check_live_pcm_silence(&mut leading, &cfg, true, true));
+        assert!(leading.invalidated.is_none());
+
+        assert!(check_live_pcm_silence(&mut leading, &cfg, true, false));
+        assert_eq!(
+            leading.invalidated,
+            Some(InvalidationReason::StreamSilent {
+                silent_ms: 2_100,
+                no_audio_stream: false,
+            })
+        );
+        assert!(leading.pcm.is_empty());
+        assert!(leading.skip_buffering);
+
+        // 2. Audible audio -> brief silence -> audible audio stays valid;
+        //    then prolonged mid-track silence >= max_mid_track_silence_ms invalidates & drops PCM
+        let mut mid = RecordingSession::new(
+            test_meta(180_000),
+            spec,
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg.completeness.silence_detection.threshold_db,
+        );
+        mid.push_bytes(&s16_bytes(48_000, 1_000, 8_000));
+        assert!(!check_live_pcm_silence(&mut mid, &cfg, true, false));
+
+        mid.push_bytes(&s16_bytes(48_000, 2_500, 0));
+        assert!(!check_live_pcm_silence(&mut mid, &cfg, true, false));
+
+        // Signal returns -> continuous silence resets
+        mid.push_bytes(&s16_bytes(48_000, 500, 8_000));
+        assert_eq!(mid.silence.continuous_silence_ms, 0);
+        assert!(!check_live_pcm_silence(&mut mid, &cfg, true, false));
+
+        // Now 3_100 ms continuous mid-track silence -> invalidates
+        mid.push_bytes(&s16_bytes(48_000, 3_100, 0));
+        assert!(check_live_pcm_silence(&mut mid, &cfg, true, false));
+        assert_eq!(
+            mid.invalidated,
+            Some(InvalidationReason::StreamSilent {
+                silent_ms: 3_100,
+                no_audio_stream: false,
+            })
+        );
+        assert!(mid.pcm.is_empty());
+    }
+
+    #[test]
+    fn layer3_validate_completeness_rejects_silent_and_low_audible_ratio_takes() {
+        let cfg = Config::default();
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+
+        // 1. 100% silent full-length track rejected even if live checks did not run
+        let mut all_silent = RecordingSession::new(
+            test_meta(10_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg.completeness.silence_detection.threshold_db,
+        );
+        all_silent.push_bytes(&s16_bytes(48_000, 10_000, 0));
+        assert_eq!(
+            validate_completeness(&all_silent, &cfg),
+            Err(InvalidationReason::StreamSilent {
+                silent_ms: 10_000,
+                no_audio_stream: false,
+            })
+        );
+
+        // 2. Track with only 2% audible (< min_audible_ratio 0.05) rejected
+        let mut mostly_silent = RecordingSession::new(
+            test_meta(10_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg.completeness.silence_detection.threshold_db,
+        );
+        mostly_silent.push_bytes(&s16_bytes(48_000, 200, 8_000));
+        mostly_silent.push_bytes(&s16_bytes(48_000, 9_800, 0));
+        assert!(mostly_silent.silence.ever_audible);
+        assert!(mostly_silent.silence.audible_ratio() < 0.05);
+        assert!(matches!(
+            validate_completeness(&mostly_silent, &cfg),
+            Err(InvalidationReason::StreamSilent {
+                no_audio_stream: false,
+                ..
+            })
+        ));
+
+        // 3. Track with 10% audible (>= min_audible_ratio 0.05) accepted
+        let mut quiet_track = RecordingSession::new(
+            test_meta(10_000),
+            spec,
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg.completeness.silence_detection.threshold_db,
+        );
+        quiet_track.push_bytes(&s16_bytes(48_000, 1_000, 8_000));
+        quiet_track.push_bytes(&s16_bytes(48_000, 9_000, 0));
+        assert!(validate_completeness(&quiet_track, &cfg).is_ok());
+
+        // 4. When silence_detection.enabled == false, silent take is NOT rejected by Layer 3
+        let mut disabled_cfg = cfg;
+        disabled_cfg.completeness.silence_detection.enabled = false;
+        assert!(validate_completeness(&all_silent, &disabled_cfg).is_ok());
+    }
+
+    #[tokio::test]
+    async fn manual_take_remains_active_and_saveable_during_prolonged_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            output_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        cfg.completeness.silence_detection.no_stream_timeout_ms = 1_000;
+        cfg.completeness.silence_detection.max_leading_silence_ms = 2_000;
+        cfg.completeness.silence_detection.max_mid_track_silence_ms = 2_000;
+
+        let meta = TrackMetadata::manual_fallback("Muted Mic", 1_700_000_000);
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+        let mut session = RecordingSession::new_manual(
+            meta,
+            false,
+            spec,
+            BitExactStatus::Verified,
+            cfg.completeness.silence_detection.threshold_db,
+        );
+
+        // Missing node past timeout: NOT invalidated, reports stream_silent == true once >= 2000 ms
+        let t_2500 = session.started_at + Duration::from_millis(2_500);
+        assert!(!check_no_audio_stream_timeout(
+            &mut session,
+            &cfg,
+            true,
+            false,
+            None,
+            t_2500,
+        ));
+        assert!(session.invalidated.is_none());
+        assert_eq!(
+            session.live_silence_state(false, true, false, t_2500),
+            (true, 2_500)
+        );
+
+        // Prolonged PCM silence (4 seconds): NOT invalidated, PCM preserved, stream_silent == true
+        session.push_bytes(&s16_bytes(48_000, 4_000, 0));
+        assert!(!check_live_pcm_silence(&mut session, &cfg, true, false));
+        session.invalidate(InvalidationReason::StreamSilent {
+            silent_ms: 4_000,
+            no_audio_stream: false,
+        });
+        assert!(session.invalidated.is_none());
+        assert!(!session.skip_buffering);
+        assert_eq!(session.captured_ms(), 4_000);
+        assert_eq!(
+            session.live_silence_state(false, true, true, Instant::now()),
+            (true, 4_000)
+        );
+
+        // IPC state reports Recording with stream_silent == true
+        let ipc_state = IpcTrackState::from_session(&session, false, true, true);
+        assert_eq!(ipc_state.status, crate::ipc::IpcTrackStatus::Recording);
+        assert!(ipc_state.stream_silent);
+        assert_eq!(ipc_state.silent_ms, 4_000);
+
+        // Manual session remains saveable (spawns save task without rejecting silence)
+        let index = Arc::new(Mutex::new(RecordedIndex::default()));
+        let index_path = dir.path().join("index.json");
+        let art_cache = Arc::new(Mutex::new(CoverArtCache::default()));
+        let enricher = Arc::new(EnrichmentClient::new());
+        let mut save_tasks = JoinSet::new();
+
+        finalize_manual_session(
+            session,
+            &cfg,
+            &index,
+            &index_path,
+            &art_cache,
+            &enricher,
+            &mut save_tasks,
+            None,
+        );
+        assert!(!save_tasks.is_empty());
+        save_tasks.abort_all();
+    }
+
+    #[test]
+    fn mid_track_node_disappearance_invalidates_auto_and_warns_manual() {
+        let mut cfg = Config::default();
+        cfg.completeness.silence_detection.max_mid_track_silence_ms = 5_000;
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+
+        // 1. Auto take captures audible audio, then 1s of silent PCM, then node disappears/suspends
+        let mut auto_session = RecordingSession::new(
+            test_meta(180_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg.completeness.silence_detection.effective_threshold_db(),
+        );
+        auto_session.push_bytes(&s16_bytes(48_000, 2_000, 8_000));
+        auto_session.push_bytes(&s16_bytes(48_000, 1_000, 0));
+        let last_pcm = auto_session.last_pcm_at.expect("last_pcm_at set");
+
+        // Running node: no stall added
+        let t_stall_2s = last_pcm + Duration::from_millis(2_000);
+        assert_eq!(
+            auto_session.live_silence_state(true, false, true, t_stall_2s),
+            (false, 1_000)
+        );
+
+        // Node missing for 2s -> combined continuous silence is 1s + 2s = 3s (< 5s, warns but does not abort)
+        assert_eq!(
+            auto_session.live_silence_state(true, false, false, t_stall_2s),
+            (true, 3_000)
+        );
+        assert!(!check_no_audio_stream_timeout(
+            &mut auto_session,
+            &cfg,
+            true,
+            false,
+            None,
+            t_stall_2s,
+        ));
+        assert!(auto_session.invalidated.is_none());
+
+        // Node missing for 4s -> combined continuous silence is 1s + 4s = 5s -> invalidates & drops PCM
+        let t_stall_4s = last_pcm + Duration::from_millis(4_000);
+        assert!(check_no_audio_stream_timeout(
+            &mut auto_session,
+            &cfg,
+            true,
+            false,
+            None,
+            t_stall_4s,
+        ));
+        assert_eq!(
+            auto_session.invalidated,
+            Some(InvalidationReason::StreamSilent {
+                silent_ms: 5_000,
+                no_audio_stream: true,
+            })
+        );
+        assert!(auto_session.pcm.is_empty());
+
+        // 2. Manual take with audible audio captured -> node disappears for 6s:
+        //    never invalidated, PCM preserved, live_silence_state reports stream_silent == true
+        let mut manual_session = RecordingSession::new_manual(
+            TrackMetadata::manual_fallback("USB Mic", 1_700_000_000),
+            false,
+            spec,
+            BitExactStatus::Verified,
+            cfg.completeness.silence_detection.effective_threshold_db(),
+        );
+        manual_session.push_bytes(&s16_bytes(48_000, 2_000, 8_000));
+        let manual_last = manual_session.last_pcm_at.expect("last_pcm_at set");
+        let t_manual_stall = manual_last + Duration::from_millis(6_000);
+        assert!(!check_no_audio_stream_timeout(
+            &mut manual_session,
+            &cfg,
+            true,
+            false,
+            None,
+            t_manual_stall,
+        ));
+        assert!(manual_session.invalidated.is_none());
+        assert_eq!(manual_session.captured_ms(), 2_000);
+        assert_eq!(
+            manual_session.live_silence_state(false, true, false, t_manual_stall),
+            (true, 6_000)
+        );
+    }
+
+    #[test]
+    fn zero_timeout_settings_disable_respective_silence_checks() {
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+
+        // 1. no_stream_timeout_ms = 0 disables missing-node timeout at track start
+        let mut cfg_no_stream_off = Config::default();
+        cfg_no_stream_off
+            .completeness
+            .silence_detection
+            .no_stream_timeout_ms = 0;
+        let mut s1 = RecordingSession::new(
+            test_meta(180_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg_no_stream_off
+                .completeness
+                .silence_detection
+                .effective_threshold_db(),
+        );
+        let t_late = s1.started_at + Duration::from_secs(60);
+        assert!(!check_no_audio_stream_timeout(
+            &mut s1,
+            &cfg_no_stream_off,
+            true,
+            false,
+            None,
+            t_late,
+        ));
+        assert!(s1.invalidated.is_none());
+
+        // 2. max_leading_silence_ms = 0 disables leading PCM silence abort
+        let mut cfg_leading_off = Config::default();
+        cfg_leading_off
+            .completeness
+            .silence_detection
+            .max_leading_silence_ms = 0;
+        let mut s2 = RecordingSession::new(
+            test_meta(180_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg_leading_off
+                .completeness
+                .silence_detection
+                .effective_threshold_db(),
+        );
+        s2.push_bytes(&s16_bytes(48_000, 12_000, 0));
+        assert!(!check_live_pcm_silence(
+            &mut s2,
+            &cfg_leading_off,
+            true,
+            false
+        ));
+        assert!(s2.invalidated.is_none());
+
+        // 3. max_mid_track_silence_ms = 0 disables mid-track PCM silence and mid-track node stall
+        //    once audible, while a never-audible stream that stalls still obeys max_leading_silence_ms
+        let mut cfg_mid_off = Config::default();
+        cfg_mid_off
+            .completeness
+            .silence_detection
+            .max_leading_silence_ms = 5_000;
+        cfg_mid_off
+            .completeness
+            .silence_detection
+            .max_mid_track_silence_ms = 0;
+        let mut s3 = RecordingSession::new(
+            test_meta(180_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg_mid_off
+                .completeness
+                .silence_detection
+                .effective_threshold_db(),
+        );
+        s3.push_bytes(&s16_bytes(48_000, 1_000, 8_000));
+        s3.push_bytes(&s16_bytes(48_000, 20_000, 0));
+        assert!(!check_live_pcm_silence(&mut s3, &cfg_mid_off, true, false));
+        let t_stall = s3.last_pcm_at.unwrap() + Duration::from_secs(60);
+        assert!(!check_no_audio_stream_timeout(
+            &mut s3,
+            &cfg_mid_off,
+            true,
+            false,
+            None,
+            t_stall,
+        ));
+        assert!(s3.invalidated.is_none());
+
+        let mut s4 = RecordingSession::new(
+            test_meta(180_000),
+            spec,
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg_mid_off
+                .completeness
+                .silence_detection
+                .effective_threshold_db(),
+        );
+        s4.push_bytes(&s16_bytes(48_000, 1_000, 0));
+        let t_leading_stall = s4.last_pcm_at.unwrap() + Duration::from_millis(4_000);
+        assert!(check_no_audio_stream_timeout(
+            &mut s4,
+            &cfg_mid_off,
+            true,
+            false,
+            None,
+            t_leading_stall,
+        ));
+        assert_eq!(
+            s4.invalidated,
+            Some(InvalidationReason::StreamSilent {
+                silent_ms: 5_000,
+                no_audio_stream: true,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn maybe_finalize_session_drops_silent_take_without_writing_file_or_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            output_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let index = Arc::new(Mutex::new(RecordedIndex::default()));
+        let index_path = dir.path().join("recorded_index.json");
+        let art_cache = Arc::new(Mutex::new(CoverArtCache::default()));
+        let enricher = Arc::new(EnrichmentClient::new());
+        let mut save_tasks = JoinSet::new();
+
+        let meta = test_meta(10_000);
+        let expected_path = render_track_path(&cfg, &meta);
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+        let mut silent_session = RecordingSession::new(
+            meta,
+            spec,
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg.completeness.silence_detection.effective_threshold_db(),
+        );
+        silent_session.push_bytes(&s16_bytes(48_000, 10_000, 0));
+
+        maybe_finalize_session(
+            silent_session,
+            &cfg,
+            &index,
+            &index_path,
+            &art_cache,
+            &enricher,
+            &mut save_tasks,
+            None,
+        )
+        .await;
+
+        assert!(save_tasks.is_empty());
+        assert!(!expected_path.exists());
+        assert!(index.lock().await.entries.is_empty());
+        assert!(!index_path.exists());
+    }
+
+    #[test]
+    fn validate_completeness_sanitizes_misconfigured_min_audible_ratio() {
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+
+        // 100% audible take must still pass even if user misconfigured min_audible_ratio > 1.0
+        let mut cfg_over = Config::default();
+        cfg_over.completeness.silence_detection.min_audible_ratio = 2.5;
+        let mut full_audible = RecordingSession::new(
+            test_meta(10_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg_over
+                .completeness
+                .silence_detection
+                .effective_threshold_db(),
+        );
+        full_audible.push_bytes(&s16_bytes(48_000, 10_000, 8_000));
+        assert!(validate_completeness(&full_audible, &cfg_over).is_ok());
+
+        // NaN min_audible_ratio falls back to 0.05 (rejects 2% audible, accepts 10% audible)
+        let mut cfg_nan = Config::default();
+        cfg_nan.completeness.silence_detection.min_audible_ratio = f32::NAN;
+        let mut low_audible = RecordingSession::new(
+            test_meta(10_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg_nan
+                .completeness
+                .silence_detection
+                .effective_threshold_db(),
+        );
+        low_audible.push_bytes(&s16_bytes(48_000, 200, 8_000));
+        low_audible.push_bytes(&s16_bytes(48_000, 9_800, 0));
+        assert!(matches!(
+            validate_completeness(&low_audible, &cfg_nan),
+            Err(InvalidationReason::StreamSilent {
+                no_audio_stream: false,
+                ..
+            })
+        ));
+
+        let mut ok_audible = RecordingSession::new(
+            test_meta(10_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg_nan
+                .completeness
+                .silence_detection
+                .effective_threshold_db(),
+        );
+        ok_audible.push_bytes(&s16_bytes(48_000, 1_000, 8_000));
+        ok_audible.push_bytes(&s16_bytes(48_000, 9_000, 0));
+        assert!(validate_completeness(&ok_audible, &cfg_nan).is_ok());
+
+        // Negative min_audible_ratio clamps to 0.0: 100% silent is still rejected by !ever_audible
+        let mut cfg_neg = Config::default();
+        cfg_neg.completeness.silence_detection.min_audible_ratio = -0.5;
+        let mut all_silent = RecordingSession::new(
+            test_meta(10_000),
+            spec,
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg_neg
+                .completeness
+                .silence_detection
+                .effective_threshold_db(),
+        );
+        all_silent.push_bytes(&s16_bytes(48_000, 10_000, 0));
+        assert!(matches!(
+            validate_completeness(&all_silent, &cfg_neg),
+            Err(InvalidationReason::StreamSilent {
+                no_audio_stream: false,
+                ..
+            })
+        ));
     }
 }
