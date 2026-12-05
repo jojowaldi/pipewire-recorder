@@ -491,55 +491,70 @@ struct ExtractedAudioFormat {
     positions: Vec<String>,
 }
 
+fn parse_format_entry(entry: &serde_json::Value) -> Option<ExtractedAudioFormat> {
+    if let Some(mt) = entry.get("mediaType").and_then(|v| v.as_str())
+        && !mt.eq_ignore_ascii_case("audio")
+    {
+        return None;
+    }
+    if let Some(ms) = entry.get("mediaSubtype").and_then(|v| v.as_str())
+        && !ms.eq_ignore_ascii_case("raw")
+    {
+        return None;
+    }
+    Some(ExtractedAudioFormat {
+        rate: json_u32(entry, "rate").filter(|&r| r > 0),
+        channels: json_u16(entry, "channels").filter(|&c| c > 0),
+        format: json_nonempty_str(entry, "format"),
+        positions: entry
+            .get("position")
+            .map(parse_position_list)
+            .unwrap_or_default(),
+    })
+}
+
 fn extract_audio_format(
     params: Option<&RawPwParams>,
     props: &serde_json::Value,
 ) -> ExtractedAudioFormat {
+    let entries: Vec<ExtractedAudioFormat> = params
+        .and_then(|p| p.format.as_deref())
+        .map(|raw| raw.iter().filter_map(parse_format_entry).collect())
+        .unwrap_or_default();
+
+    // Prefer the first non-F32P raw audio entry as a whole (client stream's native rate/format/channels)
+    // over PipeWire's internal F32P graph/DSP port format, then fill any still-missing fields.
+    let preferred_idx = entries
+        .iter()
+        .position(|e| {
+            e.format
+                .as_deref()
+                .is_some_and(|f| !f.eq_ignore_ascii_case("F32P"))
+        })
+        .unwrap_or(0);
+
     let mut rate: Option<u32> = None;
     let mut channels: Option<u16> = None;
     let mut format: Option<String> = None;
     let mut positions: Vec<String> = Vec::new();
 
-    if let Some(entries) = params.and_then(|p| p.format.as_deref()) {
-        for entry in entries {
-            if let Some(mt) = entry.get("mediaType").and_then(|v| v.as_str())
-                && !mt.eq_ignore_ascii_case("audio")
-            {
-                continue;
-            }
-            if let Some(ms) = entry.get("mediaSubtype").and_then(|v| v.as_str())
-                && !ms.eq_ignore_ascii_case("raw")
-            {
-                continue;
-            }
-            if rate.is_none()
-                && let Some(r) = json_u32(entry, "rate").filter(|&r| r > 0)
-            {
-                rate = Some(r);
-            }
-            if channels.is_none()
-                && let Some(c) = json_u16(entry, "channels").filter(|&c| c > 0)
-            {
-                channels = Some(c);
-            }
-            if let Some(f) = json_nonempty_str(entry, "format") {
-                match &format {
-                    None => format = Some(f),
-                    Some(existing)
-                        if existing.eq_ignore_ascii_case("F32P")
-                            && !f.eq_ignore_ascii_case("F32P") =>
-                    {
-                        // Prefer non-planar-DSP format when PipeWire reports both stream and graph formats
-                        format = Some(f);
-                    }
-                    _ => {}
-                }
-            }
-            if positions.is_empty()
-                && let Some(pos_val) = entry.get("position")
-            {
-                positions = parse_position_list(pos_val);
-            }
+    for entry in entries.get(preferred_idx).into_iter().chain(
+        entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| (i != preferred_idx).then_some(e)),
+    ) {
+        if rate.is_none() {
+            rate = entry.rate;
+        }
+        if channels.is_none() {
+            channels = entry.channels;
+        }
+        if format.is_none() {
+            format = entry.format.clone();
+        }
+        if positions.is_empty() && !entry.positions.is_empty() {
+            positions = entry.positions.clone();
         }
     }
 
@@ -736,13 +751,6 @@ pub fn parse_pw_dump_output(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
     let objects: Vec<RawPwObject> =
         serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
     Ok(parse_nodes_from_objects(&objects))
-}
-
-#[allow(dead_code)]
-pub fn parse_pw_dump_clock_info(json_str_raw: &str) -> Result<PipeWireClockInfo> {
-    let objects: Vec<RawPwObject> =
-        serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
-    Ok(parse_clock_from_objects(&objects))
 }
 
 pub fn parse_pw_dump_snapshot(json_str_raw: &str) -> Result<PipeWireSnapshot> {
@@ -948,10 +956,6 @@ pub async fn set_clock_force_rate(rate: u32) -> Result<()> {
     Ok(())
 }
 
-pub async fn clear_clock_force_rate() -> Result<()> {
-    set_clock_force_rate(0).await
-}
-
 pub async fn list_audio_sinks() -> Result<Vec<PipeWireSink>> {
     let stdout = run_pw_dump().await?;
     parse_pw_dump_sinks(&stdout)
@@ -978,12 +982,6 @@ pub async fn wait_for_virtual_sink(sink_name: &str, timeout: Duration) -> Option
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-#[allow(dead_code)]
-pub async fn find_target_node(target: &str) -> Result<Option<PipeWireNode>> {
-    let nodes = list_audio_output_streams().await?;
-    Ok(find_matching_node(&nodes, target))
 }
 
 pub async fn route_stream_to_sink(node_id: u32, sink_target: &str) -> Result<()> {
@@ -1855,9 +1853,57 @@ mod tests {
             ]
           }
         ]"#;
-        let clock_empty = parse_pw_dump_clock_info(empty_override).unwrap();
+        let clock_empty = parse_pw_dump_snapshot(empty_override).unwrap().clock;
         assert_eq!(clock_empty.rate, Some(48_000));
         assert!(clock_empty.allowed_rates.is_empty());
+
+        // Regression: when PipeWire reports both an internal F32P graph entry (48 kHz) and
+        // the client stream's native entry (S16LE / 44.1 kHz / 6ch), take rate/channels/positions
+        // from the native entry as a whole so clock resampling is not masked.
+        let dual_format = r#"[
+          {
+            "id": 210,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "object.serial": 510,
+                "application.name": "Player",
+                "node.name": "Player"
+              },
+              "params": {
+                "Format": [
+                  {
+                    "mediaType": "audio",
+                    "mediaSubtype": "raw",
+                    "format": "F32P",
+                    "rate": 48000,
+                    "channels": 2,
+                    "position": ["FL", "FR"]
+                  },
+                  {
+                    "mediaType": "audio",
+                    "mediaSubtype": "raw",
+                    "format": "S16LE",
+                    "rate": 44100,
+                    "channels": 6,
+                    "position": ["FL", "FR", "FC", "LFE", "RL", "RR"]
+                  }
+                ]
+              }
+            }
+          }
+        ]"#;
+        let dual_snap = parse_pw_dump_snapshot(dual_format).unwrap();
+        let dual_node = &dual_snap.nodes[0];
+        assert_eq!(dual_node.native_format.as_deref(), Some("S16LE"));
+        assert_eq!(dual_node.native_rate, Some(44_100));
+        assert_eq!(dual_node.native_channels, Some(6));
+        assert_eq!(
+            dual_node.channel_positions,
+            vec!["FL", "FR", "FC", "LFE", "RL", "RR"]
+        );
     }
 
     #[test]

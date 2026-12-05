@@ -1486,9 +1486,9 @@ pub fn parse_metaflac_list_output(output: &str) -> ExistingFlacInfo {
     info
 }
 
-/// Scans FLAC metadata block headers directly to return `(block_index, picture_data_bytes)`
-/// for every `PICTURE` block without dumping multi-megabyte image payloads through `metaflac --list`.
-fn scan_flac_picture_blocks(path: &Path) -> Result<Vec<(usize, usize)>> {
+/// Open a FLAC file, skip any prepended ID3v2 tag, and verify the `fLaC` marker.
+/// Returns `Ok(Some(file))` positioned at the first metadata block, or `Ok(None)` if not a FLAC stream.
+fn open_flac_at_blocks(path: &Path) -> Result<Option<std::fs::File>> {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut file = std::fs::File::open(path)
@@ -1515,8 +1515,19 @@ fn scan_flac_picture_blocks(path: &Path) -> Result<Vec<(usize, usize)>> {
     }
 
     if &magic != b"fLaC" {
-        return Ok(Vec::new());
+        return Ok(None);
     }
+    Ok(Some(file))
+}
+
+/// Scans FLAC metadata block headers directly to return `(block_index, picture_data_bytes)`
+/// for every `PICTURE` block without dumping multi-megabyte image payloads through `metaflac --list`.
+fn scan_flac_picture_blocks(path: &Path) -> Result<Vec<(usize, usize)>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Some(mut file) = open_flac_at_blocks(path)? else {
+        return Ok(Vec::new());
+    };
 
     let mut pictures = Vec::new();
     let mut block_idx = 0usize;
@@ -1601,29 +1612,9 @@ pub async fn read_flac_info(path: &Path) -> Result<ExistingFlacInfo> {
 
 /// Read `(channels, bits_per_sample)` directly from a FLAC file's STREAMINFO block (RFC 9639).
 fn read_flac_stream_channels_bps(path: &Path) -> Option<(u16, u16)> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::Read;
 
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).ok()?;
-
-    if &magic[..3] == b"ID3" {
-        let mut rest = [0u8; 6];
-        file.read_exact(&mut rest).ok()?;
-        let flags = rest[1];
-        let id3_len = (((rest[2] & 0x7F) as u64) << 21)
-            | (((rest[3] & 0x7F) as u64) << 14)
-            | (((rest[4] & 0x7F) as u64) << 7)
-            | ((rest[5] & 0x7F) as u64);
-        let footer_len = if flags & 0x10 != 0 { 10 } else { 0 };
-        file.seek(SeekFrom::Current((id3_len + footer_len) as i64))
-            .ok()?;
-        file.read_exact(&mut magic).ok()?;
-    }
-
-    if &magic != b"fLaC" {
-        return None;
-    }
+    let mut file = open_flac_at_blocks(path).ok().flatten()?;
 
     let mut hdr = [0u8; 4];
     file.read_exact(&mut hdr).ok()?;

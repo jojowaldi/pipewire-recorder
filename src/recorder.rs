@@ -31,10 +31,10 @@ use crate::mpris::{
     pause_player, query_player_snapshot, resolve_name_owner, set_mpris_volume,
 };
 use crate::pipewire::{
-    PipeWireClockInfo, PipeWireNode, PipeWireSink, PwLoopbackProcess, PwRecorderProcess,
-    PwStreamEvent, clear_clock_force_rate, clear_stream_route, enforce_node_unity_volume,
-    evaluate_bit_exact_status, find_matching_node, find_sink_by_name, list_audio_output_streams,
-    query_pipewire_snapshot, route_stream_to_sink, set_clock_force_rate, wait_for_virtual_sink,
+    NodeState, PipeWireClockInfo, PipeWireNode, PipeWireSink, PwLoopbackProcess, PwRecorderProcess,
+    PwStreamEvent, clear_stream_route, enforce_node_unity_volume, evaluate_bit_exact_status,
+    find_matching_node, find_sink_by_name, list_audio_output_streams, query_pipewire_snapshot,
+    route_stream_to_sink, set_clock_force_rate, wait_for_virtual_sink,
 };
 use crate::tagger::{CoverArtCache, encode_and_tag_audio, fetch_cover_art};
 
@@ -313,6 +313,12 @@ pub fn validate_completeness(
         });
     }
 
+    if config.stream.bit_exact.strict && !session.bit_exact.is_verified() {
+        return Err(InvalidationReason::NotBitExact {
+            detail: session.bit_exact.summary(),
+        });
+    }
+
     let captured_ms = session.captured_ms();
     let expected_ms = session.meta.duration_ms();
 
@@ -354,11 +360,25 @@ fn bit_exact_invalidation_detail(status: &BitExactStatus, detail: Option<&str>) 
         .unwrap_or_else(|| status.summary())
 }
 
+fn should_defer_strict_unverified(
+    node: &PipeWireNode,
+    status: &BitExactStatus,
+    pcm_empty: bool,
+) -> bool {
+    *status == BitExactStatus::Unverified && node.state != NodeState::Running && pcm_empty
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ForcedClockRate {
+    applied: u32,
+    previous: u32,
+}
+
 async fn maybe_match_clock_rate(
     config: &Config,
     node: &PipeWireNode,
     clock: &mut PipeWireClockInfo,
-    forced_clock_rate: &mut Option<u32>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
 ) {
     if !config.stream.bit_exact.match_clock_rate {
         return;
@@ -366,16 +386,24 @@ async fn maybe_match_clock_rate(
     let Some(target_rate) = node.native_rate.filter(|&r| r > 0) else {
         return;
     };
-    if clock.allows_rate(target_rate) || *forced_clock_rate == Some(target_rate) {
+    if clock.allows_rate(target_rate) || forced_clock_rate.is_some_and(|f| f.applied == target_rate)
+    {
         return;
     }
+    let previous = forced_clock_rate
+        .map(|f| f.previous)
+        .unwrap_or_else(|| clock.force_rate.unwrap_or(0));
     match set_clock_force_rate(target_rate).await {
         Ok(()) => {
             info!(
                 rate = target_rate,
+                previous_rate = previous,
                 "Temporarily set PipeWire clock.force-rate to match source stream rate"
             );
-            *forced_clock_rate = Some(target_rate);
+            *forced_clock_rate = Some(ForcedClockRate {
+                applied: target_rate,
+                previous,
+            });
             clock.force_rate = Some(target_rate);
         }
         Err(err) => {
@@ -388,24 +416,38 @@ async fn maybe_match_clock_rate(
     }
 }
 
-async fn maybe_restore_clock_rate(forced_clock_rate: &mut Option<u32>) {
-    if let Some(prev_rate) = forced_clock_rate.take() {
-        match clear_clock_force_rate().await {
-            Ok(()) => {
-                info!(
-                    previous_rate = prev_rate,
-                    "Restored PipeWire clock.force-rate to 0"
-                );
-            }
-            Err(err) => {
-                warn!(
-                    previous_rate = prev_rate,
-                    error = %err,
-                    "Failed restoring PipeWire clock.force-rate"
-                );
-            }
+async fn restore_clock_rate_with<F, Fut>(
+    forced_clock_rate: &mut Option<ForcedClockRate>,
+    apply_rate: F,
+) where
+    F: FnOnce(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let Some(state) = *forced_clock_rate else {
+        return;
+    };
+    match apply_rate(state.previous).await {
+        Ok(()) => {
+            *forced_clock_rate = None;
+            info!(
+                applied_rate = state.applied,
+                restored_rate = state.previous,
+                "Restored PipeWire clock.force-rate"
+            );
+        }
+        Err(err) => {
+            warn!(
+                applied_rate = state.applied,
+                restored_rate = state.previous,
+                error = %err,
+                "Failed restoring PipeWire clock.force-rate; will retry"
+            );
         }
     }
+}
+
+async fn maybe_restore_clock_rate(forced_clock_rate: &mut Option<ForcedClockRate>) {
+    restore_clock_rate_with(forced_clock_rate, set_clock_force_rate).await;
 }
 
 fn desired_loopback_params(
@@ -744,7 +786,7 @@ async fn run_daemon_inner(
     let mut current_clock = PipeWireClockInfo::default();
     let mut bit_exact_status: Option<BitExactStatus> = None;
     let mut bit_exact_detail: Option<String> = None;
-    let mut forced_clock_rate: Option<u32> = None;
+    let mut forced_clock_rate: Option<ForcedClockRate> = None;
     let mut active_loopback: Option<PwLoopbackProcess> = None;
     let mut active_virtual_sink: Option<PipeWireSink> = None;
     let mut routed_stream: Option<(u32, u32)> = None;
@@ -1917,7 +1959,8 @@ async fn run_daemon_inner(
                                             st_opt.unwrap_or(BitExactStatus::Unverified);
                                         let mut strict_invalidated = false;
                                         if let Some(ref mut session) = active_session {
-                                            if session.pcm.spec != capture_spec {
+                                            if !session.pcm.spec.same_capture_format(&capture_spec)
+                                            {
                                                 info!(
                                                     title = %session.meta.title,
                                                     old_rate = session.pcm.spec.sample_rate,
@@ -1931,6 +1974,10 @@ async fn run_daemon_inner(
                                                     effective_status.clone(),
                                                 );
                                             } else {
+                                                if !capture_spec.channel_positions.is_empty() {
+                                                    session.pcm.spec.channel_positions =
+                                                        capture_spec.channel_positions.clone();
+                                                }
                                                 session.bit_exact = effective_status.clone();
                                             }
 
@@ -1939,6 +1986,11 @@ async fn run_daemon_inner(
                                                 && config.stream.bit_exact.strict
                                                 && !session.skip_buffering
                                                 && !effective_status.is_verified()
+                                                && !should_defer_strict_unverified(
+                                                    &node,
+                                                    &effective_status,
+                                                    session.pcm.is_empty(),
+                                                )
                                             {
                                                 let detail = bit_exact_invalidation_detail(
                                                     &effective_status,
@@ -1961,7 +2013,9 @@ async fn run_daemon_inner(
                                             let needs_respawn =
                                                 active_pw.as_ref().is_none_or(|(pw, _)| {
                                                     pw.target_serial != node.serial
-                                                        || pw.spec != capture_spec
+                                                        || !pw
+                                                            .spec
+                                                            .same_capture_format(&capture_spec)
                                                 });
 
                                             if needs_respawn {
@@ -2261,7 +2315,7 @@ async fn handle_snapshot(
     current_clock: &mut PipeWireClockInfo,
     bit_exact_status: &mut Option<BitExactStatus>,
     bit_exact_detail: &mut Option<String>,
-    forced_clock_rate: &mut Option<u32>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
     active_pw: &mut Option<(
         PwRecorderProcess,
         tokio::sync::mpsc::Receiver<PwStreamEvent>,
@@ -2393,9 +2447,10 @@ async fn handle_snapshot(
 
             let skip_reason = early_skip_reason.or_else(|| {
                 if recording_enabled
-                    && current_pw_node.is_some()
+                    && let Some(ref node) = *current_pw_node
                     && config.stream.bit_exact.strict
                     && !session_bit_exact.is_verified()
+                    && !should_defer_strict_unverified(node, &session_bit_exact, true)
                 {
                     let detail =
                         bit_exact_invalidation_detail(&session_bit_exact, detail_opt.as_deref());
@@ -2412,7 +2467,9 @@ async fn handle_snapshot(
             // If pw-record is running with an incompatible spec (e.g. rate/bit-depth changed between tracks),
             // stop it immediately so stale-format frames cannot leak into the new session; respawn right away
             // when actively recording so we avoid up to 1s intro dropout waiting for the next tick.
-            let spec_changed = active_pw.as_ref().is_some_and(|(pw, _)| pw.spec != spec);
+            let spec_changed = active_pw
+                .as_ref()
+                .is_some_and(|(pw, _)| !pw.spec.same_capture_format(&spec));
             if spec_changed && let Some((old_pw, _)) = active_pw.take() {
                 info!(
                     old_rate = old_pw.spec.sample_rate,
@@ -2426,9 +2483,9 @@ async fn handle_snapshot(
             if recording_enabled
                 && skip_reason.is_none()
                 && let Some(ref node) = *current_pw_node
-                && active_pw
-                    .as_ref()
-                    .is_none_or(|(pw, _)| pw.target_serial != node.serial || pw.spec != spec)
+                && active_pw.as_ref().is_none_or(|(pw, _)| {
+                    pw.target_serial != node.serial || !pw.spec.same_capture_format(&spec)
+                })
             {
                 let spawned = spawn_pw_record_for_node(
                     config,
@@ -2854,7 +2911,7 @@ async fn start_manual_recording(
     current_clock: &mut PipeWireClockInfo,
     bit_exact_status: &mut Option<BitExactStatus>,
     bit_exact_detail: &mut Option<String>,
-    forced_clock_rate: &mut Option<u32>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
 ) {
     if active_session.as_ref().is_some_and(|s| s.manual) {
         return;
@@ -2922,9 +2979,9 @@ async fn start_manual_recording(
         );
     }
 
-    let needs_spawn = active_pw
-        .as_ref()
-        .is_none_or(|(pw, _)| pw.target_serial != node.serial || pw.spec != spec);
+    let needs_spawn = active_pw.as_ref().is_none_or(|(pw, _)| {
+        pw.target_serial != node.serial || !pw.spec.same_capture_format(&spec)
+    });
     if needs_spawn
         && !spawn_pw_record_for_node(
             config,
@@ -3002,7 +3059,7 @@ async fn stop_manual_recording(
         PwRecorderProcess,
         tokio::sync::mpsc::Receiver<PwStreamEvent>,
     )>,
-    forced_clock_rate: &mut Option<u32>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
 ) {
     if !active_session.as_ref().is_some_and(|s| s.manual) {
         return;
@@ -3033,7 +3090,7 @@ async fn cancel_manual_recording(
         PwRecorderProcess,
         tokio::sync::mpsc::Receiver<PwStreamEvent>,
     )>,
-    forced_clock_rate: &mut Option<u32>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
 ) {
     if !active_session.as_ref().is_some_and(|s| s.manual) {
         return;
@@ -3666,5 +3723,142 @@ mod tests {
             session2.invalidated,
             Some(InvalidationReason::NotBitExact { ref detail }) if detail.contains("clock.force-rate")
         ));
+    }
+
+    #[test]
+    fn validate_completeness_enforces_strict_bit_exact_as_final_gate() {
+        let mut cfg = Config::default();
+        let mut session = make_session_with_duration(test_meta(180_000), 179_000, 0);
+        session.bit_exact = BitExactStatus::Unverified;
+
+        // Non-strict allows unverified takes
+        assert!(validate_completeness(&session, &cfg).is_ok());
+
+        // Strict rejects unverified or resampled takes even if session.invalidated was never set
+        cfg.stream.bit_exact.strict = true;
+        assert_eq!(
+            validate_completeness(&session, &cfg),
+            Err(InvalidationReason::NotBitExact {
+                detail: "unverified".to_string(),
+            })
+        );
+
+        session.bit_exact = BitExactStatus::ClockResampled {
+            source_rate: 44_100,
+            graph_rate: 48_000,
+        };
+        assert!(matches!(
+            validate_completeness(&session, &cfg),
+            Err(InvalidationReason::NotBitExact { ref detail }) if detail.contains("44100 Hz -> 48000 Hz")
+        ));
+
+        session.bit_exact = BitExactStatus::Verified;
+        assert!(validate_completeness(&session, &cfg).is_ok());
+    }
+
+    #[test]
+    fn strict_unverified_defers_only_for_non_running_empty_nodes_and_positions_ignore_capture_eq() {
+        let mut node = PipeWireNode {
+            id: 1,
+            serial: 10,
+            node_name: "Player".to_string(),
+            app_name: "Player".to_string(),
+            binary_name: "player".to_string(),
+            media_name: "Music".to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            state: NodeState::Suspended,
+            native_rate: Some(48_000),
+            native_channels: Some(6),
+            native_format: None,
+            channel_positions: vec![],
+            channel_volumes: vec![1.0; 6],
+            mute: false,
+        };
+
+        assert!(should_defer_strict_unverified(
+            &node,
+            &BitExactStatus::Unverified,
+            true
+        ));
+        // Concrete mismatch is never deferred even while suspended
+        assert!(!should_defer_strict_unverified(
+            &node,
+            &BitExactStatus::ClockResampled {
+                source_rate: 44_100,
+                graph_rate: 48_000,
+            },
+            true
+        ));
+        // Once PCM has arrived or node is Running, Unverified is enforced immediately
+        assert!(!should_defer_strict_unverified(
+            &node,
+            &BitExactStatus::Unverified,
+            false
+        ));
+        node.state = NodeState::Running;
+        assert!(!should_defer_strict_unverified(
+            &node,
+            &BitExactStatus::Unverified,
+            true
+        ));
+
+        // Channel positions changing alone must not trigger PCM reset or pw-record respawn
+        let spec_no_pos = PcmSpec {
+            sample_rate: 48_000,
+            channels: 6,
+            format: crate::audio::SampleFormat::S24,
+            channel_positions: vec![],
+        };
+        let spec_with_pos = PcmSpec {
+            sample_rate: 48_000,
+            channels: 6,
+            format: crate::audio::SampleFormat::S24,
+            channel_positions: vec![
+                "FL".to_string(),
+                "FR".to_string(),
+                "FC".to_string(),
+                "LFE".to_string(),
+                "RL".to_string(),
+                "RR".to_string(),
+            ],
+        };
+        assert_ne!(spec_no_pos, spec_with_pos);
+        assert!(spec_no_pos.same_capture_format(&spec_with_pos));
+        let spec_diff_rate = PcmSpec {
+            sample_rate: 96_000,
+            ..spec_with_pos
+        };
+        assert!(!spec_no_pos.same_capture_format(&spec_diff_rate));
+    }
+
+    #[tokio::test]
+    async fn restore_clock_rate_retries_after_failure_and_restores_previous_value() {
+        let mut forced = Some(ForcedClockRate {
+            applied: 96_000,
+            previous: 48_000,
+        });
+
+        // Transient error must keep forced_clock_rate set so later ticks/shutdown retry
+        restore_clock_rate_with(&mut forced, |_rate| async {
+            anyhow::bail!("pipewire busy");
+        })
+        .await;
+        assert_eq!(
+            forced,
+            Some(ForcedClockRate {
+                applied: 96_000,
+                previous: 48_000,
+            })
+        );
+
+        // Retry succeeds and restores the prior 48000 Hz value (not hardcoded 0)
+        let mut restored_to = None;
+        restore_clock_rate_with(&mut forced, |rate| {
+            restored_to = Some(rate);
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(restored_to, Some(48_000));
+        assert_eq!(forced, None);
     }
 }

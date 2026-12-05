@@ -104,19 +104,8 @@ pub struct PcmSpec {
     pub channel_positions: Vec<String>,
 }
 
-impl Default for PcmSpec {
-    fn default() -> Self {
-        Self {
-            sample_rate: DEFAULT_FALLBACK_SAMPLE_RATE,
-            channels: DEFAULT_FALLBACK_CHANNELS,
-            format: SampleFormat::S16,
-            channel_positions: vec!["FL".to_string(), "FR".to_string()],
-        }
-    }
-}
-
 impl PcmSpec {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn new(sample_rate: u32, channels: u16, format: SampleFormat) -> Self {
         let channels = channels.max(1);
         Self {
@@ -125,6 +114,13 @@ impl PcmSpec {
             format,
             channel_positions: default_channel_positions(channels),
         }
+    }
+
+    /// Compare only the raw capture parameters passed to `pw-record` (ignoring `channel_positions`).
+    pub fn same_capture_format(&self, other: &Self) -> bool {
+        self.sample_rate == other.sample_rate
+            && self.channels == other.channels
+            && self.format == other.format
     }
 
     pub fn bytes_per_frame(&self) -> usize {
@@ -279,7 +275,7 @@ impl PcmBuffer {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn from_bytes(spec: PcmSpec, mut data: Vec<u8>) -> Self {
         let frame_bytes = spec.bytes_per_frame();
         let aligned = data.len() - (data.len() % frame_bytes);
