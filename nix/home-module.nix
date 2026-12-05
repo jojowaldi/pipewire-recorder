@@ -74,14 +74,47 @@ in
               description = "Required. PipeWire Stream/Output/Audio matcher (application.name, binary, node.name, media.name, or serial/id).";
             };
             sample_rate = lib.mkOption {
-              type = lib.types.ints.positive;
-              default = 44100;
-              description = "PCM capture sample rate in Hz.";
+              type = lib.types.either (lib.types.enum [ "auto" ]) lib.types.ints.positive;
+              default = "auto";
+              description = "PCM capture sample rate in Hz, or \"auto\" to follow the source stream's native rate.";
             };
             channels = lib.mkOption {
-              type = lib.types.ints.positive;
-              default = 2;
-              description = "Number of audio channels to capture.";
+              type = lib.types.either (lib.types.enum [ "auto" ]) lib.types.ints.positive;
+              default = "auto";
+              description = "Number of audio channels to capture, or \"auto\" to follow the source stream's native channel count.";
+            };
+            bit_depth = lib.mkOption {
+              type = lib.types.enum [
+                "auto"
+                "16"
+                "24"
+                "32"
+                "f32"
+              ];
+              default = "auto";
+              description = "Capture bit depth (\"auto\" follows the source stream's native format; \"16\", \"24\", \"32\", or \"f32\").";
+            };
+            bit_exact = {
+              audit = lib.mkOption {
+                type = lib.types.bool;
+                default = true;
+                description = "Detect and report PipeWire graph clock resampling or bit-depth/channel conversion.";
+              };
+              strict = lib.mkOption {
+                type = lib.types.bool;
+                default = false;
+                description = "Discard automatic takes when bit-exact audit status is not verified.";
+              };
+              match_clock_rate = lib.mkOption {
+                type = lib.types.bool;
+                default = false;
+                description = "Opt-in: temporarily set PipeWire clock.force-rate via pw-metadata to match the source sample rate (restored on idle/shutdown).";
+              };
+              verify_flac = lib.mkOption {
+                type = lib.types.bool;
+                default = true;
+                description = "Pass --verify to flac to verify encoded frames against the input PCM.";
+              };
             };
             enforce_unity_volume = lib.mkOption {
               type = lib.types.bool;

@@ -23,9 +23,22 @@ stream:
   # REQUIRED, usually the same name as mpris_player
   pipewire_target: ""
 
-  # Capture PCM format (1:1 PipeWire PCM without resampling effects)
-  sample_rate: 44100
-  channels: 2
+  # Capture PCM format ("auto" follows the source stream's native rate/channels/bit depth)
+  sample_rate: "auto"
+  channels: "auto"
+  # Bit depth: "auto" | "16" | "24" | "32" | "f32"
+  bit_depth: "auto"
+
+  # Bit-exactness auditing & lossless verification
+  bit_exact:
+    # Detect & report PipeWire clock resampling or bit-depth/channel conversion
+    audit: true
+    # Discard automatic takes when bit-exact audit status != verified
+    strict: false
+    # Opt-in: temporarily set PipeWire clock.force-rate via pw-metadata (restored on idle/shutdown)
+    match_clock_rate: false
+    # Pass --verify to the flac encoder to verify every encoded frame against input PCM
+    verify_flac: true
 
   # IMPORTANT (1:1 signal / volume behavior & EasyEffects):
   # - System/master sink volume and EasyEffects act downstream of the app stream and do NOT

@@ -3,11 +3,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use crate::audio::BitExactStatus;
 use crate::config::OutputFormat;
 use crate::index::RecordedEntry;
 use crate::mpris::{PlaybackStatus, PlayerSnapshot};
 use crate::pipewire::PipeWireNode;
 use crate::recorder::{InvalidationReason, RecordingSession};
+
+pub const IPC_CAPABILITIES: &[&str] = &["bit_exact"];
 
 fn default_recent_limit() -> usize {
     20
@@ -23,6 +26,9 @@ pub enum IpcCommand {
         enabled: bool,
     },
     SetEnforceUnityVolume {
+        enabled: bool,
+    },
+    SetBitExactStrict {
         enabled: bool,
     },
     SetEnrichment {
@@ -118,6 +124,10 @@ pub struct IpcNodeState {
     pub volume: Option<f64>,
     pub mute: bool,
     pub is_unity: bool,
+    pub state: String,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub native_format: Option<String>,
 }
 
 impl From<&PipeWireNode> for IpcNodeState {
@@ -138,6 +148,10 @@ impl From<&PipeWireNode> for IpcNodeState {
             volume,
             mute: node.mute,
             is_unity: node.is_unity_volume(),
+            state: node.state.as_str().to_string(),
+            sample_rate: node.native_rate,
+            channels: node.native_channels,
+            native_format: node.native_format.clone(),
         }
     }
 }
@@ -172,6 +186,10 @@ pub struct IpcTrackState {
     pub status: IpcTrackStatus,
     pub reason: Option<String>,
     pub manual: bool,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bit_depth: u16,
+    pub bit_exact: BitExactStatus,
 }
 
 impl IpcTrackState {
@@ -211,6 +229,10 @@ impl IpcTrackState {
             status,
             reason,
             manual: session.manual,
+            sample_rate: session.pcm.spec.sample_rate,
+            channels: session.pcm.spec.channels,
+            bit_depth: session.pcm.spec.bit_depth(),
+            bit_exact: session.bit_exact.clone(),
         }
     }
 }
@@ -253,6 +275,7 @@ pub struct IpcMprisPlayerInfo {
 #[allow(clippy::large_enum_variant)]
 pub enum IpcEvent {
     Snapshot {
+        capabilities: Vec<String>,
         recording_enabled: bool,
         manual_recording: bool,
         capturing: bool,
@@ -262,6 +285,9 @@ pub enum IpcEvent {
         mpris_player: String,
         pipewire_target: String,
         enforce_unity_volume: bool,
+        bit_exact_strict: bool,
+        bit_exact_status: Option<BitExactStatus>,
+        bit_exact_detail: Option<String>,
         track_end_grace_ms: u64,
         language: String,
         enrichment_enabled: bool,
@@ -470,16 +496,31 @@ mod tests {
         let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"toggle_manual_recording"}"#)
             .expect("parse toggle_manual_recording");
         assert_eq!(cmd, IpcCommand::ToggleManualRecording);
+
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_bit_exact_strict","enabled":true}"#)
+                .expect("parse set_bit_exact_strict true");
+        assert_eq!(cmd, IpcCommand::SetBitExactStrict { enabled: true });
+
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_bit_exact_strict","enabled":false}"#)
+                .expect("parse set_bit_exact_strict false");
+        assert_eq!(cmd, IpcCommand::SetBitExactStrict { enabled: false });
     }
 
     #[test]
     fn manual_track_state_reports_recording_even_when_auto_paused() {
         let meta = crate::mpris::TrackMetadata::manual_fallback("Blue Yeti", 1_700_000_000);
-        let session = RecordingSession::new_manual(meta, false, 44_100, 2);
+        let spec = crate::audio::PcmSpec::new(96_000, 2, crate::audio::SampleFormat::S24);
+        let session = RecordingSession::new_manual(meta, false, spec, BitExactStatus::Verified);
         let state = IpcTrackState::from_session(&session, false, true);
         assert!(state.manual);
         assert_eq!(state.status, IpcTrackStatus::Recording);
         assert_eq!(state.reason, None);
+        assert_eq!(state.sample_rate, 96_000);
+        assert_eq!(state.channels, 2);
+        assert_eq!(state.bit_depth, 24);
+        assert_eq!(state.bit_exact, BitExactStatus::Verified);
     }
 
     #[test]
@@ -492,5 +533,73 @@ mod tests {
         assert!(json.contains(r#""type":"index_verified""#));
         assert!(json.contains(r#""removed":2"#));
         assert!(json.contains(r#""remaining":15"#));
+
+        let snap = IpcEvent::Snapshot {
+            capabilities: IPC_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
+            recording_enabled: true,
+            manual_recording: false,
+            capturing: true,
+            output_dir: "/tmp".to_string(),
+            output_format: OutputFormat::Flac,
+            bitrate_kbps: 320,
+            mpris_player: "vlc".to_string(),
+            pipewire_target: "vlc".to_string(),
+            enforce_unity_volume: true,
+            bit_exact_strict: true,
+            bit_exact_status: Some(BitExactStatus::ClockResampled {
+                source_rate: 44_100,
+                graph_rate: 48_000,
+            }),
+            bit_exact_detail: Some("add 44100 to allowed-rates".to_string()),
+            track_end_grace_ms: 3000,
+            language: "en".to_string(),
+            enrichment_enabled: false,
+            musicbrainz: true,
+            lrclib: true,
+            deezer_itunes: false,
+            player: None,
+            pw_node: None,
+            virtual_sink: IpcVirtualSinkState {
+                enabled: false,
+                active: false,
+                sink_name: "cap".to_string(),
+                playback_name: "play".to_string(),
+                playback_node_name: "cap.playback".to_string(),
+                routed: false,
+            },
+            track: None,
+            index_count: 0,
+        };
+        let val = serde_json::to_value(&snap).unwrap();
+        assert_eq!(val["type"], "snapshot");
+        assert_eq!(val["capabilities"], serde_json::json!(["bit_exact"]));
+        assert_eq!(val["bit_exact_strict"], true);
+        assert_eq!(
+            val["bit_exact_status"],
+            serde_json::json!({"clock_resampled": {"source_rate": 44100, "graph_rate": 48000}})
+        );
+        assert_eq!(val["bit_exact_detail"], "add 44100 to allowed-rates");
+
+        let node = PipeWireNode {
+            id: 77,
+            serial: 188,
+            node_name: "Amberol".to_string(),
+            app_name: "Amberol".to_string(),
+            binary_name: "amberol".to_string(),
+            media_name: "Amberol".to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            state: crate::pipewire::NodeState::Running,
+            native_rate: Some(96_000),
+            native_channels: Some(2),
+            native_format: Some("S24LE".to_string()),
+            channel_positions: vec!["FL".to_string(), "FR".to_string()],
+            channel_volumes: vec![1.0, 1.0],
+            mute: false,
+        };
+        let ipc_node = serde_json::to_value(IpcNodeState::from(&node)).unwrap();
+        assert_eq!(ipc_node["state"], "running");
+        assert_eq!(ipc_node["sample_rate"], 96_000);
+        assert_eq!(ipc_node["channels"], 2);
+        assert_eq!(ipc_node["native_format"], "S24LE");
     }
 }

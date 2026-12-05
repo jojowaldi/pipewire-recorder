@@ -11,6 +11,9 @@ use tracing::{debug, error, info, warn};
 use zbus::message::Type;
 use zbus::{Connection, MatchRule, MessageStream};
 
+use crate::audio::{
+    BitExactStatus, DEFAULT_FALLBACK_CHANNELS, PcmBuffer, PcmSpec, negotiate_pcm_spec,
+};
 use crate::config::Config;
 use crate::enrichment::{EnrichmentClient, PROVIDER_LRCLIB, TrackLookupQuery, write_lrc_sidecar};
 use crate::index::{
@@ -19,25 +22,27 @@ use crate::index::{
 use rust_i18n::t;
 
 use crate::ipc::{
-    IpcCommand, IpcEmitter, IpcEvent, IpcMprisPlayerInfo, IpcNodeState, IpcPlaybackStatus,
-    IpcPlayerState, IpcRecordedEntry, IpcTrackState, IpcVirtualSinkState, spawn_ipc_io,
+    IPC_CAPABILITIES, IpcCommand, IpcEmitter, IpcEvent, IpcMprisPlayerInfo, IpcNodeState,
+    IpcPlaybackStatus, IpcPlayerState, IpcRecordedEntry, IpcTrackState, IpcVirtualSinkState,
+    spawn_ipc_io,
 };
 use crate::mpris::{
     PlaybackStatus, PlayerSnapshot, TrackMetadata, find_active_player_bus, list_mpris_players,
     pause_player, query_player_snapshot, resolve_name_owner, set_mpris_volume,
 };
 use crate::pipewire::{
-    PipeWireNode, PipeWireSink, PwLoopbackProcess, PwRecorderProcess, PwStreamEvent,
-    clear_stream_route, enforce_node_unity_volume, find_sink_by_name, find_target_node,
-    list_audio_output_streams, route_stream_to_sink, wait_for_virtual_sink,
+    NodeState, PipeWireClockInfo, PipeWireNode, PipeWireSink, PwLoopbackProcess, PwRecorderProcess,
+    PwStreamEvent, clear_stream_route, enforce_node_unity_volume, evaluate_bit_exact_status,
+    find_matching_node, find_sink_by_name, list_audio_output_streams, query_pipewire_snapshot,
+    route_stream_to_sink, set_clock_force_rate, wait_for_virtual_sink,
 };
 use crate::tagger::{CoverArtCache, encode_and_tag_audio, fetch_cover_art};
 
 /// A take with at most this much audio has just started: position resets and stops here are not user actions.
 const JUST_STARTED_MS: u64 = 1500;
 
-// shortcut: manual takes buffer PCM in RAM (~512 MiB cap, ~46 min at 48 kHz stereo); stream to a temp file if multi-hour manual sessions are needed
-const MAX_MANUAL_PCM_SAMPLES: usize = 256 * 1024 * 1024;
+// shortcut: manual takes buffer PCM in RAM (~512 MiB cap); stream to a temp file if multi-hour manual sessions are needed
+const MAX_MANUAL_PCM_BYTES: usize = 512 * 1024 * 1024;
 
 static IN_FLIGHT_PATHS: LazyLock<StdMutex<HashSet<PathBuf>>> =
     LazyLock::new(|| StdMutex::new(HashSet::new()));
@@ -81,6 +86,7 @@ pub enum InvalidationReason {
     PlaybackRateChanged { rate_milli: u32 },
     TooShort { captured_ms: u64, expected_ms: u64 },
     MissingMetadata,
+    NotBitExact { detail: String },
 }
 
 impl std::fmt::Display for InvalidationReason {
@@ -132,6 +138,9 @@ impl InvalidationReason {
                 expected = secs(*expected_ms as i64)
             ),
             Self::MissingMetadata => t!("reason.missing_metadata", locale = locale),
+            Self::NotBitExact { detail } => {
+                t!("reason.not_bit_exact", locale = locale, detail = detail)
+            }
         }
         .into_owned()
     }
@@ -160,9 +169,8 @@ fn format_seconds(ms: i64, locale: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct RecordingSession {
     pub meta: TrackMetadata,
-    pub pcm_samples: Vec<i16>,
-    pub sample_rate: u32,
-    pub channels: u16,
+    pub pcm: PcmBuffer,
+    pub bit_exact: BitExactStatus,
     pub started_at_offset_ms: u64,
     pub invalidated: Option<InvalidationReason>,
     pub skip_buffering: bool,
@@ -175,8 +183,8 @@ pub struct RecordingSession {
 impl RecordingSession {
     pub fn new(
         meta: TrackMetadata,
-        sample_rate: u32,
-        channels: u16,
+        spec: PcmSpec,
+        bit_exact: BitExactStatus,
         started_at_offset_ms: u64,
         position_us: i64,
         skip_reason: Option<InvalidationReason>,
@@ -184,9 +192,8 @@ impl RecordingSession {
         let skip_buffering = skip_reason.is_some();
         Self {
             meta,
-            pcm_samples: Vec::new(),
-            sample_rate,
-            channels,
+            pcm: PcmBuffer::new(spec),
+            bit_exact,
             started_at_offset_ms,
             invalidated: skip_reason,
             skip_buffering,
@@ -200,14 +207,13 @@ impl RecordingSession {
     pub fn new_manual(
         meta: TrackMetadata,
         has_mpris_metadata: bool,
-        sample_rate: u32,
-        channels: u16,
+        spec: PcmSpec,
+        bit_exact: BitExactStatus,
     ) -> Self {
         Self {
             meta,
-            pcm_samples: Vec::new(),
-            sample_rate,
-            channels,
+            pcm: PcmBuffer::new(spec),
+            bit_exact,
             started_at_offset_ms: 0,
             invalidated: None,
             skip_buffering: false,
@@ -218,20 +224,21 @@ impl RecordingSession {
         }
     }
 
-    pub fn push_samples(&mut self, samples: &[i16]) {
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
         if self.manual {
-            let remaining = MAX_MANUAL_PCM_SAMPLES.saturating_sub(self.pcm_samples.len());
-            if remaining > 0 {
-                let take = samples.len().min(remaining);
-                self.pcm_samples.extend_from_slice(&samples[..take]);
-            }
+            self.pcm.push_bytes_capped(bytes, MAX_MANUAL_PCM_BYTES);
         } else if !self.skip_buffering && self.invalidated.is_none() {
-            self.pcm_samples.extend_from_slice(samples);
+            self.pcm.push_bytes(bytes);
         }
     }
 
     pub fn is_at_manual_limit(&self) -> bool {
-        self.manual && self.pcm_samples.len() >= MAX_MANUAL_PCM_SAMPLES
+        self.manual
+            && self
+                .pcm
+                .len_bytes()
+                .saturating_add(self.pcm.spec.bytes_per_frame())
+                > MAX_MANUAL_PCM_BYTES
     }
 
     pub fn invalidate(&mut self, reason: InvalidationReason) {
@@ -242,8 +249,7 @@ impl RecordingSession {
             self.invalidated = Some(reason);
         }
         self.skip_buffering = true;
-        self.pcm_samples.clear();
-        self.pcm_samples.shrink_to_fit();
+        self.pcm.clear_and_shrink();
     }
 
     /// Some players emit a Seeked near 0 for the finished track right before announcing the next one.
@@ -255,16 +261,16 @@ impl RecordingSession {
     }
 
     pub fn truncate_to_track_length(&mut self) {
-        let frames = self.meta.duration_ms() * self.sample_rate as u64 / 1000;
-        self.pcm_samples
-            .truncate((frames * self.channels.max(1) as u64) as usize);
+        let frames = self
+            .meta
+            .duration_ms()
+            .saturating_mul(self.pcm.spec.sample_rate as u64)
+            / 1000;
+        self.pcm.truncate_frames(frames);
     }
 
     pub fn captured_ms(&self) -> u64 {
-        let ch = self.channels.max(1) as u64;
-        let rate = self.sample_rate.max(1) as u64;
-        let frames = (self.pcm_samples.len() as u64) / ch;
-        frames.saturating_mul(1000) / rate
+        self.pcm.duration_ms()
     }
 
     pub fn just_started(&self) -> bool {
@@ -273,9 +279,14 @@ impl RecordingSession {
 
     /// Drops what was captured so far; a stopped player that plays again starts the track from 0.
     pub fn restart_take(&mut self) {
-        self.pcm_samples.clear();
+        self.pcm.clear();
         self.last_known_position_us = 0;
         self.last_position_at = Instant::now();
+    }
+
+    pub fn reset_spec(&mut self, spec: PcmSpec, bit_exact: BitExactStatus) {
+        self.pcm = PcmBuffer::new(spec);
+        self.bit_exact = bit_exact;
     }
 }
 
@@ -302,6 +313,12 @@ pub fn validate_completeness(
         });
     }
 
+    if config.stream.bit_exact.strict && !session.bit_exact.is_verified() {
+        return Err(InvalidationReason::NotBitExact {
+            detail: session.bit_exact.summary(),
+        });
+    }
+
     let captured_ms = session.captured_ms();
     let expected_ms = session.meta.duration_ms();
 
@@ -319,48 +336,246 @@ pub fn validate_completeness(
     Ok(())
 }
 
-pub fn trim_silence_frames(
-    samples: &[i16],
-    channels: u16,
-    sample_rate: u32,
-    threshold_db: f32,
-    max_trim_ms: u64,
-) -> &[i16] {
-    let ch = channels.max(1) as usize;
-    if samples.len() < ch {
-        return samples;
+fn audit_bit_exact(
+    config: &Config,
+    node: Option<&PipeWireNode>,
+    spec: &PcmSpec,
+    clock: &PipeWireClockInfo,
+) -> (Option<BitExactStatus>, Option<String>) {
+    if !config.stream.bit_exact.audit && !config.stream.bit_exact.strict {
+        return (None, None);
     }
+    let Some(node) = node else {
+        return (None, None);
+    };
+    let (status, detail) = evaluate_bit_exact_status(node, spec, clock);
+    (Some(status), detail)
+}
 
-    let threshold_amp = (10.0_f32.powf(threshold_db / 20.0) * 32768.0)
-        .round()
-        .clamp(0.0, 32767.0) as u16;
-    let max_frames = ((sample_rate as u64).saturating_mul(max_trim_ms) / 1000) as usize;
+fn bit_exact_invalidation_detail(status: &BitExactStatus, detail: Option<&str>) -> String {
+    detail
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| status.summary())
+}
 
-    let total_frames = samples.len() / ch;
-    let usable_len = total_frames * ch;
-    let aligned = &samples[..usable_len];
+fn should_defer_strict_unverified(
+    node: &PipeWireNode,
+    status: &BitExactStatus,
+    pcm_empty: bool,
+) -> bool {
+    *status == BitExactStatus::Unverified && node.state != NodeState::Running && pcm_empty
+}
 
-    let mut start_frame = 0usize;
-    while start_frame < total_frames && start_frame < max_frames {
-        let frame = &aligned[start_frame * ch..(start_frame + 1) * ch];
-        if frame.iter().any(|s| s.unsigned_abs() > threshold_amp) {
-            break;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ForcedClockRate {
+    applied: u32,
+    previous: u32,
+}
+
+async fn maybe_match_clock_rate(
+    config: &Config,
+    node: &PipeWireNode,
+    clock: &mut PipeWireClockInfo,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
+) {
+    if !config.stream.bit_exact.match_clock_rate {
+        return;
+    }
+    let Some(target_rate) = node.native_rate.filter(|&r| r > 0) else {
+        return;
+    };
+    if clock.allows_rate(target_rate) || forced_clock_rate.is_some_and(|f| f.applied == target_rate)
+    {
+        return;
+    }
+    let previous = forced_clock_rate
+        .map(|f| f.previous)
+        .unwrap_or_else(|| clock.force_rate.unwrap_or(0));
+    match set_clock_force_rate(target_rate).await {
+        Ok(()) => {
+            info!(
+                rate = target_rate,
+                previous_rate = previous,
+                "Temporarily set PipeWire clock.force-rate to match source stream rate"
+            );
+            *forced_clock_rate = Some(ForcedClockRate {
+                applied: target_rate,
+                previous,
+            });
+            clock.force_rate = Some(target_rate);
         }
-        start_frame += 1;
-    }
-
-    let mut end_frame = total_frames;
-    let mut trimmed_end = 0usize;
-    while end_frame > start_frame && trimmed_end < max_frames {
-        let frame = &aligned[(end_frame - 1) * ch..end_frame * ch];
-        if frame.iter().any(|s| s.unsigned_abs() > threshold_amp) {
-            break;
+        Err(err) => {
+            warn!(
+                rate = target_rate,
+                error = %err,
+                "Failed setting PipeWire clock.force-rate"
+            );
         }
-        end_frame -= 1;
-        trimmed_end += 1;
     }
+}
 
-    &aligned[start_frame * ch..end_frame * ch]
+async fn restore_clock_rate_with<F, Fut>(
+    forced_clock_rate: &mut Option<ForcedClockRate>,
+    apply_rate: F,
+) where
+    F: FnOnce(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let Some(state) = *forced_clock_rate else {
+        return;
+    };
+    match apply_rate(state.previous).await {
+        Ok(()) => {
+            *forced_clock_rate = None;
+            info!(
+                applied_rate = state.applied,
+                restored_rate = state.previous,
+                "Restored PipeWire clock.force-rate"
+            );
+        }
+        Err(err) => {
+            warn!(
+                applied_rate = state.applied,
+                restored_rate = state.previous,
+                error = %err,
+                "Failed restoring PipeWire clock.force-rate; will retry"
+            );
+        }
+    }
+}
+
+async fn maybe_restore_clock_rate(forced_clock_rate: &mut Option<ForcedClockRate>) {
+    restore_clock_rate_with(forced_clock_rate, set_clock_force_rate).await;
+}
+
+fn desired_loopback_params(
+    config: &Config,
+    node: Option<&PipeWireNode>,
+    existing: Option<(Option<u32>, u16)>,
+) -> (Option<u32>, u16) {
+    // Only pin an explicit rate when configured; in "auto" mode return None so pw-loopback
+    // follows PipeWire's graph clock with resample.disable=true and never respawns mid-track.
+    let sample_rate = config.stream.sample_rate.value();
+    let channels = config
+        .stream
+        .channels
+        .value()
+        .or_else(|| node.and_then(|n| n.native_channels).filter(|&c| c > 0))
+        .or_else(|| existing.map(|(_, ch)| ch))
+        .unwrap_or(DEFAULT_FALLBACK_CHANNELS)
+        .max(1);
+    (sample_rate, channels)
+}
+
+fn should_respawn_loopback(
+    is_alive: bool,
+    current_rate: Option<u32>,
+    current_channels: u16,
+    desired_rate: Option<u32>,
+    desired_channels: u16,
+    active_recording: bool,
+) -> bool {
+    if !is_alive {
+        return true;
+    }
+    if active_recording {
+        return false;
+    }
+    current_rate != desired_rate || current_channels != desired_channels
+}
+
+/// Update `stream.bit_exact.strict`, re-run the bit-exact audit against current PipeWire state
+/// (preventing false invalidations when `bit_exact.audit` was disabled), and invalidate an active
+/// automatic take only when strict verification actually fails. Returns `true` if invalidated.
+#[allow(clippy::too_many_arguments)]
+fn apply_bit_exact_strict_update(
+    config: &mut Config,
+    enabled: bool,
+    recording_enabled: bool,
+    current_pw_node: Option<&PipeWireNode>,
+    current_clock: &PipeWireClockInfo,
+    bit_exact_status: &mut Option<BitExactStatus>,
+    bit_exact_detail: &mut Option<String>,
+    active_session: Option<&mut RecordingSession>,
+) -> bool {
+    config.stream.bit_exact.strict = enabled;
+    let spec = match active_session.as_ref() {
+        Some(session) => session.pcm.spec.clone(),
+        None => negotiate_pcm_spec(config, current_pw_node, Some(current_clock)),
+    };
+    let (st_opt, detail_opt) = audit_bit_exact(config, current_pw_node, &spec, current_clock);
+    *bit_exact_status = st_opt.clone();
+    *bit_exact_detail = detail_opt.clone();
+
+    if let Some(session) = active_session {
+        if let Some(ref st) = st_opt {
+            session.bit_exact = st.clone();
+        }
+        if enabled
+            && recording_enabled
+            && current_pw_node.is_some()
+            && !session.manual
+            && !session.skip_buffering
+            && !session.bit_exact.is_verified()
+        {
+            let detail = bit_exact_invalidation_detail(&session.bit_exact, detail_opt.as_deref());
+            warn!(
+                title = %session.meta.title,
+                detail = %detail,
+                "Invalidating active take after enabling strict bit-exact mode"
+            );
+            session.invalidate(InvalidationReason::NotBitExact { detail });
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_pw_record_for_node(
+    config: &Config,
+    node: &PipeWireNode,
+    spec: PcmSpec,
+    bit_exact: &BitExactStatus,
+    active_pw: &mut Option<(
+        PwRecorderProcess,
+        tokio::sync::mpsc::Receiver<PwStreamEvent>,
+    )>,
+    emitter: Option<&IpcEmitter>,
+    context_label: &str,
+) -> bool {
+    if let Some((old_pw, _)) = active_pw.take() {
+        old_pw.stop().await;
+    }
+    if node.is_app_stream() && config.stream.enforce_unity_volume && !node.is_unity_volume() {
+        let _ = enforce_node_unity_volume(node).await;
+    }
+    match PwRecorderProcess::spawn(node, spec.clone()).await {
+        Ok((pw, rx)) => {
+            info!(
+                node_id = node.id,
+                serial = node.serial,
+                media_class = %node.media_class,
+                source = %node.display_name(),
+                rate = spec.sample_rate,
+                channels = spec.channels,
+                format = %spec.format,
+                bit_exact = %bit_exact,
+                "{context_label}"
+            );
+            *active_pw = Some((pw, rx));
+            true
+        }
+        Err(err) => {
+            error!("Failed to spawn pw-record ({context_label}): {}", err);
+            if let Some(em) = emitter {
+                em.emit_error(t!("error.start_pw_record", err = format!("{err:#}")));
+            }
+            false
+        }
+    }
 }
 
 fn same_track(a: &TrackMetadata, b: &TrackMetadata) -> bool {
@@ -464,6 +679,8 @@ async fn emit_snapshot_if_changed(
     capturing: bool,
     last_player: Option<&PlayerSnapshot>,
     current_pw_node: Option<&PipeWireNode>,
+    bit_exact_status: Option<&BitExactStatus>,
+    bit_exact_detail: Option<&str>,
     active_virtual_sink: Option<&PipeWireSink>,
     routed_stream: Option<(u32, u32)>,
     active_session: Option<&RecordingSession>,
@@ -473,6 +690,7 @@ async fn emit_snapshot_if_changed(
     let Some(emitter) = emitter else { return };
     let index_count = index.lock().await.entries.len();
     let event = IpcEvent::Snapshot {
+        capabilities: IPC_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
         recording_enabled,
         manual_recording: active_session.as_ref().is_some_and(|s| s.manual),
         capturing,
@@ -482,6 +700,9 @@ async fn emit_snapshot_if_changed(
         mpris_player: config.stream.mpris_player.clone(),
         pipewire_target: config.stream.pipewire_target.clone(),
         enforce_unity_volume: config.stream.enforce_unity_volume,
+        bit_exact_strict: config.stream.bit_exact.strict,
+        bit_exact_status: bit_exact_status.cloned(),
+        bit_exact_detail: bit_exact_detail.map(str::to_string),
         track_end_grace_ms: config.completeness.track_end_grace_ms,
         language: rust_i18n::locale().to_string(),
         enrichment_enabled: config.enrichment.enabled,
@@ -562,6 +783,10 @@ async fn run_daemon_inner(
         tokio::sync::mpsc::Receiver<PwStreamEvent>,
     )> = None;
     let mut current_pw_node: Option<PipeWireNode> = None;
+    let mut current_clock = PipeWireClockInfo::default();
+    let mut bit_exact_status: Option<BitExactStatus> = None;
+    let mut bit_exact_detail: Option<String> = None;
+    let mut forced_clock_rate: Option<ForcedClockRate> = None;
     let mut active_loopback: Option<PwLoopbackProcess> = None;
     let mut active_virtual_sink: Option<PipeWireSink> = None;
     let mut routed_stream: Option<(u32, u32)> = None;
@@ -569,11 +794,34 @@ async fn run_daemon_inner(
     let mut last_emitted: Option<IpcEvent> = None;
     let mut save_tasks: JoinSet<()> = JoinSet::new();
 
+    if let Ok(pw_snap) = query_pipewire_snapshot().await {
+        current_clock = pw_snap.clock;
+        if !config.stream.pipewire_target.trim().is_empty() {
+            current_pw_node = find_matching_node(&pw_snap.nodes, &config.stream.pipewire_target);
+            if let Some(ref node) = current_pw_node {
+                let spec = negotiate_pcm_spec(&config, Some(node), Some(&current_clock));
+                let (st, detail) = audit_bit_exact(&config, Some(node), &spec, &current_clock);
+                bit_exact_status = st;
+                bit_exact_detail = detail;
+            }
+        }
+    }
+
     if config.stream.virtual_sink.enabled {
+        let (sink_rate, sink_channels) = desired_loopback_params(
+            &config,
+            current_pw_node.as_ref(),
+            active_loopback
+                .as_ref()
+                .map(|lb| (lb.sample_rate, lb.channels)),
+        );
         ensure_virtual_sink_running(
             &conn,
             active_bus.as_deref(),
             &config,
+            sink_rate,
+            sink_channels,
+            false,
             &mut active_loopback,
             &mut active_virtual_sink,
             &mut routed_stream,
@@ -581,13 +829,11 @@ async fn run_daemon_inner(
         .await;
 
         if config.stream.virtual_sink.auto_route
-            && let Ok(Some(node)) = find_target_node(&config.stream.pipewire_target).await
+            && let Some(ref node) = current_pw_node
+            && node.is_app_stream()
         {
-            if node.is_app_stream() {
-                maybe_route_target_stream(&config, &node, &active_virtual_sink, &mut routed_stream)
-                    .await;
-            }
-            current_pw_node = Some(node);
+            maybe_route_target_stream(&config, node, &active_virtual_sink, &mut routed_stream)
+                .await;
         }
     }
 
@@ -605,7 +851,12 @@ async fn run_daemon_inner(
                 &enrichment_client,
                 &mut save_tasks,
                 emitter.as_ref(),
-                current_pw_node.as_ref(),
+                &mut current_pw_node,
+                &mut current_clock,
+                &mut bit_exact_status,
+                &mut bit_exact_detail,
+                &mut forced_clock_rate,
+                &mut active_pw,
                 snap,
                 &mut active_session,
                 &mut paused_since,
@@ -630,6 +881,8 @@ async fn run_daemon_inner(
         active_pw.is_some(),
         last_player.as_ref(),
         current_pw_node.as_ref(),
+        bit_exact_status.as_ref(),
+        bit_exact_detail.as_deref(),
         active_virtual_sink.as_ref(),
         routed_stream,
         active_session.as_ref(),
@@ -691,6 +944,7 @@ async fn run_daemon_inner(
                 if let Some(lb) = active_loopback.take() {
                     lb.stop().await;
                 }
+                maybe_restore_clock_rate(&mut forced_clock_rate).await;
                 drain_save_tasks(&mut save_tasks, Duration::from_secs(30)).await;
                 break;
             }
@@ -729,6 +983,7 @@ async fn run_daemon_inner(
                         if let Some(lb) = active_loopback.take() {
                             lb.stop().await;
                         }
+                        maybe_restore_clock_rate(&mut forced_clock_rate).await;
                         drain_save_tasks(&mut save_tasks, Duration::from_secs(30)).await;
                         break;
                     }
@@ -742,10 +997,10 @@ async fn run_daemon_inner(
                                 if let Some((pw, _)) = active_pw.take() {
                                     pw.stop().await;
                                 }
+                                maybe_restore_clock_rate(&mut forced_clock_rate).await;
                                 if let Some(ref mut session) = active_session {
                                     session.skip_buffering = true;
-                                    session.pcm_samples.clear();
-                                    session.pcm_samples.shrink_to_fit();
+                                    session.pcm.clear_and_shrink();
                                 }
                             } else {
                                 // Re-evaluate current player state cleanly (mid-track will skip until next track)
@@ -764,7 +1019,12 @@ async fn run_daemon_inner(
                                         &enrichment_client,
                                         &mut save_tasks,
                                         emitter.as_ref(),
-                                        current_pw_node.as_ref(),
+                                        &mut current_pw_node,
+                                        &mut current_clock,
+                                        &mut bit_exact_status,
+                                        &mut bit_exact_detail,
+                                        &mut forced_clock_rate,
+                                        &mut active_pw,
                                         snap,
                                         &mut active_session,
                                         &mut paused_since,
@@ -781,28 +1041,50 @@ async fn run_daemon_inner(
                         });
                         info!(enabled, "Updated virtual sink setting via IPC");
                         if enabled {
+                            let active_recording = active_session.as_ref().is_some_and(|s| {
+                                s.manual
+                                    || (recording_enabled
+                                        && !s.skip_buffering
+                                        && paused_since.is_none())
+                            });
+                            let (sink_rate, sink_channels) = desired_loopback_params(
+                                &config,
+                                current_pw_node.as_ref(),
+                                active_loopback
+                                    .as_ref()
+                                    .map(|lb| (lb.sample_rate, lb.channels)),
+                            );
                             ensure_virtual_sink_running(
                                 &conn,
                                 active_bus.as_deref(),
                                 &config,
+                                sink_rate,
+                                sink_channels,
+                                active_recording,
                                 &mut active_loopback,
                                 &mut active_virtual_sink,
                                 &mut routed_stream,
                             )
                             .await;
                             if config.stream.virtual_sink.auto_route
-                                && let Ok(Some(node)) = find_target_node(&config.stream.pipewire_target).await
+                                && let Ok(pw_snap) = query_pipewire_snapshot().await
                             {
-                                if node.is_app_stream() {
-                                    maybe_route_target_stream(
-                                        &config,
-                                        &node,
-                                        &active_virtual_sink,
-                                        &mut routed_stream,
-                                    )
-                                    .await;
+                                current_clock = pw_snap.clock;
+                                if let Some(node) = find_matching_node(
+                                    &pw_snap.nodes,
+                                    &config.stream.pipewire_target,
+                                ) {
+                                    if node.is_app_stream() {
+                                        maybe_route_target_stream(
+                                            &config,
+                                            &node,
+                                            &active_virtual_sink,
+                                            &mut routed_stream,
+                                        )
+                                        .await;
+                                    }
+                                    current_pw_node = Some(node);
                                 }
-                                current_pw_node = Some(node);
                             }
                         } else {
                             pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
@@ -826,6 +1108,28 @@ async fn run_daemon_inner(
                             |c| c.stream.enforce_unity_volume = enabled,
                         );
                         info!(enabled, "Updated enforce_unity_volume setting via IPC");
+                    }
+                    IpcCommand::SetBitExactStrict { enabled } => {
+                        persist_setting(
+                            &config_path,
+                            "bit_exact.strict",
+                            emitter.as_ref(),
+                            |c| c.stream.bit_exact.strict = enabled,
+                        );
+                        info!(enabled, "Updated stream.bit_exact.strict setting via IPC");
+                        let invalidated = apply_bit_exact_strict_update(
+                            &mut config,
+                            enabled,
+                            recording_enabled,
+                            current_pw_node.as_ref(),
+                            &current_clock,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
+                            active_session.as_mut(),
+                        );
+                        if invalidated {
+                            maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                        }
                     }
                     IpcCommand::SetEnrichment { enabled } => {
                         config.enrichment.enabled = enabled;
@@ -919,6 +1223,7 @@ async fn run_daemon_inner(
                         if let Some((node_id, _)) = routed_stream.take() {
                             let _ = clear_stream_route(node_id).await;
                         }
+                        maybe_restore_clock_rate(&mut forced_clock_rate).await;
                         config.stream.mpris_player = mpris_player;
                         config.stream.pipewire_target = pipewire_target;
                         persist_setting(&config_path, "target", emitter.as_ref(), |c| {
@@ -935,7 +1240,37 @@ async fn run_daemon_inner(
                         };
                         last_player = None;
                         current_pw_node = None;
+                        bit_exact_status = None;
+                        bit_exact_detail = None;
                         paused_since = None;
+
+                        if let Ok(pw_snap) = query_pipewire_snapshot().await {
+                            current_clock = pw_snap.clock;
+                            if let Some(node) = find_matching_node(
+                                &pw_snap.nodes,
+                                &config.stream.pipewire_target,
+                            ) {
+                                if config.stream.virtual_sink.enabled
+                                    && config.stream.virtual_sink.auto_route
+                                    && node.is_app_stream()
+                                {
+                                    maybe_route_target_stream(
+                                        &config,
+                                        &node,
+                                        &active_virtual_sink,
+                                        &mut routed_stream,
+                                    )
+                                    .await;
+                                }
+                                let spec =
+                                    negotiate_pcm_spec(&config, Some(&node), Some(&current_clock));
+                                let (st, detail) =
+                                    audit_bit_exact(&config, Some(&node), &spec, &current_clock);
+                                bit_exact_status = st;
+                                bit_exact_detail = detail;
+                                current_pw_node = Some(node);
+                            }
+                        }
 
                         if let Some(ref bus) = active_bus
                             && let Ok(snap) = query_player_snapshot(&conn, bus).await
@@ -951,27 +1286,17 @@ async fn run_daemon_inner(
                                 &enrichment_client,
                                 &mut save_tasks,
                                 emitter.as_ref(),
-                                current_pw_node.as_ref(),
+                                &mut current_pw_node,
+                                &mut current_clock,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
+                                &mut forced_clock_rate,
+                                &mut active_pw,
                                 snap,
                                 &mut active_session,
                                 &mut paused_since,
                             )
                             .await;
-                        }
-                        if config.stream.virtual_sink.enabled
-                            && config.stream.virtual_sink.auto_route
-                            && let Ok(Some(node)) = find_target_node(&config.stream.pipewire_target).await
-                        {
-                            if node.is_app_stream() {
-                                maybe_route_target_stream(
-                                    &config,
-                                    &node,
-                                    &active_virtual_sink,
-                                    &mut routed_stream,
-                                )
-                                .await;
-                            }
-                            current_pw_node = Some(node);
                         }
                     }
                     IpcCommand::SetTrackEndGrace { track_end_grace_ms } => {
@@ -1091,6 +1416,10 @@ async fn run_daemon_inner(
                             &mut active_session,
                             &mut active_pw,
                             &mut current_pw_node,
+                            &mut current_clock,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
+                            &mut forced_clock_rate,
                         )
                         .await;
                     }
@@ -1105,11 +1434,17 @@ async fn run_daemon_inner(
                             emitter.as_ref(),
                             &mut active_session,
                             &mut active_pw,
+                            &mut forced_clock_rate,
                         )
                         .await;
                     }
                     IpcCommand::CancelManualRecording => {
-                        cancel_manual_recording(&mut active_session, &mut active_pw).await;
+                        cancel_manual_recording(
+                            &mut active_session,
+                            &mut active_pw,
+                            &mut forced_clock_rate,
+                        )
+                        .await;
                     }
                     IpcCommand::ToggleManualRecording => {
                         if active_session.as_ref().is_some_and(|s| s.manual) {
@@ -1123,6 +1458,7 @@ async fn run_daemon_inner(
                                 emitter.as_ref(),
                                 &mut active_session,
                                 &mut active_pw,
+                                &mut forced_clock_rate,
                             )
                             .await;
                         } else {
@@ -1140,6 +1476,10 @@ async fn run_daemon_inner(
                                 &mut active_session,
                                 &mut active_pw,
                                 &mut current_pw_node,
+                                &mut current_clock,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
+                                &mut forced_clock_rate,
                             )
                             .await;
                         }
@@ -1154,6 +1494,8 @@ async fn run_daemon_inner(
                     active_pw.is_some(),
                     last_player.as_ref(),
                     current_pw_node.as_ref(),
+                    bit_exact_status.as_ref(),
+                    bit_exact_detail.as_deref(),
                     active_virtual_sink.as_ref(),
                     routed_stream,
                     active_session.as_ref(),
@@ -1170,18 +1512,18 @@ async fn run_daemon_inner(
                 }
             } => {
                 match pw_event {
-                    PwStreamEvent::Samples(samples) => {
+                    PwStreamEvent::Bytes(bytes) => {
                         let hit_manual_limit = if let Some(ref mut session) = active_session
                             && (session.manual || recording_enabled)
                         {
-                            session.push_samples(&samples);
+                            session.push_bytes(&bytes);
                             session.is_at_manual_limit()
                         } else {
                             false
                         };
                         if hit_manual_limit {
                             warn!(
-                                max_samples = MAX_MANUAL_PCM_SAMPLES,
+                                max_bytes = MAX_MANUAL_PCM_BYTES,
                                 "Manual recording reached in-memory buffer limit; saving and stopping"
                             );
                             stop_manual_recording(
@@ -1194,6 +1536,7 @@ async fn run_daemon_inner(
                                 emitter.as_ref(),
                                 &mut active_session,
                                 &mut active_pw,
+                                &mut forced_clock_rate,
                             )
                             .await;
                             emit_snapshot_if_changed(
@@ -1204,6 +1547,8 @@ async fn run_daemon_inner(
                                 active_pw.is_some(),
                                 last_player.as_ref(),
                                 current_pw_node.as_ref(),
+                                bit_exact_status.as_ref(),
+                                bit_exact_detail.as_deref(),
                                 active_virtual_sink.as_ref(),
                                 routed_stream,
                                 active_session.as_ref(),
@@ -1284,7 +1629,12 @@ async fn run_daemon_inner(
                                 &enrichment_client,
                                 &mut save_tasks,
                                 emitter.as_ref(),
-                                current_pw_node.as_ref(),
+                                &mut current_pw_node,
+                                &mut current_clock,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
+                                &mut forced_clock_rate,
+                                &mut active_pw,
                                 snap,
                                 &mut active_session,
                                 &mut paused_since,
@@ -1302,6 +1652,8 @@ async fn run_daemon_inner(
                     active_pw.is_some(),
                     last_player.as_ref(),
                     current_pw_node.as_ref(),
+                    bit_exact_status.as_ref(),
+                    bit_exact_detail.as_deref(),
                     active_virtual_sink.as_ref(),
                     routed_stream,
                     active_session.as_ref(),
@@ -1335,7 +1687,12 @@ async fn run_daemon_inner(
                                         &enrichment_client,
                                         &mut save_tasks,
                                         emitter.as_ref(),
-                                        current_pw_node.as_ref(),
+                                        &mut current_pw_node,
+                                        &mut current_clock,
+                                        &mut bit_exact_status,
+                                        &mut bit_exact_detail,
+                                        &mut forced_clock_rate,
+                                        &mut active_pw,
                                         snap,
                                         &mut active_session,
                                         &mut paused_since,
@@ -1362,7 +1719,10 @@ async fn run_daemon_inner(
                                     if let Some((pw, _)) = active_pw.take() {
                                         pw.stop().await;
                                     }
+                                    maybe_restore_clock_rate(&mut forced_clock_rate).await;
                                     current_pw_node = None;
+                                    bit_exact_status = None;
+                                    bit_exact_detail = None;
                                 }
                                 routed_stream = None;
                             }
@@ -1374,6 +1734,8 @@ async fn run_daemon_inner(
                                 active_pw.is_some(),
                                 last_player.as_ref(),
                                 current_pw_node.as_ref(),
+                                bit_exact_status.as_ref(),
+                                bit_exact_detail.as_deref(),
                                 active_virtual_sink.as_ref(),
                                 routed_stream,
                                 active_session.as_ref(),
@@ -1404,7 +1766,12 @@ async fn run_daemon_inner(
                                 &enrichment_client,
                                 &mut save_tasks,
                                 emitter.as_ref(),
-                                current_pw_node.as_ref(),
+                                &mut current_pw_node,
+                                &mut current_clock,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
+                                &mut forced_clock_rate,
+                                &mut active_pw,
                                 snap,
                                 &mut active_session,
                                 &mut paused_since,
@@ -1465,12 +1832,26 @@ async fn run_daemon_inner(
                     }
                 }
 
-                // Keep virtual capture sink + playback loopback alive when enabled
+                let should_capture = active_session.as_ref().is_some_and(|s| {
+                    s.manual || (recording_enabled && !s.skip_buffering && paused_since.is_none())
+                });
+
+                // Keep virtual capture sink + playback loopback alive when enabled (never respawn mid-recording)
                 if config.stream.virtual_sink.enabled {
+                    let (sink_rate, sink_channels) = desired_loopback_params(
+                        &config,
+                        current_pw_node.as_ref(),
+                        active_loopback
+                            .as_ref()
+                            .map(|lb| (lb.sample_rate, lb.channels)),
+                    );
                     ensure_virtual_sink_running(
                         &conn,
                         active_bus.as_deref(),
                         &config,
+                        sink_rate,
+                        sink_channels,
+                        should_capture,
                         &mut active_loopback,
                         &mut active_virtual_sink,
                         &mut routed_stream,
@@ -1478,10 +1859,7 @@ async fn run_daemon_inner(
                     .await;
                 }
 
-                // Manage PipeWire capture lifecycle, virtual-sink routing, and node volume monitoring
-                let should_capture = active_session.as_ref().is_some_and(|s| {
-                    s.manual || (recording_enabled && !s.skip_buffering && paused_since.is_none())
-                });
+                // Manage PipeWire capture lifecycle, virtual-sink routing, bit-exact audit, and node volume monitoring
                 let should_poll_node = should_capture
                     || (config.stream.virtual_sink.enabled && config.stream.virtual_sink.auto_route)
                     || (emitter.is_some()
@@ -1489,93 +1867,208 @@ async fn run_daemon_inner(
                             || !config.stream.pipewire_target.trim().is_empty()));
 
                 if should_poll_node {
-                    match find_target_node(&config.stream.pipewire_target).await {
-                        Ok(Some(node)) => {
-                            if node.is_app_stream()
-                                && config.stream.virtual_sink.enabled
-                                && config.stream.virtual_sink.auto_route
-                            {
-                                maybe_route_target_stream(
-                                    &config,
-                                    &node,
-                                    &active_virtual_sink,
-                                    &mut routed_stream,
-                                )
-                                .await;
-                            }
-
-                            if should_capture {
-                                let is_manual = active_session.as_ref().is_some_and(|s| s.manual);
-                                if !is_manual
-                                    && node.is_app_stream()
-                                    && config.stream.enforce_unity_volume
-                                    && !node.is_unity_volume()
-                                {
-                                    if active_pw.is_some() {
-                                        if let Some(ref mut session) = active_session {
-                                            warn!(
-                                                title = %session.meta.title,
-                                                node_volume = %node.display_volume(),
-                                                "Invalidating take: PipeWire stream volume attenuated/muted"
-                                            );
-                                            session.invalidate(InvalidationReason::VolumeAttenuated);
-                                        }
-                                    } else if let Err(err) = enforce_node_unity_volume(&node).await {
-                                        warn!("Failed setting unity volume on PipeWire node: {}", err);
-                                    }
-                                }
-
-                                let needs_respawn = active_pw
-                                    .as_ref()
-                                    .is_none_or(|(pw, _)| pw.target_serial != node.serial);
-
-                                if needs_respawn {
-                                    if let Some((old_pw, _)) = active_pw.take() {
-                                        old_pw.stop().await;
-                                    }
+                    match query_pipewire_snapshot().await {
+                        Ok(pw_snap) => {
+                            current_clock = pw_snap.clock;
+                            match find_matching_node(&pw_snap.nodes, &config.stream.pipewire_target) {
+                                Some(node) => {
                                     if node.is_app_stream()
-                                        && config.stream.enforce_unity_volume
-                                        && !node.is_unity_volume()
+                                        && config.stream.virtual_sink.enabled
+                                        && config.stream.virtual_sink.auto_route
                                     {
-                                        let _ = enforce_node_unity_volume(&node).await;
+                                        maybe_route_target_stream(
+                                            &config,
+                                            &node,
+                                            &active_virtual_sink,
+                                            &mut routed_stream,
+                                        )
+                                        .await;
                                     }
-                                    match PwRecorderProcess::spawn(
-                                        &node,
-                                        config.stream.sample_rate,
-                                        config.stream.channels,
-                                    ).await {
-                                        Ok((pw, rx)) => {
-                                            info!(
-                                                node_id = node.id,
-                                                serial = node.serial,
-                                                app = %node.app_name,
-                                                "Attached pw-record to PipeWire stream"
-                                            );
-                                            active_pw = Some((pw, rx));
-                                            current_pw_node = Some(node);
-                                        }
-                                        Err(err) => {
-                                            error!("Failed to spawn pw-record: {}", err);
-                                            if let Some(ref em) = emitter {
-                                                em.emit_error(t!("error.start_pw_record", err = format!("{err:#}")));
+
+                                    let negotiated_spec = negotiate_pcm_spec(
+                                        &config,
+                                        Some(&node),
+                                        Some(&current_clock),
+                                    );
+
+                                    if should_capture {
+                                        let is_manual =
+                                            active_session.as_ref().is_some_and(|s| s.manual);
+                                        if !is_manual
+                                            && node.is_app_stream()
+                                            && config.stream.enforce_unity_volume
+                                            && !node.is_unity_volume()
+                                        {
+                                            if active_pw.is_some() {
+                                                if let Some(ref mut session) = active_session {
+                                                    warn!(
+                                                        title = %session.meta.title,
+                                                        node_volume = %node.display_volume(),
+                                                        "Invalidating take: PipeWire stream volume attenuated/muted"
+                                                    );
+                                                    session.invalidate(
+                                                        InvalidationReason::VolumeAttenuated,
+                                                    );
+                                                }
+                                            } else if let Err(err) =
+                                                enforce_node_unity_volume(&node).await
+                                            {
+                                                warn!(
+                                                    "Failed setting unity volume on PipeWire node: {}",
+                                                    err
+                                                );
                                             }
                                         }
+
+                                        maybe_match_clock_rate(
+                                            &config,
+                                            &node,
+                                            &mut current_clock,
+                                            &mut forced_clock_rate,
+                                        )
+                                        .await;
+
+                                        // Lock the format once a take is well underway so raw PCM bytes stay homogeneous,
+                                        // while seamlessly adopting native rate/format transitions between or at track start.
+                                        let capture_spec = match active_session.as_ref() {
+                                            Some(session)
+                                                if session.manual && !session.pcm.is_empty() =>
+                                            {
+                                                session.pcm.spec.clone()
+                                            }
+                                            Some(session)
+                                                if !session.manual
+                                                    && !session.pcm.is_empty()
+                                                    && !session.just_started() =>
+                                            {
+                                                session.pcm.spec.clone()
+                                            }
+                                            _ => negotiated_spec.clone(),
+                                        };
+
+                                        let (st_opt, detail_opt) = audit_bit_exact(
+                                            &config,
+                                            Some(&node),
+                                            &capture_spec,
+                                            &current_clock,
+                                        );
+                                        bit_exact_status = st_opt.clone();
+                                        bit_exact_detail = detail_opt.clone();
+
+                                        let effective_status =
+                                            st_opt.unwrap_or(BitExactStatus::Unverified);
+                                        let mut strict_invalidated = false;
+                                        if let Some(ref mut session) = active_session {
+                                            if !session.pcm.spec.same_capture_format(&capture_spec)
+                                            {
+                                                info!(
+                                                    title = %session.meta.title,
+                                                    old_rate = session.pcm.spec.sample_rate,
+                                                    new_rate = capture_spec.sample_rate,
+                                                    old_fmt = %session.pcm.spec.format,
+                                                    new_fmt = %capture_spec.format,
+                                                    "Detected native stream format change; updating session PcmSpec"
+                                                );
+                                                session.reset_spec(
+                                                    capture_spec.clone(),
+                                                    effective_status.clone(),
+                                                );
+                                            } else {
+                                                if !capture_spec.channel_positions.is_empty() {
+                                                    session.pcm.spec.channel_positions =
+                                                        capture_spec.channel_positions.clone();
+                                                }
+                                                session.bit_exact = effective_status.clone();
+                                            }
+
+                                            if !session.manual
+                                                && recording_enabled
+                                                && config.stream.bit_exact.strict
+                                                && !session.skip_buffering
+                                                && !effective_status.is_verified()
+                                                && !should_defer_strict_unverified(
+                                                    &node,
+                                                    &effective_status,
+                                                    session.pcm.is_empty(),
+                                                )
+                                            {
+                                                let detail = bit_exact_invalidation_detail(
+                                                    &effective_status,
+                                                    detail_opt.as_deref(),
+                                                );
+                                                warn!(
+                                                    title = %session.meta.title,
+                                                    status = %effective_status,
+                                                    detail = %detail,
+                                                    "Invalidating take: strict bit-exact verification failed"
+                                                );
+                                                session.invalidate(
+                                                    InvalidationReason::NotBitExact { detail },
+                                                );
+                                                strict_invalidated = true;
+                                            }
+                                        }
+
+                                        if !strict_invalidated {
+                                            let needs_respawn =
+                                                active_pw.as_ref().is_none_or(|(pw, _)| {
+                                                    pw.target_serial != node.serial
+                                                        || !pw
+                                                            .spec
+                                                            .same_capture_format(&capture_spec)
+                                                });
+
+                                            if needs_respawn {
+                                                let spawned = spawn_pw_record_for_node(
+                                                    &config,
+                                                    &node,
+                                                    capture_spec,
+                                                    &effective_status,
+                                                    &mut active_pw,
+                                                    emitter.as_ref(),
+                                                    "Attached pw-record to PipeWire stream",
+                                                )
+                                                .await;
+                                                if spawned {
+                                                    current_pw_node = Some(node);
+                                                } else {
+                                                    maybe_restore_clock_rate(
+                                                        &mut forced_clock_rate,
+                                                    )
+                                                    .await;
+                                                }
+                                            } else {
+                                                current_pw_node = Some(node);
+                                            }
+                                        } else {
+                                            maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                                            current_pw_node = Some(node);
+                                        }
+                                    } else {
+                                        let (st_opt, detail_opt) = audit_bit_exact(
+                                            &config,
+                                            Some(&node),
+                                            &negotiated_spec,
+                                            &current_clock,
+                                        );
+                                        bit_exact_status = st_opt;
+                                        bit_exact_detail = detail_opt;
+                                        current_pw_node = Some(node);
                                     }
-                                } else {
-                                    current_pw_node = Some(node);
                                 }
-                            } else {
-                                current_pw_node = Some(node);
-                            }
-                        }
-                        Ok(None) => {
-                            routed_stream = None;
-                            if current_pw_node.is_some() {
-                                debug!(
-                                    target = %config.stream.pipewire_target,
-                                    "PipeWire output stream not currently present"
-                                );
-                                current_pw_node = None;
+                                None => {
+                                    routed_stream = None;
+                                    if current_pw_node.is_some() {
+                                        debug!(
+                                            target = %config.stream.pipewire_target,
+                                            "PipeWire output stream not currently present"
+                                        );
+                                        current_pw_node = None;
+                                    }
+                                    bit_exact_status = None;
+                                    bit_exact_detail = None;
+                                    maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                                }
                             }
                         }
                         Err(err) => {
@@ -1584,13 +2077,26 @@ async fn run_daemon_inner(
                     }
                 }
 
-                if !should_capture
-                    && let Some(since) = paused_since
-                    && since.elapsed() >= Duration::from_secs(config.audio.idle_timeout_secs)
-                    && let Some((pw, _)) = active_pw.take()
-                {
-                    info!("Stopping pw-record after idle timeout");
-                    pw.stop().await;
+                let still_capturing = active_session.as_ref().is_some_and(|s| {
+                    s.manual || (recording_enabled && !s.skip_buffering && paused_since.is_none())
+                });
+                if !still_capturing {
+                    let waiting_for_pause_resume = paused_since.is_some()
+                        && active_session.as_ref().is_some_and(|s| {
+                            !s.manual && !s.skip_buffering && s.invalidated.is_none()
+                        });
+                    if !waiting_for_pause_resume {
+                        maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                    }
+                    if let Some(since) = paused_since
+                        && since.elapsed() >= Duration::from_secs(config.audio.idle_timeout_secs)
+                    {
+                        if let Some((pw, _)) = active_pw.take() {
+                            info!("Stopping pw-record after idle timeout");
+                            pw.stop().await;
+                        }
+                        maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                    }
                 }
 
                 emit_snapshot_if_changed(
@@ -1601,6 +2107,8 @@ async fn run_daemon_inner(
                     active_pw.is_some(),
                     last_player.as_ref(),
                     current_pw_node.as_ref(),
+                    bit_exact_status.as_ref(),
+                    bit_exact_detail.as_deref(),
                     active_virtual_sink.as_ref(),
                     routed_stream,
                     active_session.as_ref(),
@@ -1631,10 +2139,14 @@ async fn pause_if_routed(conn: &Connection, bus: Option<&str>, routed: bool) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ensure_virtual_sink_running(
     conn: &Connection,
     active_bus: Option<&str>,
     config: &Config,
+    sample_rate: Option<u32>,
+    channels: u16,
+    active_recording: bool,
     active_loopback: &mut Option<PwLoopbackProcess>,
     active_virtual_sink: &mut Option<PipeWireSink>,
     routed_stream: &mut Option<(u32, u32)>,
@@ -1644,7 +2156,14 @@ async fn ensure_virtual_sink_running(
     }
 
     let needs_spawn = match active_loopback.as_mut() {
-        Some(lb) => !lb.is_alive(),
+        Some(lb) => should_respawn_loopback(
+            lb.is_alive(),
+            lb.sample_rate,
+            lb.channels,
+            sample_rate,
+            channels,
+            active_recording,
+        ),
         None => true,
     };
 
@@ -1660,22 +2179,20 @@ async fn ensure_virtual_sink_running(
     if let Some(old_lb) = active_loopback.take() {
         warn!(
             sink_name = %old_lb.sink_name,
-            "pw-loopback virtual sink exited unexpectedly; respawning"
+            old_rate = ?old_lb.sample_rate,
+            new_rate = ?sample_rate,
+            old_channels = old_lb.channels,
+            new_channels = channels,
+            "Respawning pw-loopback virtual sink"
         );
-        // the sink is already gone; pause before the player plays on at 100% until the reroute
+        // pause before the player plays on at 100% while the virtual sink restarts
         pause_if_routed(conn, active_bus, routed_stream.is_some()).await;
         old_lb.stop().await;
     }
     *active_virtual_sink = None;
     *routed_stream = None;
 
-    match PwLoopbackProcess::spawn(
-        &config.stream.virtual_sink,
-        config.stream.sample_rate,
-        config.stream.channels,
-    )
-    .await
-    {
+    match PwLoopbackProcess::spawn(&config.stream.virtual_sink, sample_rate, channels).await {
         Ok(lb) => {
             let sink = wait_for_virtual_sink(
                 &config.stream.virtual_sink.sink_name,
@@ -1688,6 +2205,8 @@ async fn ensure_virtual_sink_running(
                         sink_id = s.id,
                         sink_serial = s.serial,
                         sink_name = %s.node_name,
+                        sample_rate = ?sample_rate,
+                        channels,
                         playback_mixer = %config.stream.virtual_sink.playback_name,
                         "Started virtual capture sink + controllable playback loopback"
                     );
@@ -1792,7 +2311,15 @@ async fn handle_snapshot(
     enrichment_client: &Arc<EnrichmentClient>,
     save_tasks: &mut JoinSet<()>,
     emitter: Option<&IpcEmitter>,
-    current_pw_node: Option<&PipeWireNode>,
+    current_pw_node: &mut Option<PipeWireNode>,
+    current_clock: &mut PipeWireClockInfo,
+    bit_exact_status: &mut Option<BitExactStatus>,
+    bit_exact_detail: &mut Option<String>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
+    active_pw: &mut Option<(
+        PwRecorderProcess,
+        tokio::sync::mpsc::Receiver<PwStreamEvent>,
+    )>,
     mut snap: PlayerSnapshot,
     active_session: &mut Option<RecordingSession>,
     paused_since: &mut Option<Instant>,
@@ -1803,7 +2330,9 @@ async fn handle_snapshot(
         if snap.status == PlaybackStatus::Playing
             && let Some(meta) = snap.metadata.take()
         {
-            let is_input_source = current_pw_node.is_some_and(|n| n.is_input_source());
+            let is_input_source = current_pw_node
+                .as_ref()
+                .is_some_and(|n| n.is_input_source());
             adopt_mpris_metadata_for_manual(session, meta, is_input_source);
         }
         return;
@@ -1852,6 +2381,15 @@ async fn handle_snapshot(
                 }
             }
 
+            // Refresh PipeWire node & clock metadata on track start so format/rate changes are caught immediately
+            if !config.stream.pipewire_target.trim().is_empty()
+                && let Ok(pw_snap) = query_pipewire_snapshot().await
+            {
+                *current_clock = pw_snap.clock;
+                *current_pw_node =
+                    find_matching_node(&pw_snap.nodes, &config.stream.pipewire_target);
+            }
+
             if recording_enabled && config.stream.enforce_unity_volume {
                 if let Some(vol) = snap.volume
                     && (vol - 1.0).abs() > 0.015
@@ -1862,11 +2400,11 @@ async fn handle_snapshot(
                         info!("Reset MPRIS player volume to 100% for bit-exact recording");
                     }
                 }
-                if let Ok(Some(node)) = find_target_node(&config.stream.pipewire_target).await
+                if let Some(ref node) = *current_pw_node
                     && node.is_app_stream()
                     && !node.is_unity_volume()
                 {
-                    if let Err(err) = enforce_node_unity_volume(&node).await {
+                    if let Err(err) = enforce_node_unity_volume(node).await {
                         warn!("Failed resetting PipeWire node volume to 100%: {}", err);
                     } else {
                         info!(node_id = node.id, "Reset PipeWire node volume to 100%");
@@ -1875,7 +2413,7 @@ async fn handle_snapshot(
             }
 
             let offset_ms = (snap.position_us.max(0) as u64) / 1000;
-            let skip_reason = if !recording_enabled {
+            let early_skip_reason = if !recording_enabled {
                 None
             } else if meta.is_advertisement() {
                 Some(InvalidationReason::Advertisement)
@@ -1893,6 +2431,77 @@ async fn handle_snapshot(
                 None
             };
 
+            if recording_enabled
+                && early_skip_reason.is_none()
+                && let Some(ref node) = *current_pw_node
+            {
+                maybe_match_clock_rate(config, node, current_clock, forced_clock_rate).await;
+            }
+
+            let spec = negotiate_pcm_spec(config, current_pw_node.as_ref(), Some(current_clock));
+            let (st_opt, detail_opt) =
+                audit_bit_exact(config, current_pw_node.as_ref(), &spec, current_clock);
+            *bit_exact_status = st_opt.clone();
+            *bit_exact_detail = detail_opt.clone();
+            let session_bit_exact = st_opt.unwrap_or(BitExactStatus::Unverified);
+
+            let skip_reason = early_skip_reason.or_else(|| {
+                if recording_enabled
+                    && let Some(ref node) = *current_pw_node
+                    && config.stream.bit_exact.strict
+                    && !session_bit_exact.is_verified()
+                    && !should_defer_strict_unverified(node, &session_bit_exact, true)
+                {
+                    let detail =
+                        bit_exact_invalidation_detail(&session_bit_exact, detail_opt.as_deref());
+                    Some(InvalidationReason::NotBitExact { detail })
+                } else {
+                    None
+                }
+            });
+
+            if !recording_enabled || skip_reason.is_some() {
+                maybe_restore_clock_rate(forced_clock_rate).await;
+            }
+
+            // If pw-record is running with an incompatible spec (e.g. rate/bit-depth changed between tracks),
+            // stop it immediately so stale-format frames cannot leak into the new session; respawn right away
+            // when actively recording so we avoid up to 1s intro dropout waiting for the next tick.
+            let spec_changed = active_pw
+                .as_ref()
+                .is_some_and(|(pw, _)| !pw.spec.same_capture_format(&spec));
+            if spec_changed && let Some((old_pw, _)) = active_pw.take() {
+                info!(
+                    old_rate = old_pw.spec.sample_rate,
+                    new_rate = spec.sample_rate,
+                    old_fmt = %old_pw.spec.format,
+                    new_fmt = %spec.format,
+                    "Stopping pw-record to respawn with new native track format"
+                );
+                old_pw.stop().await;
+            }
+            if recording_enabled
+                && skip_reason.is_none()
+                && let Some(ref node) = *current_pw_node
+                && active_pw.as_ref().is_none_or(|(pw, _)| {
+                    pw.target_serial != node.serial || !pw.spec.same_capture_format(&spec)
+                })
+            {
+                let spawned = spawn_pw_record_for_node(
+                    config,
+                    node,
+                    spec.clone(),
+                    &session_bit_exact,
+                    active_pw,
+                    emitter,
+                    "Attached pw-record for new track",
+                )
+                .await;
+                if !spawned {
+                    maybe_restore_clock_rate(forced_clock_rate).await;
+                }
+            }
+
             if recording_enabled {
                 if let Some(ref reason) = skip_reason {
                     info!(
@@ -1907,6 +2516,10 @@ async fn handle_snapshot(
                         artist = %meta.primary_artist(),
                         album = %meta.album,
                         duration_s = meta.duration_ms() / 1000,
+                        rate = spec.sample_rate,
+                        channels = spec.channels,
+                        format = %spec.format,
+                        bit_exact = %session_bit_exact,
                         "Recording started"
                     );
                 }
@@ -1914,8 +2527,8 @@ async fn handle_snapshot(
 
             let mut session = RecordingSession::new(
                 meta,
-                config.stream.sample_rate,
-                config.stream.channels,
+                spec,
+                session_bit_exact,
                 offset_ms,
                 snap.position_us,
                 skip_reason,
@@ -2079,7 +2692,7 @@ async fn finalize_active_session(
     emitter: Option<IpcEmitter>,
 ) {
     if session.manual {
-        if !session.pcm_samples.is_empty() {
+        if !session.pcm.is_empty() {
             finalize_manual_session(
                 session,
                 config,
@@ -2171,20 +2784,17 @@ fn spawn_save_session(
             }
         }
 
-        let samples_slice: &[i16] = if cfg.audio.trim_silence {
-            trim_silence_frames(
-                &session.pcm_samples,
-                session.channels,
-                session.sample_rate,
-                cfg.audio.silence_threshold_db,
-                cfg.audio.max_trim_ms,
-            )
+        let pcm_slice: &[u8] = if cfg.audio.trim_silence {
+            session
+                .pcm
+                .trim_silence_frames(cfg.audio.silence_threshold_db, cfg.audio.max_trim_ms)
         } else {
-            &session.pcm_samples
+            session.pcm.as_bytes()
         };
 
         match encode_and_tag_audio(
-            samples_slice,
+            pcm_slice,
+            &session.pcm.spec,
             &session.meta,
             &cfg,
             &output_path,
@@ -2298,6 +2908,10 @@ async fn start_manual_recording(
         tokio::sync::mpsc::Receiver<PwStreamEvent>,
     )>,
     current_pw_node: &mut Option<PipeWireNode>,
+    current_clock: &mut PipeWireClockInfo,
+    bit_exact_status: &mut Option<BitExactStatus>,
+    bit_exact_detail: &mut Option<String>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
 ) {
     if active_session.as_ref().is_some_and(|s| s.manual) {
         return;
@@ -2312,14 +2926,19 @@ async fn start_manual_recording(
         return;
     }
 
-    let node = match find_target_node(target).await {
-        Ok(Some(node)) => node,
-        Ok(None) => {
-            warn!(target = %target, "Cannot start manual recording: target node not active");
-            if let Some(em) = emitter {
-                em.emit_error(t!("error.target_not_active", target = target));
+    let node = match query_pipewire_snapshot().await {
+        Ok(pw_snap) => {
+            *current_clock = pw_snap.clock;
+            match find_matching_node(&pw_snap.nodes, target) {
+                Some(node) => node,
+                None => {
+                    warn!(target = %target, "Cannot start manual recording: target node not active");
+                    if let Some(em) = emitter {
+                        em.emit_error(t!("error.target_not_active", target = target));
+                    }
+                    return;
+                }
             }
-            return;
         }
         Err(err) => {
             warn!(target = %target, error = %err, "pw-dump lookup failed starting manual recording");
@@ -2344,37 +2963,39 @@ async fn start_manual_recording(
         .await;
     }
 
-    let needs_spawn = active_pw
-        .as_ref()
-        .is_none_or(|(pw, _)| pw.target_serial != node.serial);
-    if needs_spawn {
-        if let Some((old_pw, _)) = active_pw.take() {
-            old_pw.stop().await;
-        }
-        if node.is_app_stream() && config.stream.enforce_unity_volume && !node.is_unity_volume() {
-            let _ = enforce_node_unity_volume(&node).await;
-        }
-        match PwRecorderProcess::spawn(&node, config.stream.sample_rate, config.stream.channels)
-            .await
-        {
-            Ok((pw, rx)) => {
-                info!(
-                    node_id = node.id,
-                    serial = node.serial,
-                    media_class = %node.media_class,
-                    source = %node.display_name(),
-                    "Attached pw-record for manual recording"
-                );
-                *active_pw = Some((pw, rx));
-            }
-            Err(err) => {
-                error!("Failed to spawn pw-record for manual recording: {}", err);
-                if let Some(em) = emitter {
-                    em.emit_error(t!("error.start_pw_record", err = format!("{err:#}")));
-                }
-                return;
-            }
-        }
+    maybe_match_clock_rate(config, &node, current_clock, forced_clock_rate).await;
+    let spec = negotiate_pcm_spec(config, Some(&node), Some(current_clock));
+    let (st_opt, detail_opt) = audit_bit_exact(config, Some(&node), &spec, current_clock);
+    *bit_exact_status = st_opt.clone();
+    *bit_exact_detail = detail_opt.clone();
+    let session_bit_exact = st_opt.unwrap_or(BitExactStatus::Unverified);
+    if !session_bit_exact.is_verified()
+        && (config.stream.bit_exact.audit || config.stream.bit_exact.strict)
+    {
+        warn!(
+            status = %session_bit_exact,
+            detail = ?detail_opt,
+            "Manual recording audio path is not verified bit-exact (continuing without abort)"
+        );
+    }
+
+    let needs_spawn = active_pw.as_ref().is_none_or(|(pw, _)| {
+        pw.target_serial != node.serial || !pw.spec.same_capture_format(&spec)
+    });
+    if needs_spawn
+        && !spawn_pw_record_for_node(
+            config,
+            &node,
+            spec.clone(),
+            &session_bit_exact,
+            active_pw,
+            emitter,
+            "Attached pw-record for manual recording",
+        )
+        .await
+    {
+        maybe_restore_clock_rate(forced_clock_rate).await;
+        return;
     }
 
     *current_pw_node = Some(node.clone());
@@ -2409,14 +3030,18 @@ async fn start_manual_recording(
         artist = %meta.primary_artist(),
         has_mpris_metadata,
         source = %node.display_name(),
+        rate = spec.sample_rate,
+        channels = spec.channels,
+        format = %spec.format,
+        bit_exact = %session_bit_exact,
         "Manual recording started"
     );
 
     *active_session = Some(RecordingSession::new_manual(
         meta,
         has_mpris_metadata,
-        config.stream.sample_rate,
-        config.stream.channels,
+        spec,
+        session_bit_exact,
     ));
 }
 
@@ -2434,6 +3059,7 @@ async fn stop_manual_recording(
         PwRecorderProcess,
         tokio::sync::mpsc::Receiver<PwStreamEvent>,
     )>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
 ) {
     if !active_session.as_ref().is_some_and(|s| s.manual) {
         return;
@@ -2455,6 +3081,7 @@ async fn stop_manual_recording(
     if let Some((pw, _)) = active_pw.take() {
         pw.stop().await;
     }
+    maybe_restore_clock_rate(forced_clock_rate).await;
 }
 
 async fn cancel_manual_recording(
@@ -2463,6 +3090,7 @@ async fn cancel_manual_recording(
         PwRecorderProcess,
         tokio::sync::mpsc::Receiver<PwStreamEvent>,
     )>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
 ) {
     if !active_session.as_ref().is_some_and(|s| s.manual) {
         return;
@@ -2479,6 +3107,7 @@ async fn cancel_manual_recording(
     if let Some((pw, _)) = active_pw.take() {
         pw.stop().await;
     }
+    maybe_restore_clock_rate(forced_clock_rate).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2493,7 +3122,7 @@ fn finalize_manual_session(
     emitter: Option<IpcEmitter>,
 ) {
     let captured_ms = session.captured_ms();
-    if session.pcm_samples.is_empty() || captured_ms == 0 {
+    if session.pcm.is_empty() || captured_ms == 0 {
         warn!(title = %session.meta.title, "Manual recording captured no audio");
         if let Some(ref em) = emitter {
             em.emit_error(t!("error.empty_manual_recording"));
@@ -2543,18 +3172,18 @@ mod tests {
         captured_ms: u64,
         start_offset_ms: u64,
     ) -> RecordingSession {
-        let sample_rate = 44100u32;
-        let channels = 2u16;
+        let spec = PcmSpec::new(44_100, 2, crate::audio::SampleFormat::S16);
         let mut session = RecordingSession::new(
             meta,
-            sample_rate,
-            channels,
+            spec.clone(),
+            BitExactStatus::Verified,
             start_offset_ms,
             (start_offset_ms as i64) * 1000,
             None,
         );
-        let frames = ((sample_rate as u64) * captured_ms) / 1000;
-        session.pcm_samples = vec![1000; (frames as usize) * (channels as usize)];
+        let frames = ((spec.sample_rate as u64) * captured_ms) / 1000;
+        let samples = vec![1000i16; (frames as usize) * (spec.channels as usize)];
+        session.pcm = PcmBuffer::from_i16_samples(spec.sample_rate, spec.channels, &samples);
         session
     }
 
@@ -2605,6 +3234,20 @@ mod tests {
         assert_eq!(
             InvalidationReason::SeekDetected { jump_ms: -3_452 }.localized("de"),
             "Wiedergabe ist 3,5 s zurückgesprungen, gespeichert werden nur ununterbrochene Durchläufe"
+        );
+        assert_eq!(
+            InvalidationReason::NotBitExact {
+                detail: "resampled (44100 Hz -> 48000 Hz)".to_string(),
+            }
+            .localized("en"),
+            "recording is not bit-exact: resampled (44100 Hz -> 48000 Hz)"
+        );
+        assert_eq!(
+            InvalidationReason::NotBitExact {
+                detail: "resampled (44100 Hz -> 48000 Hz)".to_string(),
+            }
+            .localized("de"),
+            "Aufnahme ist nicht bit-exakt: resampled (44100 Hz -> 48000 Hz)"
         );
     }
 
@@ -2687,8 +3330,10 @@ mod tests {
         samples.extend_from_slice(&[5000, -5000, 3000, -3000]); // 2 audible frames
         samples.extend(vec![0i16; 200]); // 100 silent stereo frames
 
-        let trimmed = trim_silence_frames(&samples, 2, 44100, -60.0, 1500);
-        assert_eq!(trimmed, &[5000, -5000, 3000, -3000]);
+        let pcm = PcmBuffer::from_i16_samples(44_100, 2, &samples);
+        let trimmed = pcm.trim_silence_frames(-60.0, 1500);
+        let expected = PcmBuffer::from_i16_samples(44_100, 2, &[5000, -5000, 3000, -3000]);
+        assert_eq!(trimmed, expected.as_bytes());
     }
 
     #[test]
@@ -2772,23 +3417,29 @@ mod tests {
     #[test]
     fn manual_session_is_immune_to_automatic_invalidations() {
         let meta = TrackMetadata::manual_fallback("System Output", 1_700_000_000);
-        let mut session = RecordingSession::new_manual(meta, false, 44_100, 2);
-        session.push_samples(&[1000, -1000, 500, -500]);
+        let spec = PcmSpec::new(44_100, 2, crate::audio::SampleFormat::S16);
+        let mut session =
+            RecordingSession::new_manual(meta, false, spec.clone(), BitExactStatus::Unverified);
+        let chunk1 = PcmBuffer::from_i16_samples(44_100, 2, &[1000, -1000, 500, -500]);
+        session.push_bytes(chunk1.as_bytes());
         assert!(session.manual);
         assert!(!session.has_mpris_metadata);
-        assert_eq!(session.pcm_samples.len(), 4);
+        assert_eq!(session.pcm.len_bytes(), 8);
 
-        // Automatic invalidation calls must be ignored for manual sessions
+        // Automatic invalidation calls (including NotBitExact) must be ignored for manual sessions
         session.invalidate(InvalidationReason::PausedMidTrack);
         session.invalidate(InvalidationReason::SeekDetected { jump_ms: 15_000 });
         session.invalidate(InvalidationReason::VolumeAttenuated);
+        session.invalidate(InvalidationReason::NotBitExact {
+            detail: "resampled".to_string(),
+        });
         session.invalidate(InvalidationReason::TooShort {
             captured_ms: 500,
             expected_ms: 180_000,
         });
         assert!(session.invalidated.is_none());
         assert!(!session.skip_buffering);
-        assert_eq!(session.pcm_samples.len(), 4);
+        assert_eq!(session.pcm.len_bytes(), 8);
 
         // Playback rate check must also ignore manual sessions
         let fast_snap = PlayerSnapshot {
@@ -2802,24 +3453,32 @@ mod tests {
         assert!(!check_session_playback_rate(&mut session, &fast_snap));
         assert!(session.invalidated.is_none());
 
-        // Still accepts new samples afterwards
-        session.push_samples(&[200, -200]);
-        assert_eq!(session.pcm_samples.len(), 6);
+        // Still accepts new bytes afterwards
+        let chunk2 = PcmBuffer::from_i16_samples(44_100, 2, &[200, -200]);
+        session.push_bytes(chunk2.as_bytes());
+        assert_eq!(session.pcm.len_bytes(), 12);
     }
 
     #[test]
     fn manual_session_adopts_mpris_metadata_except_for_input_sources() {
         let fallback = TrackMetadata::manual_fallback("Blue Yeti", 1_700_000_000);
         let mpris_meta = test_meta(180_000);
+        let spec = PcmSpec::new(44_100, 2, crate::audio::SampleFormat::S16);
 
         // Input source (microphone) must never adopt MPRIS metadata
-        let mut mic_session = RecordingSession::new_manual(fallback.clone(), false, 44_100, 2);
+        let mut mic_session = RecordingSession::new_manual(
+            fallback.clone(),
+            false,
+            spec.clone(),
+            BitExactStatus::Verified,
+        );
         adopt_mpris_metadata_for_manual(&mut mic_session, mpris_meta.clone(), true);
         assert!(!mic_session.has_mpris_metadata);
         assert_eq!(mic_session.meta.album, "Manual Recordings");
 
         // Non-input source (stream or sink) adopts arriving MPRIS metadata once
-        let mut sink_session = RecordingSession::new_manual(fallback, false, 44_100, 2);
+        let mut sink_session =
+            RecordingSession::new_manual(fallback, false, spec, BitExactStatus::Verified);
         adopt_mpris_metadata_for_manual(&mut sink_session, mpris_meta.clone(), false);
         assert!(sink_session.has_mpris_metadata);
         assert_eq!(sink_session.meta.title, "Complete Song");
@@ -2886,7 +3545,9 @@ mod tests {
         let mut save_tasks = JoinSet::new();
 
         let meta = TrackMetadata::manual_fallback("Blue Yeti", 1_700_000_000);
-        let session = RecordingSession::new_manual(meta.clone(), false, 44_100, 2);
+        let spec = PcmSpec::new(44_100, 2, crate::audio::SampleFormat::S16);
+        let session =
+            RecordingSession::new_manual(meta.clone(), false, spec, BitExactStatus::Verified);
 
         finalize_manual_session(
             session,
@@ -2910,5 +3571,294 @@ mod tests {
         drop(manual_res);
         let (reused_path, _reused_res) = PathReservation::reserve_unique(&cfg, &meta);
         assert_eq!(reused_path, base_path);
+    }
+
+    #[test]
+    fn loopback_auto_rate_never_pins_rate_or_respawns_mid_recording() {
+        let mut cfg = Config::default();
+        let node_6ch = PipeWireNode {
+            id: 1,
+            serial: 10,
+            node_name: "Player".to_string(),
+            app_name: "Player".to_string(),
+            binary_name: "player".to_string(),
+            media_name: "Music".to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            state: crate::pipewire::NodeState::Running,
+            native_rate: Some(96_000),
+            native_channels: Some(6),
+            native_format: Some("S24LE".to_string()),
+            channel_positions: vec![],
+            channel_volumes: vec![1.0; 6],
+            mute: false,
+        };
+
+        // In "auto" sample_rate mode, rate is None (follows graph clock) and channels follow node
+        assert_eq!(
+            desired_loopback_params(&cfg, Some(&node_6ch), None),
+            (None, 6)
+        );
+        // When node disappears while loopback is alive, keep existing channel count (do not revert to 2)
+        assert_eq!(
+            desired_loopback_params(&cfg, None, Some((None, 6))),
+            (None, 6)
+        );
+        // Explicit sample_rate is passed through
+        cfg.stream.sample_rate = crate::config::AutoOr::Value(96_000);
+        assert_eq!(
+            desired_loopback_params(&cfg, Some(&node_6ch), None),
+            (Some(96_000), 6)
+        );
+
+        // Alive loopback must NEVER respawn mid-recording even if desired params change
+        assert!(!should_respawn_loopback(true, None, 2, None, 6, true));
+        assert!(!should_respawn_loopback(
+            true,
+            Some(44_100),
+            2,
+            Some(96_000),
+            2,
+            true
+        ));
+        // When idle, mismatch triggers respawn cleanly; dead loopback always respawns
+        assert!(should_respawn_loopback(true, None, 2, None, 6, false));
+        assert!(should_respawn_loopback(false, None, 2, None, 2, true));
+    }
+
+    #[test]
+    fn enabling_strict_mode_when_audit_was_disabled_reaudits_before_invalidating() {
+        let node = PipeWireNode {
+            id: 1,
+            serial: 10,
+            node_name: "Player".to_string(),
+            app_name: "Player".to_string(),
+            binary_name: "player".to_string(),
+            media_name: "Music".to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            state: crate::pipewire::NodeState::Running,
+            native_rate: Some(44_100),
+            native_channels: Some(2),
+            native_format: Some("S16LE".to_string()),
+            channel_positions: vec!["FL".to_string(), "FR".to_string()],
+            channel_volumes: vec![1.0, 1.0],
+            mute: false,
+        };
+        let clock_ok = PipeWireClockInfo {
+            rate: Some(44_100),
+            allowed_rates: vec![44_100, 48_000],
+            force_rate: None,
+        };
+        let spec = PcmSpec::new(44_100, 2, crate::audio::SampleFormat::S16);
+
+        // Case 1: audit was disabled so session started with BitExactStatus::Unverified,
+        // but the audio path is actually bit-exact -> enabling strict MUST NOT invalidate it.
+        let mut cfg = Config::default();
+        cfg.stream.bit_exact.audit = false;
+        cfg.stream.bit_exact.strict = false;
+        let mut session = RecordingSession::new(
+            test_meta(180_000),
+            spec.clone(),
+            BitExactStatus::Unverified,
+            0,
+            0,
+            None,
+        );
+        let mut status = None;
+        let mut detail = None;
+        let invalidated = apply_bit_exact_strict_update(
+            &mut cfg,
+            true,
+            true,
+            Some(&node),
+            &clock_ok,
+            &mut status,
+            &mut detail,
+            Some(&mut session),
+        );
+        assert!(!invalidated);
+        assert!(session.invalidated.is_none());
+        assert_eq!(session.bit_exact, BitExactStatus::Verified);
+        assert_eq!(status, Some(BitExactStatus::Verified));
+        assert!(detail.is_none());
+
+        // Case 2: audit was disabled AND graph clock is forced to 48000 Hz -> enabling strict
+        // re-audits, discovers ClockResampled, and invalidates with the real remediation detail.
+        let clock_resampled = PipeWireClockInfo {
+            rate: Some(48_000),
+            allowed_rates: vec![48_000],
+            force_rate: Some(48_000),
+        };
+        let mut cfg2 = Config::default();
+        cfg2.stream.bit_exact.audit = false;
+        cfg2.stream.bit_exact.strict = false;
+        let mut session2 = RecordingSession::new(
+            test_meta(180_000),
+            spec,
+            BitExactStatus::Unverified,
+            0,
+            0,
+            None,
+        );
+        let mut status2 = None;
+        let mut detail2 = None;
+        let invalidated2 = apply_bit_exact_strict_update(
+            &mut cfg2,
+            true,
+            true,
+            Some(&node),
+            &clock_resampled,
+            &mut status2,
+            &mut detail2,
+            Some(&mut session2),
+        );
+        assert!(invalidated2);
+        assert_eq!(
+            session2.bit_exact,
+            BitExactStatus::ClockResampled {
+                source_rate: 44_100,
+                graph_rate: 48_000,
+            }
+        );
+        assert!(matches!(
+            session2.invalidated,
+            Some(InvalidationReason::NotBitExact { ref detail }) if detail.contains("clock.force-rate")
+        ));
+    }
+
+    #[test]
+    fn validate_completeness_enforces_strict_bit_exact_as_final_gate() {
+        let mut cfg = Config::default();
+        let mut session = make_session_with_duration(test_meta(180_000), 179_000, 0);
+        session.bit_exact = BitExactStatus::Unverified;
+
+        // Non-strict allows unverified takes
+        assert!(validate_completeness(&session, &cfg).is_ok());
+
+        // Strict rejects unverified or resampled takes even if session.invalidated was never set
+        cfg.stream.bit_exact.strict = true;
+        assert_eq!(
+            validate_completeness(&session, &cfg),
+            Err(InvalidationReason::NotBitExact {
+                detail: "unverified".to_string(),
+            })
+        );
+
+        session.bit_exact = BitExactStatus::ClockResampled {
+            source_rate: 44_100,
+            graph_rate: 48_000,
+        };
+        assert!(matches!(
+            validate_completeness(&session, &cfg),
+            Err(InvalidationReason::NotBitExact { ref detail }) if detail.contains("44100 Hz -> 48000 Hz")
+        ));
+
+        session.bit_exact = BitExactStatus::Verified;
+        assert!(validate_completeness(&session, &cfg).is_ok());
+    }
+
+    #[test]
+    fn strict_unverified_defers_only_for_non_running_empty_nodes_and_positions_ignore_capture_eq() {
+        let mut node = PipeWireNode {
+            id: 1,
+            serial: 10,
+            node_name: "Player".to_string(),
+            app_name: "Player".to_string(),
+            binary_name: "player".to_string(),
+            media_name: "Music".to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            state: NodeState::Suspended,
+            native_rate: Some(48_000),
+            native_channels: Some(6),
+            native_format: None,
+            channel_positions: vec![],
+            channel_volumes: vec![1.0; 6],
+            mute: false,
+        };
+
+        assert!(should_defer_strict_unverified(
+            &node,
+            &BitExactStatus::Unverified,
+            true
+        ));
+        // Concrete mismatch is never deferred even while suspended
+        assert!(!should_defer_strict_unverified(
+            &node,
+            &BitExactStatus::ClockResampled {
+                source_rate: 44_100,
+                graph_rate: 48_000,
+            },
+            true
+        ));
+        // Once PCM has arrived or node is Running, Unverified is enforced immediately
+        assert!(!should_defer_strict_unverified(
+            &node,
+            &BitExactStatus::Unverified,
+            false
+        ));
+        node.state = NodeState::Running;
+        assert!(!should_defer_strict_unverified(
+            &node,
+            &BitExactStatus::Unverified,
+            true
+        ));
+
+        // Channel positions changing alone must not trigger PCM reset or pw-record respawn
+        let spec_no_pos = PcmSpec {
+            sample_rate: 48_000,
+            channels: 6,
+            format: crate::audio::SampleFormat::S24,
+            channel_positions: vec![],
+        };
+        let spec_with_pos = PcmSpec {
+            sample_rate: 48_000,
+            channels: 6,
+            format: crate::audio::SampleFormat::S24,
+            channel_positions: vec![
+                "FL".to_string(),
+                "FR".to_string(),
+                "FC".to_string(),
+                "LFE".to_string(),
+                "RL".to_string(),
+                "RR".to_string(),
+            ],
+        };
+        assert_ne!(spec_no_pos, spec_with_pos);
+        assert!(spec_no_pos.same_capture_format(&spec_with_pos));
+        let spec_diff_rate = PcmSpec {
+            sample_rate: 96_000,
+            ..spec_with_pos
+        };
+        assert!(!spec_no_pos.same_capture_format(&spec_diff_rate));
+    }
+
+    #[tokio::test]
+    async fn restore_clock_rate_retries_after_failure_and_restores_previous_value() {
+        let mut forced = Some(ForcedClockRate {
+            applied: 96_000,
+            previous: 48_000,
+        });
+
+        // Transient error must keep forced_clock_rate set so later ticks/shutdown retry
+        restore_clock_rate_with(&mut forced, |_rate| async {
+            anyhow::bail!("pipewire busy");
+        })
+        .await;
+        assert_eq!(
+            forced,
+            Some(ForcedClockRate {
+                applied: 96_000,
+                previous: 48_000,
+            })
+        );
+
+        // Retry succeeds and restores the prior 48000 Hz value (not hardcoded 0)
+        let mut restored_to = None;
+        restore_clock_rate_with(&mut forced, |rate| {
+            restored_to = Some(rate);
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(restored_to, Some(48_000));
+        assert_eq!(forced, None);
     }
 }

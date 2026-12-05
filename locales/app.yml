@@ -33,6 +33,9 @@ reason:
   missing_metadata:
     en: player reported no title or track length
     de: Player hat keinen Titel oder keine Titellänge gemeldet
+  not_bit_exact:
+    en: "recording is not bit-exact: %{detail}"
+    de: "Aufnahme ist nicht bit-exakt: %{detail}"
 error:
   save_index:
     en: "could not save the recordings index: %{err}"

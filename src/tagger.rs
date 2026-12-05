@@ -7,8 +7,9 @@ use anyhow::{Context, Result};
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::process::Command;
 use tokio::sync::Mutex;
-use tracing::warn;
+use tracing::{debug, warn};
 
+use crate::audio::{PcmSpec, SampleFormat, convert_f32le_to_s24le};
 use crate::config::{Config, OutputFormat};
 use crate::enrichment::EnrichedMetadata;
 use crate::mpris::TrackMetadata;
@@ -516,7 +517,8 @@ fn build_vorbis_picture_block_b64(cover_bytes: &[u8], ext: &str) -> String {
 }
 
 pub async fn encode_and_tag_audio(
-    pcm_samples: &[i16],
+    pcm_bytes: &[u8],
+    spec: &PcmSpec,
     meta: &TrackMetadata,
     config: &Config,
     output_path: &Path,
@@ -546,7 +548,8 @@ pub async fn encode_and_tag_audio(
     let res = match config.audio.format {
         OutputFormat::Flac => {
             write_temp_flac_and_tags(
-                pcm_samples,
+                pcm_bytes,
+                spec,
                 meta,
                 config,
                 &tmp_output,
@@ -557,11 +560,12 @@ pub async fn encode_and_tag_audio(
             .await
         }
         OutputFormat::Wav => {
-            write_temp_wav_and_tags(pcm_samples, meta, config, &tmp_output, enriched).await
+            write_temp_wav_and_tags(pcm_bytes, spec, meta, &tmp_output, enriched).await
         }
         OutputFormat::Mp3 | OutputFormat::Opus | OutputFormat::Ogg | OutputFormat::M4a => {
             write_temp_ffmpeg_and_tags(
-                pcm_samples,
+                pcm_bytes,
+                spec,
                 meta,
                 config,
                 &tmp_output,
@@ -592,20 +596,185 @@ pub async fn encode_and_tag_audio(
     Ok(())
 }
 
-async fn write_pcm_le_chunks<W: AsyncWrite + Unpin>(
+async fn write_raw_pcm_chunks<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    pcm_samples: &[i16],
+    pcm_bytes: &[u8],
 ) -> std::io::Result<()> {
-    const CHUNK_SAMPLES: usize = 16 * 1024; // 32 KiB
-    let mut buf = Vec::with_capacity(CHUNK_SAMPLES * 2);
-    for chunk in pcm_samples.chunks(CHUNK_SAMPLES) {
-        buf.clear();
-        for &sample in chunk {
-            buf.extend_from_slice(&sample.to_le_bytes());
-        }
-        writer.write_all(&buf).await?;
+    const CHUNK_BYTES: usize = 64 * 1024;
+    for chunk in pcm_bytes.chunks(CHUNK_BYTES) {
+        writer.write_all(chunk).await?;
     }
     Ok(())
+}
+
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+fn wav_channel_mask(spec: &PcmSpec) -> u32 {
+    if !spec.channel_positions.is_empty() {
+        let mut mask = 0u32;
+        let mut all_known = true;
+        for pos in &spec.channel_positions {
+            let bit = match pos.trim().to_ascii_uppercase().as_str() {
+                "FL" => 0x0000_0001,
+                "FR" => 0x0000_0002,
+                "FC" | "MONO" => 0x0000_0004,
+                "LFE" => 0x0000_0008,
+                "RL" | "BL" => 0x0000_0010,
+                "RR" | "BR" => 0x0000_0020,
+                "FLC" => 0x0000_0040,
+                "FRC" => 0x0000_0080,
+                "RC" | "BC" => 0x0000_0100,
+                "SL" => 0x0000_0200,
+                "SR" => 0x0000_0400,
+                "TC" => 0x0000_0800,
+                "TFL" => 0x0000_1000,
+                "TFC" => 0x0000_2000,
+                "TFR" => 0x0000_4000,
+                "TRL" | "TBL" => 0x0000_8000,
+                "TRC" | "TBC" => 0x0001_0000,
+                "TRR" | "TBR" => 0x0002_0000,
+                _ => {
+                    all_known = false;
+                    0
+                }
+            };
+            mask |= bit;
+        }
+        if all_known && mask != 0 {
+            return mask;
+        }
+    }
+
+    match spec.channels {
+        1 => 0x0000_0004, // FC / MONO
+        2 => 0x0000_0003, // FL | FR
+        4 => 0x0000_0033, // FL | FR | BL | BR
+        6 => 0x0000_003F, // 5.1
+        8 => 0x0000_063F, // 7.1
+        _ => 0,
+    }
+}
+
+fn build_wav_header(spec: &PcmSpec, data_bytes_len: u64, list_chunk_len: u64) -> Vec<u8> {
+    let channels = spec.channels.max(1);
+    let sample_rate = spec.sample_rate.max(1);
+    let bits_per_sample = spec.format.bit_depth();
+    let bytes_per_sample = spec.format.bytes_per_sample() as u16;
+    let block_align = channels.saturating_mul(bytes_per_sample);
+    let byte_rate = sample_rate.saturating_mul(block_align as u32);
+
+    // Emit WAVEFORMATEXTENSIBLE (0xFFFE) when channels > 2 or integer PCM bps > 16.
+    // 1-2 channel F32 uses WAVE_FORMAT_IEEE_FLOAT (0x0003) with cbSize=0 (18-byte fmt body);
+    // 1-2 channel S16 uses standard PCM (0x0001) with 16-byte fmt body.
+    let use_extensible = channels > 2 || (bits_per_sample > 16 && !spec.format.is_float());
+    let format_tag: u16 = if use_extensible {
+        0xFFFE
+    } else if spec.format.is_float() {
+        3 // WAVE_FORMAT_IEEE_FLOAT
+    } else {
+        1 // WAVE_FORMAT_PCM
+    };
+    let fmt_body_len: u32 = if use_extensible {
+        40
+    } else if format_tag == 3 {
+        18 // Microsoft spec: non-PCM fmt chunks include cbSize = 0
+    } else {
+        16
+    };
+    let fmt_total_len: u64 = 8 + (fmt_body_len as u64);
+    // Microsoft spec: non-PCM formats (tag 3 and 0xFFFE) include a `fact` chunk with total sample frames
+    let include_fact = format_tag != 1;
+    let fact_total_len: u64 = if include_fact { 12 } else { 0 };
+    let data_padded_len = data_bytes_len + (data_bytes_len % 2);
+    let sample_count = data_bytes_len / (block_align.max(1) as u64);
+
+    let standard_riff_size = 4u64
+        .saturating_add(fmt_total_len)
+        .saturating_add(fact_total_len)
+        .saturating_add(8)
+        .saturating_add(data_padded_len)
+        .saturating_add(list_chunk_len);
+
+    let use_rf64 = data_bytes_len > u32::MAX as u64 || standard_riff_size > u32::MAX as u64;
+
+    let mut header = Vec::with_capacity(if use_rf64 { 140 } else { 92 });
+    if use_rf64 {
+        let ds64_chunk_total: u64 = 8 + 28;
+        let rf64_riff_size = 4u64
+            .saturating_add(ds64_chunk_total)
+            .saturating_add(fmt_total_len)
+            .saturating_add(fact_total_len)
+            .saturating_add(8)
+            .saturating_add(data_padded_len)
+            .saturating_add(list_chunk_len);
+
+        header.extend_from_slice(b"RF64");
+        header.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        header.extend_from_slice(b"WAVE");
+
+        // ds64 chunk (EBU Tech 3306)
+        header.extend_from_slice(b"ds64");
+        header.extend_from_slice(&28u32.to_le_bytes());
+        header.extend_from_slice(&rf64_riff_size.to_le_bytes());
+        header.extend_from_slice(&data_bytes_len.to_le_bytes());
+        header.extend_from_slice(&sample_count.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes()); // tableLength = 0
+    } else {
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&(standard_riff_size as u32).to_le_bytes());
+        header.extend_from_slice(b"WAVE");
+    }
+
+    // fmt chunk
+    header.extend_from_slice(b"fmt ");
+    header.extend_from_slice(&fmt_body_len.to_le_bytes());
+    header.extend_from_slice(&format_tag.to_le_bytes());
+    header.extend_from_slice(&channels.to_le_bytes());
+    header.extend_from_slice(&sample_rate.to_le_bytes());
+    header.extend_from_slice(&byte_rate.to_le_bytes());
+    header.extend_from_slice(&block_align.to_le_bytes());
+    header.extend_from_slice(&bits_per_sample.to_le_bytes());
+
+    if use_extensible {
+        header.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+        header.extend_from_slice(&bits_per_sample.to_le_bytes()); // wValidBitsPerSample
+        header.extend_from_slice(&wav_channel_mask(spec).to_le_bytes()); // dwChannelMask
+        let subformat = if spec.format.is_float() {
+            &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+        } else {
+            &KSDATAFORMAT_SUBTYPE_PCM
+        };
+        header.extend_from_slice(subformat);
+    } else if format_tag == 3 {
+        header.extend_from_slice(&0u16.to_le_bytes()); // cbSize = 0
+    }
+
+    if include_fact {
+        header.extend_from_slice(b"fact");
+        header.extend_from_slice(&4u32.to_le_bytes());
+        let fact_samples = if use_rf64 {
+            0xFFFF_FFFFu32
+        } else {
+            u32::try_from(sample_count).unwrap_or(0xFFFF_FFFF)
+        };
+        header.extend_from_slice(&fact_samples.to_le_bytes());
+    }
+
+    // data chunk header
+    header.extend_from_slice(b"data");
+    if use_rf64 {
+        header.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    } else {
+        header.extend_from_slice(&(data_bytes_len as u32).to_le_bytes());
+    }
+
+    header
 }
 
 fn push_riff_info_chunk(info: &mut Vec<u8>, tag: &[u8; 4], value: &str) {
@@ -624,19 +793,13 @@ fn push_riff_info_chunk(info: &mut Vec<u8>, tag: &[u8; 4], value: &str) {
 }
 
 async fn write_temp_wav_and_tags(
-    pcm_samples: &[i16],
+    pcm_bytes: &[u8],
+    spec: &PcmSpec,
     meta: &TrackMetadata,
-    config: &Config,
     tmp_wav: &Path,
     enriched: Option<&EnrichedMetadata>,
 ) -> Result<()> {
-    let channels = config.stream.channels.max(1);
-    let sample_rate = config.stream.sample_rate.max(1);
-    let bits_per_sample: u16 = 16;
-    let byte_rate = sample_rate * (channels as u32) * (bits_per_sample as u32 / 8);
-    let block_align = channels * (bits_per_sample / 8);
-    let data_bytes_len =
-        u32::try_from(pcm_samples.len() * 2).context("WAV PCM payload exceeds 4 GiB RIFF limit")?;
+    let data_bytes_len = pcm_bytes.len() as u64;
 
     let resolved = ResolvedTags::from_metadata(meta, enriched);
     let mut info_items = Vec::new();
@@ -660,35 +823,12 @@ async fn write_temp_wav_and_tags(
     }
 
     let list_chunk_len = if info_items.is_empty() {
-        0u32
+        0u64
     } else {
-        8 + 4 + (info_items.len() as u32)
+        8 + 4 + (info_items.len() as u64)
     };
-    let riff_size = 4u32
-        .checked_add(24)
-        .and_then(|n| n.checked_add(8))
-        .and_then(|n| n.checked_add(data_bytes_len))
-        .and_then(|n| n.checked_add(list_chunk_len))
-        .context("WAV file exceeds 4 GiB RIFF limit")?;
 
-    let mut header = Vec::with_capacity(44);
-    header.extend_from_slice(b"RIFF");
-    header.extend_from_slice(&riff_size.to_le_bytes());
-    header.extend_from_slice(b"WAVE");
-
-    // fmt chunk
-    header.extend_from_slice(b"fmt ");
-    header.extend_from_slice(&16u32.to_le_bytes());
-    header.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    header.extend_from_slice(&channels.to_le_bytes());
-    header.extend_from_slice(&sample_rate.to_le_bytes());
-    header.extend_from_slice(&byte_rate.to_le_bytes());
-    header.extend_from_slice(&block_align.to_le_bytes());
-    header.extend_from_slice(&bits_per_sample.to_le_bytes());
-
-    // data chunk header
-    header.extend_from_slice(b"data");
-    header.extend_from_slice(&data_bytes_len.to_le_bytes());
+    let header = build_wav_header(spec, data_bytes_len, list_chunk_len);
 
     let file = tokio::fs::File::create(tmp_wav)
         .await
@@ -698,9 +838,17 @@ async fn write_temp_wav_and_tags(
         .write_all(&header)
         .await
         .with_context(|| format!("failed writing WAV header {}", tmp_wav.display()))?;
-    write_pcm_le_chunks(&mut writer, pcm_samples)
+    write_raw_pcm_chunks(&mut writer, pcm_bytes)
         .await
         .with_context(|| format!("failed writing WAV PCM samples {}", tmp_wav.display()))?;
+
+    // RIFF word alignment pad byte if data payload is odd-length
+    if pcm_bytes.len() % 2 == 1 {
+        writer
+            .write_all(&[0u8])
+            .await
+            .with_context(|| format!("failed writing WAV pad byte {}", tmp_wav.display()))?;
+    }
 
     // Optional LIST/INFO metadata chunk
     if !info_items.is_empty() {
@@ -810,6 +958,7 @@ fn build_ffmetadata_content(
 }
 
 fn build_ffmpeg_args(
+    spec: &PcmSpec,
     meta: &TrackMetadata,
     enriched: Option<&EnrichedMetadata>,
     config: &Config,
@@ -818,8 +967,8 @@ fn build_ffmpeg_args(
     meta_path: Option<&Path>,
 ) -> Vec<String> {
     let format = config.audio.format;
-    let rate = config.stream.sample_rate.to_string();
-    let channels = config.stream.channels.to_string();
+    let rate = spec.sample_rate.max(1).to_string();
+    let channels = spec.channels.max(1).to_string();
     let bitrate = format!("{}k", format.clamp_bitrate(config.audio.bitrate_kbps));
 
     let mut args = vec![
@@ -827,7 +976,7 @@ fn build_ffmpeg_args(
         "-v".to_string(),
         "error".to_string(),
         "-f".to_string(),
-        "s16le".to_string(),
+        spec.format.ffmpeg_format().to_string(),
         "-ar".to_string(),
         rate,
         "-ac".to_string(),
@@ -928,7 +1077,8 @@ fn build_ffmpeg_args(
 
 #[allow(clippy::too_many_arguments)]
 async fn write_temp_ffmpeg_and_tags(
-    pcm_samples: &[i16],
+    pcm_bytes: &[u8],
+    spec: &PcmSpec,
     meta: &TrackMetadata,
     config: &Config,
     tmp_output: &Path,
@@ -962,6 +1112,7 @@ async fn write_temp_ffmpeg_and_tags(
     }
 
     let args = build_ffmpeg_args(
+        spec,
         meta,
         enriched,
         config,
@@ -994,7 +1145,7 @@ async fn write_temp_ffmpeg_and_tags(
 
     let mut stdin = child.stdin.take().context("ffmpeg missing stdin pipe")?;
     let write_stdin = async {
-        write_pcm_le_chunks(&mut stdin, pcm_samples)
+        write_raw_pcm_chunks(&mut stdin, pcm_bytes)
             .await
             .context("failed writing PCM samples to ffmpeg stdin")?;
         stdin.shutdown().await?;
@@ -1024,8 +1175,45 @@ async fn write_temp_ffmpeg_and_tags(
     Ok(())
 }
 
+fn build_flac_args(spec: &PcmSpec, config: &Config, tmp_flac: &Path) -> Result<(Vec<String>, u16)> {
+    let bps = spec
+        .format
+        .flac_bps()
+        .context("FLAC encoding does not support IEEE float PCM (use S16, S24, or S32)")?;
+    let compression = config.audio.flac_compression_level.min(8);
+    let channels = spec.channels.max(1);
+    let sample_rate = spec.sample_rate.max(1);
+
+    let mut args = vec![
+        "--silent".to_string(),
+        "--force".to_string(),
+        format!("-{compression}"),
+    ];
+    if config.stream.bit_exact.verify_flac {
+        args.push("--verify".to_string());
+    }
+    args.extend([
+        "--endian=little".to_string(),
+        "--sign=signed".to_string(),
+        "--channels".to_string(),
+        channels.to_string(),
+        format!("--bps={bps}"),
+        "--sample-rate".to_string(),
+        sample_rate.to_string(),
+    ]);
+    if channels > 2 {
+        args.push("--channel-map=none".to_string());
+    }
+    args.push("-o".to_string());
+    args.push(tmp_flac.to_string_lossy().to_string());
+    args.push("-".to_string());
+    Ok((args, bps))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn write_temp_flac_and_tags(
-    pcm_samples: &[i16],
+    pcm_bytes: &[u8],
+    spec: &PcmSpec,
     meta: &TrackMetadata,
     config: &Config,
     tmp_flac: &Path,
@@ -1033,41 +1221,49 @@ async fn write_temp_flac_and_tags(
     cover_bytes: Option<&[u8]>,
     enriched: Option<&EnrichedMetadata>,
 ) -> Result<()> {
-    let compression = config.audio.flac_compression_level.min(8);
-    let compression_flag = format!("-{compression}");
-    let channels_arg = config.stream.channels.to_string();
-    let rate_arg = config.stream.sample_rate.to_string();
+    // If output format was switched to FLAC mid-recording while buffering IEEE float PCM,
+    // convert F32 -> packed 24-bit signed LE (preserving full 24-bit float mantissa precision).
+    let converted_s24;
+    let (effective_bytes, effective_spec);
+    if spec.format == SampleFormat::F32 {
+        warn!(
+            rate = spec.sample_rate,
+            channels = spec.channels,
+            "Converting in-flight F32 PCM buffer to 24-bit signed LE for FLAC encoding"
+        );
+        converted_s24 = convert_f32le_to_s24le(pcm_bytes);
+        effective_bytes = converted_s24.as_slice();
+        effective_spec = PcmSpec {
+            format: SampleFormat::S24,
+            ..spec.clone()
+        };
+    } else {
+        effective_bytes = pcm_bytes;
+        effective_spec = spec.clone();
+    }
+
+    let (flac_args, bps) = build_flac_args(&effective_spec, config, tmp_flac)?;
 
     let mut child = Command::new("flac")
-        .args([
-            "--silent",
-            "--force",
-            &compression_flag,
-            "--endian=little",
-            "--sign=signed",
-            "--channels",
-            &channels_arg,
-            "--bps=16",
-            "--sample-rate",
-            &rate_arg,
-            "-o",
-        ])
-        .arg(tmp_flac)
-        .arg("-")
+        .args(&flac_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .context("failed to spawn flac encoder")?;
 
     let mut stdin = child.stdin.take().context("flac missing stdin pipe")?;
-    write_pcm_le_chunks(&mut stdin, pcm_samples)
-        .await
-        .context("failed writing PCM samples to flac stdin")?;
-    stdin.shutdown().await?;
-    drop(stdin);
-
-    let flac_out = child.wait_with_output().await?;
+    let write_stdin = async {
+        write_raw_pcm_chunks(&mut stdin, effective_bytes)
+            .await
+            .context("failed writing PCM samples to flac stdin")?;
+        stdin.shutdown().await?;
+        drop(stdin);
+        Ok::<(), anyhow::Error>(())
+    };
+    let (write_res, flac_out) = tokio::join!(write_stdin, child.wait_with_output());
+    let flac_out = flac_out.context("failed waiting for flac encoder")?;
     if !flac_out.status.success() {
         let stderr = String::from_utf8_lossy(&flac_out.stderr);
         anyhow::bail!(
@@ -1076,6 +1272,7 @@ async fn write_temp_flac_and_tags(
             stderr.trim()
         );
     }
+    write_res?;
 
     fn push_opt(tag_args: &mut Vec<String>, key: &str, val: Option<String>) {
         if let Some(v) = val {
@@ -1169,22 +1366,30 @@ async fn write_temp_flac_and_tags(
     }
 
     if config.audio.add_replay_gain {
-        let rg_out = Command::new("metaflac")
-            .arg("--add-replay-gain")
-            .arg("--")
-            .arg(tmp_flac)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .context("failed to execute metaflac --add-replay-gain")?;
-        if !rg_out.status.success() {
-            let stderr = String::from_utf8_lossy(&rg_out.stderr);
-            warn!(
-                status = %rg_out.status,
-                stderr = %stderr.trim(),
-                "metaflac --add-replay-gain failed; continuing without ReplayGain tags"
+        if spec.channels > 2 || bps > 24 {
+            debug!(
+                channels = spec.channels,
+                bps,
+                "Skipping metaflac --add-replay-gain for unsupported layout (channels > 2 or > 24-bit)"
             );
+        } else {
+            let rg_out = Command::new("metaflac")
+                .arg("--add-replay-gain")
+                .arg("--")
+                .arg(tmp_flac)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .await
+                .context("failed to execute metaflac --add-replay-gain")?;
+            if !rg_out.status.success() {
+                let stderr = String::from_utf8_lossy(&rg_out.stderr);
+                warn!(
+                    status = %rg_out.status,
+                    stderr = %stderr.trim(),
+                    "metaflac --add-replay-gain failed; continuing without ReplayGain tags"
+                );
+            }
         }
     }
 
@@ -1281,9 +1486,9 @@ pub fn parse_metaflac_list_output(output: &str) -> ExistingFlacInfo {
     info
 }
 
-/// Scans FLAC metadata block headers directly to return `(block_index, picture_data_bytes)`
-/// for every `PICTURE` block without dumping multi-megabyte image payloads through `metaflac --list`.
-fn scan_flac_picture_blocks(path: &Path) -> Result<Vec<(usize, usize)>> {
+/// Open a FLAC file, skip any prepended ID3v2 tag, and verify the `fLaC` marker.
+/// Returns `Ok(Some(file))` positioned at the first metadata block, or `Ok(None)` if not a FLAC stream.
+fn open_flac_at_blocks(path: &Path) -> Result<Option<std::fs::File>> {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut file = std::fs::File::open(path)
@@ -1310,8 +1515,19 @@ fn scan_flac_picture_blocks(path: &Path) -> Result<Vec<(usize, usize)>> {
     }
 
     if &magic != b"fLaC" {
-        return Ok(Vec::new());
+        return Ok(None);
     }
+    Ok(Some(file))
+}
+
+/// Scans FLAC metadata block headers directly to return `(block_index, picture_data_bytes)`
+/// for every `PICTURE` block without dumping multi-megabyte image payloads through `metaflac --list`.
+fn scan_flac_picture_blocks(path: &Path) -> Result<Vec<(usize, usize)>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Some(mut file) = open_flac_at_blocks(path)? else {
+        return Ok(Vec::new());
+    };
 
     let mut pictures = Vec::new();
     let mut block_idx = 0usize;
@@ -1392,6 +1608,28 @@ pub async fn read_flac_info(path: &Path) -> Result<ExistingFlacInfo> {
     let pictures = scan_flac_picture_blocks(path)?;
     info.picture_bytes = pictures.into_iter().map(|(_, len)| len).max();
     Ok(info)
+}
+
+/// Read `(channels, bits_per_sample)` directly from a FLAC file's STREAMINFO block (RFC 9639).
+fn read_flac_stream_channels_bps(path: &Path) -> Option<(u16, u16)> {
+    use std::io::Read;
+
+    let mut file = open_flac_at_blocks(path).ok().flatten()?;
+
+    let mut hdr = [0u8; 4];
+    file.read_exact(&mut hdr).ok()?;
+    let block_type = hdr[0] & 0x7F;
+    let block_len = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+    if block_type != 0 || block_len < 18 {
+        return None;
+    }
+
+    let mut streaminfo = [0u8; 18];
+    file.read_exact(&mut streaminfo).ok()?;
+    let packed = u64::from_be_bytes(streaminfo[10..18].try_into().ok()?);
+    let channels = (((packed >> 41) & 0x7) as u16) + 1;
+    let bps = (((packed >> 36) & 0x1F) as u16) + 1;
+    Some((channels, bps))
 }
 
 pub async fn retag_flac_in_place(
@@ -1511,23 +1749,32 @@ pub async fn retag_flac_in_place(
     }
 
     if add_replay_gain {
-        let rg_out = Command::new("metaflac")
-            .arg("--add-replay-gain")
-            .arg("--")
-            .arg(path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .context("failed to execute metaflac --add-replay-gain")?;
-        if !rg_out.status.success() {
-            let stderr = String::from_utf8_lossy(&rg_out.stderr);
-            anyhow::bail!(
-                "metaflac --add-replay-gain failed for {} ({}): {}",
-                path.display(),
-                rg_out.status,
-                stderr.trim()
+        let unsupported_rg =
+            read_flac_stream_channels_bps(path).is_some_and(|(ch, bps)| ch > 2 || bps > 24);
+        if unsupported_rg {
+            debug!(
+                path = %path.display(),
+                "Skipping metaflac --add-replay-gain in place for unsupported layout (channels > 2 or > 24-bit)"
             );
+        } else {
+            let rg_out = Command::new("metaflac")
+                .arg("--add-replay-gain")
+                .arg("--")
+                .arg(path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .await
+                .context("failed to execute metaflac --add-replay-gain")?;
+            if !rg_out.status.success() {
+                let stderr = String::from_utf8_lossy(&rg_out.stderr);
+                anyhow::bail!(
+                    "metaflac --add-replay-gain failed for {} ({}): {}",
+                    path.display(),
+                    rg_out.status,
+                    stderr.trim()
+                );
+            }
         }
     }
 
@@ -1537,6 +1784,7 @@ pub async fn retag_flac_in_place(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::{PcmBuffer, SampleFormat};
 
     // Minimal valid 1x1 red PNG and its base64 encoding
     const TINY_PNG: &[u8] = &[
@@ -1612,8 +1860,11 @@ mod tests {
             ..Default::default()
         };
 
+        let pcm = PcmBuffer::from_i16_samples(44_100, 2, &samples);
+
         encode_and_tag_audio(
-            &samples,
+            pcm.as_bytes(),
+            &pcm.spec,
             &meta,
             &cfg,
             &output,
@@ -1668,7 +1919,8 @@ mod tests {
             ..Default::default()
         };
         encode_and_tag_audio(
-            &samples,
+            pcm.as_bytes(),
+            &pcm.spec,
             &sparse_meta,
             &cfg,
             &fallback_output,
@@ -1696,6 +1948,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("Artist/Album/01 - Song.wav");
         let samples = vec![1000i16, -1000i16, 2000i16, -2000i16];
+        let pcm = PcmBuffer::from_i16_samples(44_100, 2, &samples);
 
         let mut cfg = Config::default();
         cfg.audio.format = OutputFormat::Wav;
@@ -1713,7 +1966,7 @@ mod tests {
             ..Default::default()
         };
 
-        encode_and_tag_audio(&samples, &meta, &cfg, &output, None, None)
+        encode_and_tag_audio(pcm.as_bytes(), &pcm.spec, &meta, &cfg, &output, None, None)
             .await
             .unwrap();
         let bytes = std::fs::read(&output).unwrap();
@@ -1742,7 +1995,8 @@ mod tests {
             ..Default::default()
         };
         encode_and_tag_audio(
-            &samples,
+            pcm.as_bytes(),
+            &pcm.spec,
             &sparse_meta,
             &cfg,
             &enriched_out,
@@ -1837,7 +2091,9 @@ mod tests {
         cfg.audio.format = OutputFormat::Mp3;
         cfg.audio.bitrate_kbps = 256;
 
+        let spec_s16 = PcmSpec::new(44_100, 2, SampleFormat::S16);
         let mp3_args = build_ffmpeg_args(
+            &spec_s16,
             &meta,
             None,
             &cfg,
@@ -1845,6 +2101,7 @@ mod tests {
             Some(Path::new("/tmp/cover.png")),
             None,
         );
+        assert!(mp3_args.windows(2).any(|w| w == ["-f", "s16le"]));
         assert!(mp3_args.contains(&"libmp3lame".to_string()));
         assert!(mp3_args.contains(&"256k".to_string()));
         assert!(mp3_args.contains(&"attached_pic".to_string()));
@@ -1852,7 +2109,9 @@ mod tests {
 
         cfg.audio.format = OutputFormat::Opus;
         cfg.audio.bitrate_kbps = 1024;
+        let spec_s24 = PcmSpec::new(96_000, 2, SampleFormat::S24);
         let opus_args = build_ffmpeg_args(
+            &spec_s24,
             &meta,
             None,
             &cfg,
@@ -1860,6 +2119,8 @@ mod tests {
             None,
             Some(Path::new("/tmp/meta.txt")),
         );
+        assert!(opus_args.windows(2).any(|w| w == ["-f", "s24le"]));
+        assert!(opus_args.windows(2).any(|w| w == ["-ar", "96000"]));
         assert!(opus_args.contains(&"libopus".to_string()));
         assert!(opus_args.contains(&"510k".to_string()));
         assert!(opus_args.contains(&"ffmetadata".to_string()));
@@ -1871,7 +2132,9 @@ mod tests {
 
         cfg.audio.format = OutputFormat::Ogg;
         cfg.audio.bitrate_kbps = 32;
+        let spec_f32 = PcmSpec::new(48_000, 6, SampleFormat::F32);
         let ogg_args = build_ffmpeg_args(
+            &spec_f32,
             &meta,
             None,
             &cfg,
@@ -1879,6 +2142,8 @@ mod tests {
             None,
             Some(Path::new("/tmp/meta.txt")),
         );
+        assert!(ogg_args.windows(2).any(|w| w == ["-f", "f32le"]));
+        assert!(ogg_args.windows(2).any(|w| w == ["-ac", "6"]));
         assert!(ogg_args.contains(&"libvorbis".to_string()));
         assert!(ogg_args.contains(&"48k".to_string()));
     }
@@ -1918,6 +2183,8 @@ mod tests {
         let mut large_png = TINY_PNG.to_vec();
         large_png.resize(140_000, 0);
 
+        let pcm = PcmBuffer::from_i16_samples(44_100, 2, &samples);
+
         for fmt in [
             OutputFormat::Mp3,
             OutputFormat::Opus,
@@ -1933,9 +2200,17 @@ mod tests {
             } else {
                 TINY_PNG
             };
-            encode_and_tag_audio(&samples, &meta, &cfg, &out, Some(cover), None)
-                .await
-                .unwrap();
+            encode_and_tag_audio(
+                pcm.as_bytes(),
+                &pcm.spec,
+                &meta,
+                &cfg,
+                &out,
+                Some(cover),
+                None,
+            )
+            .await
+            .unwrap();
             let file_meta = std::fs::metadata(&out).unwrap();
             assert!(file_meta.len() > 200, "encoded {} too small", fmt.as_str());
 
@@ -2009,6 +2284,411 @@ mod tests {
         {
             let converted = convert_webp_to_png(TINY_WEBP).await.unwrap();
             assert_eq!(detect_image_extension(&converted), Some("png"));
+        }
+    }
+
+    #[tokio::test]
+    async fn flac_verify_and_decode_bit_for_bit_identity_16bit_and_24bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        assert!(cfg.stream.bit_exact.verify_flac);
+
+        let meta = TrackMetadata {
+            track_id: "/track/bitexact".to_string(),
+            title: "Bit Exact Test".to_string(),
+            artists: vec!["Lossless Artist".to_string()],
+            album: "Reference".to_string(),
+            length_us: 100_000,
+            ..Default::default()
+        };
+
+        // 16-bit / 44.1 kHz stereo
+        let spec16 = PcmSpec::new(44_100, 2, SampleFormat::S16);
+        let mut raw16 = Vec::with_capacity(4410 * 4);
+        for i in 0..4410i32 {
+            let l = ((i * 73) % 30000 - 15000) as i16;
+            let r = (-(i * 97) % 30000 + 15000) as i16;
+            raw16.extend_from_slice(&l.to_le_bytes());
+            raw16.extend_from_slice(&r.to_le_bytes());
+        }
+        let out16 = dir.path().join("test_16bit.flac");
+        encode_and_tag_audio(&raw16, &spec16, &meta, &cfg, &out16, None, None)
+            .await
+            .unwrap();
+
+        let dec16 = std::process::Command::new("flac")
+            .args([
+                "--silent",
+                "-d",
+                "--force-raw-format",
+                "--endian=little",
+                "--sign=signed",
+                "-c",
+            ])
+            .arg(&out16)
+            .output()
+            .unwrap();
+        assert!(dec16.status.success());
+        assert_eq!(
+            dec16.stdout, raw16,
+            "16-bit FLAC decoded PCM must match input byte-for-byte"
+        );
+
+        // 24-bit / 96 kHz stereo
+        let spec24 = PcmSpec::new(96_000, 2, SampleFormat::S24);
+        let mut raw24 = Vec::with_capacity(9600 * 6);
+        for i in 0..9600i32 {
+            let l = ((i * 19_123) % 8_000_000) - 4_000_000;
+            let r = -(((i * 27_451) % 8_000_000) - 4_000_000);
+            let lb = l.to_le_bytes();
+            let rb = r.to_le_bytes();
+            raw24.extend_from_slice(&lb[..3]);
+            raw24.extend_from_slice(&rb[..3]);
+        }
+        let out24 = dir.path().join("test_24bit.flac");
+        encode_and_tag_audio(&raw24, &spec24, &meta, &cfg, &out24, None, None)
+            .await
+            .unwrap();
+
+        let inspect24 = std::process::Command::new("metaflac")
+            .args(["--show-sample-rate", "--show-bps", "--show-channels"])
+            .arg(&out24)
+            .output()
+            .unwrap();
+        assert!(inspect24.status.success());
+        let info24 = String::from_utf8_lossy(&inspect24.stdout);
+        let lines24: Vec<&str> = info24.lines().collect();
+        assert_eq!(lines24, vec!["96000", "24", "2"]);
+
+        let dec24 = std::process::Command::new("flac")
+            .args([
+                "--silent",
+                "-d",
+                "--force-raw-format",
+                "--endian=little",
+                "--sign=signed",
+                "-c",
+            ])
+            .arg(&out24)
+            .output()
+            .unwrap();
+        assert!(dec24.status.success());
+        assert_eq!(
+            dec24.stdout, raw24,
+            "24-bit FLAC decoded PCM must match input byte-for-byte"
+        );
+
+        // 32-bit / 48 kHz stereo FLAC skips ReplayGain gracefully and decodes bit-for-bit
+        let spec32 = PcmSpec::new(48_000, 2, SampleFormat::S32);
+        let mut raw32 = Vec::with_capacity(4800 * 8);
+        for i in 0..4800i32 {
+            let l = i.wrapping_mul(123_456_789);
+            let r = (-i).wrapping_mul(98_765_431);
+            raw32.extend_from_slice(&l.to_le_bytes());
+            raw32.extend_from_slice(&r.to_le_bytes());
+        }
+        let out32 = dir.path().join("test_32bit.flac");
+        encode_and_tag_audio(&raw32, &spec32, &meta, &cfg, &out32, None, None)
+            .await
+            .unwrap();
+        let dec32 = std::process::Command::new("flac")
+            .args([
+                "--silent",
+                "-d",
+                "--force-raw-format",
+                "--endian=little",
+                "--sign=signed",
+                "-c",
+            ])
+            .arg(&out32)
+            .output()
+            .unwrap();
+        assert!(dec32.status.success());
+        assert_eq!(
+            dec32.stdout, raw32,
+            "32-bit FLAC decoded PCM must match input byte-for-bit"
+        );
+
+        // 6-channel 24-bit FLAC uses --channel-map=none and gracefully skips ReplayGain
+        let spec51 = PcmSpec::new(48_000, 6, SampleFormat::S24);
+        let (args51, bps51) = build_flac_args(&spec51, &cfg, Path::new("/tmp/x.flac")).unwrap();
+        assert_eq!(bps51, 24);
+        assert!(args51.contains(&"--verify".to_string()));
+        assert!(args51.contains(&"--channel-map=none".to_string()));
+        let raw51 = vec![0x12u8; 480 * 6 * 3];
+        let out51 = dir.path().join("test_51.flac");
+        encode_and_tag_audio(&raw51, &spec51, &meta, &cfg, &out51, None, None)
+            .await
+            .unwrap();
+        assert!(out51.exists());
+
+        // Regression: retag_flac_in_place with add_replay_gain=true must gracefully skip unsupported
+        // layouts (32-bit and >2ch) instead of failing.
+        assert_eq!(read_flac_stream_channels_bps(&out32), Some((2, 32)));
+        assert_eq!(read_flac_stream_channels_bps(&out51), Some((6, 24)));
+        retag_flac_in_place(
+            &out32,
+            &[("COMMENT".to_string(), "32-bit retag".to_string())],
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        retag_flac_in_place(
+            &out51,
+            &[("COMMENT".to_string(), "6ch retag".to_string())],
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Regression: in-flight F32 PCM buffer encoded to FLAC (e.g. mid-recording SetOutputFormat)
+        // converts cleanly to 24-bit signed LE instead of failing.
+        let spec_f32 = PcmSpec::new(48_000, 2, SampleFormat::F32);
+        let mut raw_f32 = Vec::with_capacity(480 * 8);
+        for i in 0..480i32 {
+            let l = ((i as f32) / 480.0) * 2.0 - 1.0;
+            let r = -l;
+            raw_f32.extend_from_slice(&l.to_le_bytes());
+            raw_f32.extend_from_slice(&r.to_le_bytes());
+        }
+        let expected_s24 = convert_f32le_to_s24le(&raw_f32);
+        let out_f32_flac = dir.path().join("test_f32_to_flac.flac");
+        encode_and_tag_audio(&raw_f32, &spec_f32, &meta, &cfg, &out_f32_flac, None, None)
+            .await
+            .unwrap();
+        assert_eq!(read_flac_stream_channels_bps(&out_f32_flac), Some((2, 24)));
+        let dec_f32 = std::process::Command::new("flac")
+            .args([
+                "--silent",
+                "-d",
+                "--force-raw-format",
+                "--endian=little",
+                "--sign=signed",
+                "-c",
+            ])
+            .arg(&out_f32_flac)
+            .output()
+            .unwrap();
+        assert!(dec_f32.status.success());
+        assert_eq!(dec_f32.stdout, expected_s24);
+    }
+
+    #[test]
+    fn wav_headers_cover_s16_s24_s32_f32_extensible_and_rf64() {
+        // 16-bit stereo PCM -> standard 44-byte RIFF header, format tag 1, no fact chunk
+        let s16 = PcmSpec::new(44_100, 2, SampleFormat::S16);
+        let h16 = build_wav_header(&s16, 4000, 0);
+        assert_eq!(h16.len(), 44);
+        assert_eq!(&h16[0..4], b"RIFF");
+        assert_eq!(&h16[8..12], b"WAVE");
+        assert_eq!(&h16[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(h16[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(h16[20..22].try_into().unwrap()), 1); // PCM
+        assert_eq!(u16::from_le_bytes(h16[22..24].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(h16[24..28].try_into().unwrap()), 44_100);
+        assert_eq!(u16::from_le_bytes(h16[34..36].try_into().unwrap()), 16);
+        assert_eq!(&h16[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(h16[40..44].try_into().unwrap()), 4000);
+
+        // 32-bit IEEE Float stereo -> format tag 3, 18-byte fmt body (cbSize=0) + 12-byte fact chunk
+        let f32_spec = PcmSpec::new(48_000, 2, SampleFormat::F32);
+        let hf32 = build_wav_header(&f32_spec, 8000, 0);
+        assert_eq!(hf32.len(), 58); // 12 (RIFF) + 26 (fmt 18) + 12 (fact) + 8 (data)
+        assert_eq!(&hf32[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(hf32[16..20].try_into().unwrap()), 18);
+        assert_eq!(u16::from_le_bytes(hf32[20..22].try_into().unwrap()), 3); // IEEE_FLOAT
+        assert_eq!(u16::from_le_bytes(hf32[34..36].try_into().unwrap()), 32);
+        assert_eq!(u16::from_le_bytes(hf32[36..38].try_into().unwrap()), 0); // cbSize = 0
+        assert_eq!(&hf32[38..42], b"fact");
+        assert_eq!(u32::from_le_bytes(hf32[42..46].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(hf32[46..50].try_into().unwrap()), 1000); // 8000 / 8
+        assert_eq!(&hf32[50..54], b"data");
+
+        // 24-bit stereo PCM -> WAVEFORMATEXTENSIBLE (0xFFFE), fmt len 40, PCM subformat + fact chunk
+        let s24 = PcmSpec::new(96_000, 2, SampleFormat::S24);
+        let h24 = build_wav_header(&s24, 6000, 0);
+        assert_eq!(h24.len(), 80); // 12 (RIFF) + 48 (fmt 40) + 12 (fact) + 8 (data)
+        assert_eq!(&h24[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(h24[16..20].try_into().unwrap()), 40);
+        assert_eq!(u16::from_le_bytes(h24[20..22].try_into().unwrap()), 0xFFFE);
+        assert_eq!(u16::from_le_bytes(h24[34..36].try_into().unwrap()), 24); // wBitsPerSample
+        assert_eq!(u16::from_le_bytes(h24[36..38].try_into().unwrap()), 22); // cbSize
+        assert_eq!(u16::from_le_bytes(h24[38..40].try_into().unwrap()), 24); // wValidBitsPerSample
+        assert_eq!(u32::from_le_bytes(h24[40..44].try_into().unwrap()), 0x3); // FL | FR
+        assert_eq!(&h24[44..60], &KSDATAFORMAT_SUBTYPE_PCM);
+        assert_eq!(&h24[60..64], b"fact");
+        assert_eq!(u32::from_le_bytes(h24[64..68].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(h24[68..72].try_into().unwrap()), 1000); // 6000 / 6
+        assert_eq!(&h24[72..76], b"data");
+
+        // 32-bit 6-channel IEEE Float -> WAVEFORMATEXTENSIBLE with IEEE_FLOAT subformat & 5.1 mask
+        let f32_51 = PcmSpec::new(48_000, 6, SampleFormat::F32);
+        let h51 = build_wav_header(&f32_51, 24_000, 0);
+        assert_eq!(u16::from_le_bytes(h51[20..22].try_into().unwrap()), 0xFFFE);
+        assert_eq!(u32::from_le_bytes(h51[40..44].try_into().unwrap()), 0x3F);
+        assert_eq!(&h51[44..60], &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+        assert_eq!(&h51[60..64], b"fact");
+
+        // > 4 GiB payload -> automatic RF64 upgrade with ds64 chunk and fact dwSampleLength = 0xFFFFFFFF
+        let huge_bytes: u64 = 5_000_000_000;
+        let s32 = PcmSpec::new(192_000, 2, SampleFormat::S32);
+        let hrf64 = build_wav_header(&s32, huge_bytes, 0);
+        assert_eq!(&hrf64[0..4], b"RF64");
+        assert_eq!(
+            u32::from_le_bytes(hrf64[4..8].try_into().unwrap()),
+            0xFFFF_FFFF
+        );
+        assert_eq!(&hrf64[8..12], b"WAVE");
+        assert_eq!(&hrf64[12..16], b"ds64");
+        assert_eq!(u32::from_le_bytes(hrf64[16..20].try_into().unwrap()), 28);
+        let ds64_data_size = u64::from_le_bytes(hrf64[28..36].try_into().unwrap());
+        let ds64_sample_count = u64::from_le_bytes(hrf64[36..44].try_into().unwrap());
+        assert_eq!(ds64_data_size, huge_bytes);
+        assert_eq!(ds64_sample_count, huge_bytes / 8);
+        assert_eq!(&hrf64[hrf64.len() - 20..hrf64.len() - 16], b"fact");
+        assert_eq!(
+            u32::from_le_bytes(hrf64[hrf64.len() - 12..hrf64.len() - 8].try_into().unwrap()),
+            0xFFFF_FFFF
+        );
+        assert_eq!(&hrf64[hrf64.len() - 8..hrf64.len() - 4], b"data");
+        assert_eq!(
+            u32::from_le_bytes(hrf64[hrf64.len() - 4..].try_into().unwrap()),
+            0xFFFF_FFFF
+        );
+    }
+
+    #[tokio::test]
+    async fn wav_odd_length_payload_writes_word_alignment_pad_before_list_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.audio.format = OutputFormat::Wav;
+        let meta = TrackMetadata {
+            track_id: "/track/wav-odd".to_string(),
+            title: "Odd Mono".to_string(),
+            artists: vec!["Mono Artist".to_string()],
+            album: "Mono Album".to_string(),
+            length_us: 1000,
+            ..Default::default()
+        };
+
+        // Mono S24 with 3 frames = 9 bytes (odd length)
+        let spec = PcmSpec::new(48_000, 1, SampleFormat::S24);
+        let raw = vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x00, 0x01];
+        let out = dir.path().join("odd_mono_s24.wav");
+        encode_and_tag_audio(&raw, &spec, &meta, &cfg, &out, None, None)
+            .await
+            .unwrap();
+
+        let bytes = std::fs::read(&out).unwrap();
+        let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        assert_eq!(riff_size + 8, bytes.len());
+        // Header for mono S24 WAVEFORMATEXTENSIBLE + fact is 80 bytes; data starts at 80..89, pad byte at 89, LIST at 90..94
+        assert_eq!(&bytes[72..76], b"data");
+        assert_eq!(u32::from_le_bytes(bytes[76..80].try_into().unwrap()), 9);
+        assert_eq!(&bytes[80..89], raw.as_slice());
+        assert_eq!(bytes[89], 0, "RIFF word-alignment pad byte must be 0");
+        assert_eq!(&bytes[90..94], b"LIST");
+
+        if binary_in_path("ffprobe") {
+            let probe = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_entries",
+                    "stream=codec_name,sample_rate,channels",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                ])
+                .arg(&out)
+                .output()
+                .unwrap();
+            assert!(probe.status.success(), "ffprobe failed on odd-length WAV");
+            let stdout = String::from_utf8_lossy(&probe.stdout);
+            assert_eq!(
+                stdout.lines().collect::<Vec<_>>(),
+                vec!["pcm_s24le", "48000", "1"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wav_end_to_end_s24_s32_f32_and_multichannel_parse_cleanly_in_ffprobe() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.audio.format = OutputFormat::Wav;
+        let meta = TrackMetadata {
+            track_id: "/track/wav-hires".to_string(),
+            title: "HiRes WAV".to_string(),
+            artists: vec!["Artist".to_string()],
+            album: "Album".to_string(),
+            length_us: 100_000,
+            ..Default::default()
+        };
+
+        let cases = [
+            (
+                "s24.wav",
+                PcmSpec::new(96_000, 2, SampleFormat::S24),
+                "pcm_s24le",
+            ),
+            (
+                "s32.wav",
+                PcmSpec::new(48_000, 2, SampleFormat::S32),
+                "pcm_s32le",
+            ),
+            (
+                "f32.wav",
+                PcmSpec::new(48_000, 2, SampleFormat::F32),
+                "pcm_f32le",
+            ),
+            (
+                "s24_51.wav",
+                PcmSpec::new(48_000, 6, SampleFormat::S24),
+                "pcm_s24le",
+            ),
+        ];
+
+        for (name, spec, expected_codec) in cases {
+            let out = dir.path().join(name);
+            let raw = vec![0u8; 480 * spec.bytes_per_frame()];
+            encode_and_tag_audio(&raw, &spec, &meta, &cfg, &out, None, None)
+                .await
+                .unwrap();
+
+            if binary_in_path("ffprobe") {
+                let probe = std::process::Command::new("ffprobe")
+                    .args([
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "a:0",
+                        "-show_entries",
+                        "stream=codec_name,sample_rate,channels",
+                        "-of",
+                        "default=noprint_wrappers=1:nokey=1",
+                    ])
+                    .arg(&out)
+                    .output()
+                    .unwrap();
+                assert!(probe.status.success(), "ffprobe failed on {name}");
+                let stdout = String::from_utf8_lossy(&probe.stdout);
+                let lines: Vec<&str> = stdout.lines().collect();
+                assert_eq!(
+                    lines,
+                    vec![
+                        expected_codec,
+                        &spec.sample_rate.to_string(),
+                        &spec.channels.to_string()
+                    ],
+                    "ffprobe mismatch for {name}"
+                );
+            }
         }
     }
 }
