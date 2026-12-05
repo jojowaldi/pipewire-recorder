@@ -636,6 +636,9 @@ fn extract_audio_format(
     {
         positions = parse_position_list(pos_val);
     }
+    if channels.is_none() && !positions.is_empty() {
+        channels = u16::try_from(positions.len()).ok();
+    }
 
     ExtractedAudioFormat {
         rate,
@@ -899,14 +902,22 @@ fn find_node_id_by_name_in_objects(objects: &[RawPwObject], node_name: &str) -> 
     None
 }
 
+fn is_unknown_channel_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("UNK")
+        || trimmed.eq_ignore_ascii_case("UNKNOWN")
+        || trimmed.eq_ignore_ascii_case("NA")
+}
+
 pub fn effective_port_channel_label(port: &PipeWirePort) -> String {
     let ch = port.channel.trim();
-    if !ch.is_empty() && !ch.eq_ignore_ascii_case("UNKNOWN") {
+    if !is_unknown_channel_label(ch) {
         return ch.to_ascii_uppercase();
     }
     if let Some((_, suffix)) = port.port_name.rsplit_once('_') {
         let s = suffix.trim();
-        if !s.is_empty() {
+        if !is_unknown_channel_label(s) {
             return s.to_ascii_uppercase();
         }
     }
@@ -948,7 +959,15 @@ pub fn channel_sort_key(channel: &str, port_name: &str, port_id: u32) -> (u8, u3
     {
         return (1, num, port_name.to_ascii_lowercase(), port_id);
     }
-    (2, port_id, port_name.to_ascii_lowercase(), port_id)
+    if let Ok(num) = upper.parse::<u32>() {
+        return (2, num, port_name.to_ascii_lowercase(), port_id);
+    }
+    if let Some(rest) = upper.strip_prefix("CH")
+        && let Ok(num) = rest.parse::<u32>()
+    {
+        return (3, num, port_name.to_ascii_lowercase(), port_id);
+    }
+    (4, port_id, port_name.to_ascii_lowercase(), port_id)
 }
 
 /// Resolve capturable source ports for a target node in deterministic channel order.
@@ -1335,11 +1354,40 @@ pub async fn clear_stream_route(node_id: u32) -> Result<()> {
     Ok(())
 }
 
+fn loopback_channel_positions(channels: u16, explicit_positions: &[String]) -> Option<Vec<String>> {
+    let expected = channels.max(1) as usize;
+    if explicit_positions.len() == expected
+        && !explicit_positions
+            .iter()
+            .any(|p| is_unknown_channel_label(p))
+    {
+        return Some(
+            explicit_positions
+                .iter()
+                .map(|p| p.trim().to_ascii_uppercase())
+                .collect(),
+        );
+    }
+    let std_positions: &[&str] = match channels {
+        1 => &["MONO"],
+        2 => &["FL", "FR"],
+        4 => &["FL", "FR", "RL", "RR"],
+        6 => &["FL", "FR", "FC", "LFE", "RL", "RR"],
+        8 => &["FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR"],
+        _ => return None,
+    };
+    Some(std_positions.iter().map(|s| (*s).to_string()).collect())
+}
+
 pub fn build_loopback_props(
     cfg: &VirtualSinkConfig,
     sample_rate: Option<u32>,
     channels: u16,
+    channel_positions: &[String],
 ) -> (String, String) {
+    let channels = channels.max(1);
+    let positions = loopback_channel_positions(channels, channel_positions);
+
     let mut capture_map = serde_json::Map::new();
     capture_map.insert("media.class".into(), serde_json::json!("Audio/Sink"));
     capture_map.insert("node.name".into(), serde_json::json!(cfg.sink_name));
@@ -1364,14 +1412,8 @@ pub fn build_loopback_props(
         RECORDER_ROLE_PROP.into(),
         serde_json::json!(CAPTURE_SINK_ROLE),
     );
-    match channels {
-        1 => {
-            capture_map.insert("audio.position".into(), serde_json::json!(["MONO"]));
-        }
-        2 => {
-            capture_map.insert("audio.position".into(), serde_json::json!(["FL", "FR"]));
-        }
-        _ => {}
+    if let Some(ref pos) = positions {
+        capture_map.insert("audio.position".into(), serde_json::json!(pos));
     }
 
     let mut playback_map = serde_json::Map::new();
@@ -1406,6 +1448,9 @@ pub fn build_loopback_props(
         RECORDER_ROLE_PROP.into(),
         serde_json::json!(LOOPBACK_PLAYBACK_ROLE),
     );
+    if let Some(ref pos) = positions {
+        playback_map.insert("audio.position".into(), serde_json::json!(pos));
+    }
     if let Some(ref target) = cfg.playback_target {
         let trimmed = target.trim();
         if !trimmed.is_empty() {
@@ -1417,6 +1462,35 @@ pub fn build_loopback_props(
         serde_json::Value::Object(capture_map).to_string(),
         serde_json::Value::Object(playback_map).to_string(),
     )
+}
+
+pub fn build_loopback_args(
+    cfg: &VirtualSinkConfig,
+    sample_rate: Option<u32>,
+    channels: u16,
+    channel_positions: &[String],
+) -> Vec<String> {
+    let channels = channels.max(1);
+    let channels_arg = channels.to_string();
+    let (capture_props, playback_props) =
+        build_loopback_props(cfg, sample_rate, channels, channel_positions);
+    let mut args = vec![
+        "--name".to_string(),
+        cfg.playback_name.clone(),
+        "--channels".to_string(),
+        channels_arg,
+    ];
+    if let Some(positions) = loopback_channel_positions(channels, channel_positions) {
+        args.push("--channel-map".to_string());
+        args.push(positions.join(","));
+    }
+    args.extend([
+        "--capture-props".to_string(),
+        capture_props,
+        "--playback-props".to_string(),
+        playback_props,
+    ]);
+    args
 }
 
 pub struct PwLoopbackProcess {
@@ -1432,21 +1506,12 @@ impl PwLoopbackProcess {
         cfg: &VirtualSinkConfig,
         sample_rate: Option<u32>,
         channels: u16,
+        channel_positions: &[String],
     ) -> Result<Self> {
-        let channels_arg = channels.to_string();
-        let (capture_props, playback_props) = build_loopback_props(cfg, sample_rate, channels);
+        let args = build_loopback_args(cfg, sample_rate, channels, channel_positions);
 
         let mut child = Command::new("pw-loopback")
-            .args([
-                "--name",
-                &cfg.playback_name,
-                "--channels",
-                &channels_arg,
-                "--capture-props",
-                &capture_props,
-                "--playback-props",
-                &playback_props,
-            ])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -1551,12 +1616,14 @@ pub struct PwRecorderProcess {
     stderr_task: tokio::task::JoinHandle<()>,
 }
 
-fn build_pw_record_props(node: &PipeWireNode) -> String {
+fn build_pw_record_props(node: &PipeWireNode, spec: &PcmSpec) -> String {
     let mut props = serde_json::Map::new();
     props.insert("dither.method".into(), serde_json::json!("none"));
     props.insert("channelmix.upmix".into(), serde_json::json!(false));
     props.insert("channelmix.normalize".into(), serde_json::json!(false));
-    props.insert("stream.dont-remix".into(), serde_json::json!(true));
+    if node.native_channels.is_none_or(|nc| nc == spec.channels) {
+        props.insert("stream.dont-remix".into(), serde_json::json!(true));
+    }
     // Never allow WirePlumber to fall back to the default microphone/source when the target
     // node disappears (e.g. player switches to remote playback or restarts its stream).
     props.insert("node.dont-fallback".into(), serde_json::json!(true));
@@ -1566,8 +1633,24 @@ fn build_pw_record_props(node: &PipeWireNode) -> String {
     serde_json::Value::Object(props).to_string()
 }
 
+fn valid_single_channel_map(spec: &PcmSpec) -> Option<String> {
+    let expected = spec.channels.max(1) as usize;
+    if spec.channel_positions.len() != expected {
+        return None;
+    }
+    let normalized: Vec<String> = spec
+        .channel_positions
+        .iter()
+        .map(|pos| pos.trim().to_ascii_uppercase())
+        .collect();
+    if normalized.iter().any(|pos| is_unknown_channel_label(pos)) {
+        return None;
+    }
+    Some(normalized.join(","))
+}
+
 pub fn build_pw_record_args(node: &PipeWireNode, spec: &PcmSpec) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "--raw".to_string(),
         "--target".to_string(),
         node.serial.to_string(),
@@ -1577,12 +1660,19 @@ pub fn build_pw_record_args(node: &PipeWireNode, spec: &PcmSpec) -> Vec<String> 
         spec.sample_rate.max(1).to_string(),
         "--channels".to_string(),
         spec.channels.max(1).to_string(),
+    ];
+    if let Some(channel_map) = valid_single_channel_map(spec) {
+        args.push("--channel-map".to_string());
+        args.push(channel_map);
+    }
+    args.extend([
         "--volume".to_string(),
         "1.0".to_string(),
         "-P".to_string(),
-        build_pw_record_props(node),
+        build_pw_record_props(node, spec),
         "-".to_string(),
-    ]
+    ]);
+    args
 }
 
 fn align_pcm_chunk(
@@ -2432,7 +2522,7 @@ mod tests {
             ..Default::default()
         };
 
-        let (cap_raw, play_raw) = build_loopback_props(&cfg, Some(96_000), 2);
+        let (cap_raw, play_raw) = build_loopback_props(&cfg, Some(96_000), 2, &[]);
         let cap: serde_json::Value = serde_json::from_str(&cap_raw).unwrap();
         let play: serde_json::Value = serde_json::from_str(&play_raw).unwrap();
 
@@ -2457,10 +2547,11 @@ mod tests {
         assert_eq!(play["audio.rate"], 96_000);
         assert_eq!(play["audio.channels"], 2);
         assert_eq!(play[RECORDER_ROLE_PROP], LOOPBACK_PLAYBACK_ROLE);
+        assert_eq!(play["audio.position"], serde_json::json!(["FL", "FR"]));
         assert_eq!(play["target.object"], "easyeffects_sink");
 
         // Auto sample rate (None): do not pin audio.rate; disable resampling so loopback follows graph clock
-        let (auto_cap_raw, auto_play_raw) = build_loopback_props(&cfg, None, 2);
+        let (auto_cap_raw, auto_play_raw) = build_loopback_props(&cfg, None, 2, &[]);
         let auto_cap: serde_json::Value = serde_json::from_str(&auto_cap_raw).unwrap();
         let auto_play: serde_json::Value = serde_json::from_str(&auto_play_raw).unwrap();
         assert!(auto_cap.get("audio.rate").is_none());
@@ -3155,5 +3246,207 @@ mod tests {
             .expect("exact (id, serial) should match");
         assert_eq!(exact.id, 30);
         assert_eq!(exact.serial, 300);
+    }
+
+    #[test]
+    fn unk_and_na_port_labels_fall_back_to_numeric_suffix_ordering() {
+        let sink = PipeWireNode {
+            id: 42,
+            serial: 100,
+            node_name: "alsa_output.surround".to_string(),
+            app_name: "Surround".to_string(),
+            binary_name: "pipewire".to_string(),
+            media_name: "Surround".to_string(),
+            media_class: "Audio/Sink".to_string(),
+            state: NodeState::Running,
+            native_rate: Some(48_000),
+            native_channels: Some(6),
+            native_format: Some("S24LE".to_string()),
+            channel_positions: vec![],
+            channel_volumes: vec![1.0; 6],
+            mute: false,
+        };
+        // Scrambled port IDs and order with audio.channel = "UNK" / "NA"
+        let ports = vec![
+            PipeWirePort {
+                id: 901,
+                node_id: 42,
+                direction: "out".to_string(),
+                is_monitor: true,
+                channel: "UNK".to_string(),
+                port_name: "monitor_5".to_string(),
+            },
+            PipeWirePort {
+                id: 102,
+                node_id: 42,
+                direction: "out".to_string(),
+                is_monitor: true,
+                channel: "UNK".to_string(),
+                port_name: "monitor_6".to_string(),
+            },
+            PipeWirePort {
+                id: 703,
+                node_id: 42,
+                direction: "out".to_string(),
+                is_monitor: true,
+                channel: "na".to_string(),
+                port_name: "monitor_4".to_string(),
+            },
+            PipeWirePort {
+                id: 504,
+                node_id: 42,
+                direction: "out".to_string(),
+                is_monitor: true,
+                channel: "UNK".to_string(),
+                port_name: "monitor_1".to_string(),
+            },
+            PipeWirePort {
+                id: 305,
+                node_id: 42,
+                direction: "out".to_string(),
+                is_monitor: true,
+                channel: "UNKNOWN".to_string(),
+                port_name: "monitor_2".to_string(),
+            },
+            PipeWirePort {
+                id: 206,
+                node_id: 42,
+                direction: "out".to_string(),
+                is_monitor: true,
+                channel: "UNK".to_string(),
+                port_name: "monitor_3".to_string(),
+            },
+        ];
+
+        let sorted = resolve_source_ports(&sink, &ports);
+        let labels: Vec<String> = sorted.iter().map(effective_port_channel_label).collect();
+        assert_eq!(labels, vec!["1", "2", "3", "4", "5", "6"]);
+
+        // Also verify CH<num> numeric ordering (CH2 before CH10)
+        assert!(
+            channel_sort_key("CH2", "capture_CH2", 200)
+                < channel_sort_key("CH10", "capture_CH10", 100)
+        );
+    }
+
+    #[test]
+    fn single_stream_pw_record_args_pass_channel_map_and_conditional_dont_remix() {
+        let node_3_1 = PipeWireNode {
+            id: 55,
+            serial: 550,
+            node_name: "SurroundPlayer".to_string(),
+            app_name: "SurroundPlayer".to_string(),
+            binary_name: "player".to_string(),
+            media_name: "3.1 Audio".to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            state: NodeState::Running,
+            native_rate: Some(48_000),
+            native_channels: Some(4),
+            native_format: Some("S24LE".to_string()),
+            channel_positions: vec!["FL".into(), "FR".into(), "FC".into(), "LFE".into()],
+            channel_volumes: vec![1.0; 4],
+            mute: false,
+        };
+        let spec_3_1 = PcmSpec {
+            sample_rate: 48_000,
+            channels: 4,
+            format: SampleFormat::S24,
+            channel_positions: vec!["FL".into(), "FR".into(), "FC".into(), "LFE".into()],
+        };
+        let args = build_pw_record_args(&node_3_1, &spec_3_1);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--channel-map", "FL,FR,FC,LFE"])
+        );
+        let p_idx = args.iter().position(|a| a == "-P").unwrap();
+        let props: serde_json::Value = serde_json::from_str(&args[p_idx + 1]).unwrap();
+        assert_eq!(props["stream.dont-remix"], true);
+
+        // Unknown channel labels suppress --channel-map
+        let spec_unk = PcmSpec {
+            channel_positions: vec!["FL".into(), "FR".into(), "UNK".into(), "LFE".into()],
+            ..spec_3_1
+        };
+        let unk_args = build_pw_record_args(&node_3_1, &spec_unk);
+        assert!(!unk_args.contains(&"--channel-map".to_string()));
+
+        // Explicit downmix (stereo node -> mono capture) omits stream.dont-remix so PipeWire mixes L+R
+        let stereo_node = PipeWireNode {
+            native_channels: Some(2),
+            channel_positions: vec!["FL".into(), "FR".into()],
+            ..node_3_1
+        };
+        let mono_spec = PcmSpec::new(48_000, 1, SampleFormat::S16);
+        let downmix_args = build_pw_record_args(&stereo_node, &mono_spec);
+        let p_idx = downmix_args.iter().position(|a| a == "-P").unwrap();
+        let downmix_props: serde_json::Value =
+            serde_json::from_str(&downmix_args[p_idx + 1]).unwrap();
+        assert!(downmix_props.get("stream.dont-remix").is_none());
+    }
+
+    #[test]
+    fn loopback_args_and_props_include_surround_and_explicit_channel_maps() {
+        let cfg = VirtualSinkConfig::default();
+
+        // Standard 6ch (5.1)
+        let args_6ch = build_loopback_args(&cfg, None, 6, &[]);
+        assert!(
+            args_6ch
+                .windows(2)
+                .any(|w| w == ["--channel-map", "FL,FR,FC,LFE,RL,RR"])
+        );
+        let (cap6_raw, play6_raw) = build_loopback_props(&cfg, None, 6, &[]);
+        let cap6: serde_json::Value = serde_json::from_str(&cap6_raw).unwrap();
+        let play6: serde_json::Value = serde_json::from_str(&play6_raw).unwrap();
+        let expected_6 = serde_json::json!(["FL", "FR", "FC", "LFE", "RL", "RR"]);
+        assert_eq!(cap6["audio.position"], expected_6);
+        assert_eq!(play6["audio.position"], expected_6);
+
+        // Standard 8ch (7.1)
+        let args_8ch = build_loopback_args(&cfg, None, 8, &[]);
+        assert!(
+            args_8ch
+                .windows(2)
+                .any(|w| w == ["--channel-map", "FL,FR,FC,LFE,RL,RR,SL,SR"])
+        );
+
+        // Explicit 4ch 3.1 positions override default quad layout
+        let explicit_3_1 = vec!["FL".into(), "FR".into(), "FC".into(), "LFE".into()];
+        let args_3_1 = build_loopback_args(&cfg, None, 4, &explicit_3_1);
+        assert!(
+            args_3_1
+                .windows(2)
+                .any(|w| w == ["--channel-map", "FL,FR,FC,LFE"])
+        );
+        let (cap4_raw, play4_raw) = build_loopback_props(&cfg, None, 4, &explicit_3_1);
+        let cap4: serde_json::Value = serde_json::from_str(&cap4_raw).unwrap();
+        let play4: serde_json::Value = serde_json::from_str(&play4_raw).unwrap();
+        assert_eq!(cap4["audio.position"], serde_json::json!(explicit_3_1));
+        assert_eq!(play4["audio.position"], serde_json::json!(explicit_3_1));
+    }
+
+    #[test]
+    fn extract_audio_format_infers_channels_from_positions_when_missing() {
+        let fixture = r#"[
+          {
+            "id": 310,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "object.serial": 710,
+                "application.name": "PosOnly",
+                "node.name": "PosOnly",
+                "audio.rate": 48000,
+                "audio.position": "[ FL, FR, FC, LFE ]"
+              }
+            }
+          }
+        ]"#;
+        let snap = parse_pw_dump_snapshot(fixture).unwrap();
+        let node = snap.nodes.iter().find(|n| n.id == 310).unwrap();
+        assert_eq!(node.native_channels, Some(4));
+        assert_eq!(node.channel_positions, vec!["FL", "FR", "FC", "LFE"]);
     }
 }
