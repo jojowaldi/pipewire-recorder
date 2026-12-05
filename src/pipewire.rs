@@ -11,7 +11,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::audio::{BitExactStatus, PcmSpec, SampleFormat};
+use crate::audio::{BitExactStatus, PcmSpec, SampleFormat, pack_s32le_to_s24le};
 use crate::config::VirtualSinkConfig;
 
 pub const RECORDER_ROLE_PROP: &str = "pipewire_recorder.role";
@@ -1557,6 +1557,9 @@ fn build_pw_record_props(node: &PipeWireNode) -> String {
     props.insert("channelmix.upmix".into(), serde_json::json!(false));
     props.insert("channelmix.normalize".into(), serde_json::json!(false));
     props.insert("stream.dont-remix".into(), serde_json::json!(true));
+    // Never allow WirePlumber to fall back to the default microphone/source when the target
+    // node disappears (e.g. player switches to remote playback or restarts its stream).
+    props.insert("node.dont-fallback".into(), serde_json::json!(true));
     if node.media_class == "Audio/Sink" {
         props.insert("stream.capture.sink".into(), serde_json::json!(true));
     }
@@ -1569,7 +1572,7 @@ pub fn build_pw_record_args(node: &PipeWireNode, spec: &PcmSpec) -> Vec<String> 
         "--target".to_string(),
         node.serial.to_string(),
         "--format".to_string(),
-        spec.format.pw_record_format().to_string(),
+        spec.format.pw_record_wire_format().to_string(),
         "--rate".to_string(),
         spec.sample_rate.max(1).to_string(),
         "--channels".to_string(),
@@ -1617,6 +1620,7 @@ pub fn build_multi_pw_record_props(node_name: &str, channels: u16) -> String {
     let mut props = serde_json::Map::new();
     props.insert("node.name".into(), serde_json::json!(node_name));
     props.insert("node.autoconnect".into(), serde_json::json!(false));
+    props.insert("node.dont-fallback".into(), serde_json::json!(true));
     props.insert("stream.dont-remix".into(), serde_json::json!(true));
     props.insert("channelmix.disable".into(), serde_json::json!(true));
     props.insert("dither.method".into(), serde_json::json!("none"));
@@ -1633,7 +1637,7 @@ pub fn build_multi_pw_record_args(node_name: &str, spec: &PcmSpec) -> Vec<String
     vec![
         "--raw".to_string(),
         "--format".to_string(),
-        spec.format.pw_record_format().to_string(),
+        spec.format.pw_record_wire_format().to_string(),
         "--rate".to_string(),
         spec.sample_rate.max(1).to_string(),
         "--channels".to_string(),
@@ -1720,6 +1724,20 @@ async fn wait_for_capture_input_ports(
     }
 }
 
+fn decode_pw_record_wire_chunk(
+    pending: &mut Vec<u8>,
+    incoming: &[u8],
+    spec: &PcmSpec,
+) -> Option<Vec<u8>> {
+    let wire_frame_bytes = spec.pw_record_wire_bytes_per_frame().max(1);
+    let aligned = align_pcm_chunk(pending, incoming, wire_frame_bytes)?;
+    if spec.format == SampleFormat::S24 {
+        Some(pack_s32le_to_s24le(&aligned))
+    } else {
+        Some(aligned)
+    }
+}
+
 fn spawn_pw_record_io_tasks(
     child: &mut Child,
     spec: &PcmSpec,
@@ -1748,14 +1766,16 @@ fn spawn_pw_record_io_tasks(
         }
     });
 
-    // Read in chunks aligned to frame boundaries (~100ms chunks)
-    let bytes_per_frame = spec.bytes_per_frame().max(1);
-    let chunk_bytes = ((spec.sample_rate as usize / 10) * bytes_per_frame).max(4096);
-    let chunk_bytes = (chunk_bytes / bytes_per_frame).max(1) * bytes_per_frame;
+    // Read in chunks aligned to wire frame boundaries (~100ms chunks).
+    // For S24, pw-record emits 4-byte S32LE wire samples that are packed to 3-byte S24LE below.
+    let spec_owned = spec.clone();
+    let wire_bytes_per_frame = spec_owned.pw_record_wire_bytes_per_frame().max(1);
+    let chunk_bytes = ((spec_owned.sample_rate as usize / 10) * wire_bytes_per_frame).max(4096);
+    let chunk_bytes = (chunk_bytes / wire_bytes_per_frame).max(1) * wire_bytes_per_frame;
 
     let reader_task = tokio::spawn(async move {
         let mut buf = vec![0u8; chunk_bytes];
-        let mut pending: Vec<u8> = Vec::with_capacity(bytes_per_frame);
+        let mut pending: Vec<u8> = Vec::with_capacity(wire_bytes_per_frame);
         loop {
             match stdout.read(&mut buf).await {
                 Ok(0) => {
@@ -1763,7 +1783,8 @@ fn spawn_pw_record_io_tasks(
                     break;
                 }
                 Ok(n) => {
-                    if let Some(chunk) = align_pcm_chunk(&mut pending, &buf[..n], bytes_per_frame)
+                    if let Some(chunk) =
+                        decode_pw_record_wire_chunk(&mut pending, &buf[..n], &spec_owned)
                         && tx.send(PwStreamEvent::Bytes(chunk)).await.is_err()
                     {
                         break;
@@ -2317,7 +2338,8 @@ mod tests {
 
         let spec24 = PcmSpec::new(96_000, 2, SampleFormat::S24);
         let sink_args = build_pw_record_args(sink, &spec24);
-        assert!(sink_args.windows(2).any(|w| w == ["--format", "s24"]));
+        // S24 explicitly requests 4-byte S32LE wire format from pw-record and packs to 3-byte S24LE
+        assert!(sink_args.windows(2).any(|w| w == ["--format", "s32"]));
         assert!(sink_args.windows(2).any(|w| w == ["--rate", "96000"]));
         assert_eq!(sink_args.last().map(String::as_str), Some("-"));
         let sink_props = extract_props(&sink_args);
@@ -2325,6 +2347,7 @@ mod tests {
         assert_eq!(sink_props["channelmix.upmix"], false);
         assert_eq!(sink_props["channelmix.normalize"], false);
         assert_eq!(sink_props["stream.dont-remix"], true);
+        assert_eq!(sink_props["node.dont-fallback"], true);
         assert_eq!(sink_props["stream.capture.sink"], true);
 
         let spec16 = PcmSpec::new(48_000, 2, SampleFormat::S16);
@@ -2334,12 +2357,50 @@ mod tests {
         assert_eq!(stream_props["channelmix.upmix"], false);
         assert_eq!(stream_props["channelmix.normalize"], false);
         assert_eq!(stream_props["stream.dont-remix"], true);
+        assert_eq!(stream_props["node.dont-fallback"], true);
         assert!(stream_props.get("stream.capture.sink").is_none());
 
         let mic_args = build_pw_record_args(mic, &spec16);
         let mic_props = extract_props(&mic_args);
         assert_eq!(mic_props["dither.method"], "none");
+        assert_eq!(mic_props["node.dont-fallback"], true);
         assert!(mic_props.get("stream.capture.sink").is_none());
+    }
+
+    #[test]
+    fn decode_pw_record_wire_chunk_packs_s32_wire_frames_to_s24_across_arbitrary_splits() {
+        let spec24 = PcmSpec::new(44_100, 2, SampleFormat::S24);
+        // 3 stereo frames of S32LE wire data (3 * 2 * 4 = 24 wire bytes -> 3 * 2 * 3 = 18 packed bytes)
+        let samples_s24: [i32; 6] = [100_000, -100_000, 8_388_607, -8_388_608, 0, -1];
+        let mut wire = Vec::new();
+        for &s in &samples_s24 {
+            wire.extend_from_slice(&(s << 8).to_le_bytes());
+        }
+
+        // Feed in adversarial non-aligned chunks (3, 4, 2, 7, 5, 3 bytes)
+        let mut pending = Vec::new();
+        let mut packed = Vec::new();
+        for split in [
+            &wire[0..3],
+            &wire[3..7],
+            &wire[7..9],
+            &wire[9..16],
+            &wire[16..21],
+            &wire[21..24],
+        ] {
+            if let Some(chunk) = decode_pw_record_wire_chunk(&mut pending, split, &spec24) {
+                assert_eq!(chunk.len() % spec24.bytes_per_frame(), 0);
+                packed.extend_from_slice(&chunk);
+            }
+        }
+        assert!(pending.is_empty());
+        assert_eq!(packed.len(), 18);
+
+        for (i, &expected) in samples_s24.iter().enumerate() {
+            let b = &packed[i * 3..i * 3 + 3];
+            let sign = if b[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+            assert_eq!(i32::from_le_bytes([b[0], b[1], b[2], sign]), expected);
+        }
     }
 
     #[test]
@@ -2994,7 +3055,7 @@ mod tests {
         let args = build_multi_pw_record_args("pipewire_recorder_multi_1234_1", &spec);
         assert!(args.contains(&"--raw".to_string()));
         assert!(!args.contains(&"--target".to_string()));
-        assert!(args.windows(2).any(|w| w == ["--format", "s24"]));
+        assert!(args.windows(2).any(|w| w == ["--format", "s32"]));
         assert!(args.windows(2).any(|w| w == ["--rate", "48000"]));
         assert!(args.windows(2).any(|w| w == ["--channels", "5"]));
         assert!(
@@ -3008,6 +3069,7 @@ mod tests {
         let props: serde_json::Value = serde_json::from_str(&args[p_idx + 1]).unwrap();
         assert_eq!(props["node.name"], "pipewire_recorder_multi_1234_1");
         assert_eq!(props["node.autoconnect"], false);
+        assert_eq!(props["node.dont-fallback"], true);
         assert_eq!(props["stream.dont-remix"], true);
         assert_eq!(props["channelmix.disable"], true);
         assert_eq!(props["dither.method"], "none");

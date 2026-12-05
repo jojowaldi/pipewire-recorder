@@ -2548,6 +2548,13 @@ async fn run_daemon_inner(
                                         }
                                     }
                                     None => {
+                                        if let Some((pw, _)) = active_pw.take() {
+                                            debug!(
+                                                target = %poll_target,
+                                                "Stopping pw-record because target PipeWire node disappeared"
+                                            );
+                                            pw.stop().await;
+                                        }
                                         if is_configured_target {
                                             routed_stream = None;
                                         }
