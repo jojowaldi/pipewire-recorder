@@ -70,3 +70,6 @@ error:
   empty_manual_recording:
     en: "manual recording captured no audio"
     de: "manuelle Aufnahme enthält kein Audio"
+  no_ports_for_target:
+    en: "no capturable PipeWire ports found for \"%{target}\""
+    de: "keine aufnehmbaren PipeWire-Ports für „%{target}“ gefunden"

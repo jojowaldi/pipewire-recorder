@@ -17,7 +17,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::audio::negotiate_pcm_spec;
-use crate::config::{Config, ConfigFormat, OutputFormat, normalize_language, pick_language};
+use crate::config::{
+    Config, ConfigFormat, MultiStreamLayout, OutputFormat, normalize_language, pick_language,
+};
 use crate::index::RecordedIndex;
 use crate::mpris::{find_active_player_bus, list_mpris_players, query_player_snapshot};
 use crate::pipewire::{
@@ -164,6 +166,24 @@ enum Commands {
         /// Start with recording paused (can be enabled later via IPC)
         #[arg(long)]
         paused: bool,
+    },
+    /// Record one or more PipeWire targets directly into a single file (Ctrl+C or --duration to stop)
+    Record {
+        /// PipeWire target matcher (repeatable; defaults to manual.default_targets or stream.pipewire_target)
+        #[arg(long = "target")]
+        targets: Vec<String>,
+        /// Multi-stream output layout (separate-channels, multi-track, mix-down)
+        #[arg(long, value_enum)]
+        layout: Option<MultiStreamLayout>,
+        /// Optional title metadata for the recording
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional explicit output file path (defaults to output_dir)
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Optional automatic stop duration in seconds
+        #[arg(long)]
+        duration: Option<u64>,
     },
     /// Show or persistently toggle external metadata enrichment in the active config file
     Enrichment {
@@ -352,6 +372,13 @@ async fn main() -> Result<()> {
             }
             recorder::run_daemon(cfg, cfg_path).await
         }
+        Commands::Record {
+            targets,
+            layout,
+            title,
+            output,
+            duration,
+        } => recorder::run_manual_record_cli(cfg, targets, layout, title, output, duration).await,
         Commands::Enrichment { action } => cmd_enrichment(&cfg, &cfg_path, action),
         Commands::Enrich {
             path,
@@ -583,6 +610,18 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
     );
     println!("Target MPRIS player : {}", cfg.stream.mpris_player);
     println!("Target PW stream    : {}", cfg.stream.pipewire_target);
+    if cfg.manual.default_targets.is_empty() {
+        println!(
+            "Manual defaults     : (fallback to stream.pipewire_target, layout={})",
+            cfg.manual.layout
+        );
+    } else {
+        println!(
+            "Manual defaults     : [{}] (layout={})",
+            cfg.manual.default_targets.join(", "),
+            cfg.manual.layout
+        );
+    }
     match cfg.audio.format {
         OutputFormat::Flac => println!(
             "Output format       : flac (compression level {}, verify={})",
@@ -884,6 +923,63 @@ mod tests {
                 metadata: false,
                 replay_gain: false,
                 limit: Some(5),
+            })
+        ));
+
+        let record_multi = Cli::try_parse_from([
+            "pipewire-recorder",
+            "record",
+            "--target",
+            "alsa_output.pci-0000_00_1f.3.analog-stereo",
+            "--target",
+            "alsa_input.usb-microphone",
+            "--layout",
+            "separate-channels",
+            "--title",
+            "Session Notes",
+            "--output",
+            "/tmp/session.flac",
+            "--duration",
+            "60",
+        ])
+        .expect("record multi-stream flags");
+        assert!(matches!(
+            record_multi.command,
+            Some(Commands::Record {
+                ref targets,
+                layout: Some(MultiStreamLayout::SeparateChannels),
+                ref title,
+                ref output,
+                duration: Some(60),
+            }) if targets == &vec![
+                "alsa_output.pci-0000_00_1f.3.analog-stereo".to_string(),
+                "alsa_input.usb-microphone".to_string(),
+            ] && title.as_deref() == Some("Session Notes")
+              && output.as_deref() == Some(Path::new("/tmp/session.flac"))
+        ));
+
+        let record_mka =
+            Cli::try_parse_from(["pipewire-recorder", "record", "--layout", "multi-track"])
+                .expect("record --layout multi-track");
+        assert!(matches!(
+            record_mka.command,
+            Some(Commands::Record {
+                ref targets,
+                layout: Some(MultiStreamLayout::MultiTrack),
+                title: None,
+                output: None,
+                duration: None,
+            }) if targets.is_empty()
+        ));
+
+        let record_mix =
+            Cli::try_parse_from(["pipewire-recorder", "record", "--layout", "mix-down"])
+                .expect("record --layout mix-down");
+        assert!(matches!(
+            record_mix.command,
+            Some(Commands::Record {
+                layout: Some(MultiStreamLayout::MixDown),
+                ..
             })
         ));
     }

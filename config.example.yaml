@@ -114,3 +114,10 @@ enrichment:
   timeout_secs: 10
   # Re-query previously checked tracks after N days (0 = never expire automatically)
   recheck_after_days: 30
+
+# Manual & multi-stream recording defaults
+manual:
+  # Optional default targets for multi-stream manual recording (empty = uses stream.pipewire_target)
+  default_targets: []
+  # separate_channels (default), multi_track (.mka), or mix_down
+  layout: "separate_channels"

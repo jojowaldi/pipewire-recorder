@@ -1,19 +1,27 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::audio::BitExactStatus;
-use crate::config::OutputFormat;
+use crate::config::{MultiStreamLayout, OutputFormat};
 use crate::index::RecordedEntry;
 use crate::mpris::{PlaybackStatus, PlayerSnapshot};
-use crate::pipewire::PipeWireNode;
+use crate::pipewire::{ChannelSource, PipeWireNode};
 use crate::recorder::{InvalidationReason, RecordingSession};
 
-pub const IPC_CAPABILITIES: &[&str] = &["bit_exact", "silence_detection"];
+pub const IPC_CAPABILITIES: &[&str] = &["bit_exact", "silence_detection", "multi_stream"];
 
 fn default_recent_limit() -> usize {
     20
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -71,10 +79,30 @@ pub enum IpcCommand {
     },
     ListStreams,
     VerifyIndex,
-    StartManualRecording,
+    StartManualRecording {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        targets: Vec<String>,
+        #[serde(default)]
+        layout: Option<MultiStreamLayout>,
+        #[serde(default)]
+        title: Option<String>,
+    },
     StopManualRecording,
     CancelManualRecording,
-    ToggleManualRecording,
+    ToggleManualRecording {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        targets: Vec<String>,
+        #[serde(default)]
+        layout: Option<MultiStreamLayout>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    SetManualTargets {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        targets: Vec<String>,
+        #[serde(default)]
+        layout: Option<MultiStreamLayout>,
+    },
     Shutdown,
 }
 
@@ -179,6 +207,25 @@ pub enum IpcTrackStatus {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct IpcChannelSource {
+    pub target: String,
+    pub name: String,
+    pub media_class: String,
+    pub channels: Vec<u16>,
+}
+
+impl From<&ChannelSource> for IpcChannelSource {
+    fn from(src: &ChannelSource) -> Self {
+        Self {
+            target: src.target.clone(),
+            name: src.display_name.clone(),
+            media_class: src.media_class.clone(),
+            channels: src.channel_indices.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct IpcTrackState {
     pub track_id: String,
     pub title: String,
@@ -195,6 +242,8 @@ pub struct IpcTrackState {
     pub bit_exact: BitExactStatus,
     pub stream_silent: bool,
     pub silent_ms: u64,
+    pub sources: Vec<IpcChannelSource>,
+    pub layout: Option<MultiStreamLayout>,
 }
 
 impl IpcTrackState {
@@ -248,6 +297,8 @@ impl IpcTrackState {
             bit_exact: session.bit_exact.clone(),
             stream_silent,
             silent_ms,
+            sources: session.sources.iter().map(IpcChannelSource::from).collect(),
+            layout: session.layout,
         }
     }
 }
@@ -293,6 +344,8 @@ pub enum IpcEvent {
         capabilities: Vec<String>,
         recording_enabled: bool,
         manual_recording: bool,
+        manual_targets: Vec<String>,
+        manual_layout: MultiStreamLayout,
         capturing: bool,
         output_dir: String,
         output_format: OutputFormat,
@@ -497,9 +550,30 @@ mod tests {
             .expect("parse set_language null");
         assert_eq!(cmd, IpcCommand::SetLanguage { language: None });
 
+        // Legacy backwards-compatible manual recording commands (no extra fields)
         let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"start_manual_recording"}"#)
-            .expect("parse start_manual_recording");
-        assert_eq!(cmd, IpcCommand::StartManualRecording);
+            .expect("parse legacy start_manual_recording");
+        assert_eq!(
+            cmd,
+            IpcCommand::StartManualRecording {
+                targets: Vec::new(),
+                layout: None,
+                title: None,
+            }
+        );
+
+        let cmd: IpcCommand = serde_json::from_str(
+            r#"{"cmd":"start_manual_recording","targets":["alsa_output.pci","alsa_input.usb"],"layout":"multi_track","title":"Session Notes"}"#,
+        )
+        .expect("parse extended start_manual_recording");
+        assert_eq!(
+            cmd,
+            IpcCommand::StartManualRecording {
+                targets: vec!["alsa_output.pci".to_string(), "alsa_input.usb".to_string(),],
+                layout: Some(MultiStreamLayout::MultiTrack),
+                title: Some("Session Notes".to_string()),
+            }
+        );
 
         let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"stop_manual_recording"}"#)
             .expect("parse stop_manual_recording");
@@ -510,8 +584,86 @@ mod tests {
         assert_eq!(cmd, IpcCommand::CancelManualRecording);
 
         let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"toggle_manual_recording"}"#)
-            .expect("parse toggle_manual_recording");
-        assert_eq!(cmd, IpcCommand::ToggleManualRecording);
+            .expect("parse legacy toggle_manual_recording");
+        assert_eq!(
+            cmd,
+            IpcCommand::ToggleManualRecording {
+                targets: Vec::new(),
+                layout: None,
+                title: None,
+            }
+        );
+
+        let cmd: IpcCommand = serde_json::from_str(
+            r#"{"cmd":"toggle_manual_recording","targets":["mic"],"layout":"mix_down","title":"Quick Note"}"#,
+        )
+        .expect("parse extended toggle_manual_recording");
+        assert_eq!(
+            cmd,
+            IpcCommand::ToggleManualRecording {
+                targets: vec!["mic".to_string()],
+                layout: Some(MultiStreamLayout::MixDown),
+                title: Some("Quick Note".to_string()),
+            }
+        );
+
+        let cmd: IpcCommand = serde_json::from_str(
+            r#"{"cmd":"set_manual_targets","targets":["sink","mic"],"layout":"separate_channels"}"#,
+        )
+        .expect("parse set_manual_targets with layout");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetManualTargets {
+                targets: vec!["sink".to_string(), "mic".to_string()],
+                layout: Some(MultiStreamLayout::SeparateChannels),
+            }
+        );
+
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_manual_targets","targets":["sink"]}"#)
+                .expect("parse set_manual_targets without layout");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetManualTargets {
+                targets: vec!["sink".to_string()],
+                layout: None,
+            }
+        );
+
+        // Explicit JSON null for targets degrades cleanly to empty Vec
+        let cmd: IpcCommand = serde_json::from_str(
+            r#"{"cmd":"start_manual_recording","targets":null,"layout":null,"title":null}"#,
+        )
+        .expect("parse start_manual_recording with null targets");
+        assert_eq!(
+            cmd,
+            IpcCommand::StartManualRecording {
+                targets: Vec::new(),
+                layout: None,
+                title: None,
+            }
+        );
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"toggle_manual_recording","targets":null}"#)
+                .expect("parse toggle_manual_recording with null targets");
+        assert_eq!(
+            cmd,
+            IpcCommand::ToggleManualRecording {
+                targets: Vec::new(),
+                layout: None,
+                title: None,
+            }
+        );
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_manual_targets","targets":null}"#)
+                .expect("parse set_manual_targets with null targets");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetManualTargets {
+                targets: Vec::new(),
+                layout: None,
+            }
+        );
 
         let cmd: IpcCommand =
             serde_json::from_str(r#"{"cmd":"set_bit_exact_strict","enabled":true}"#)
@@ -555,6 +707,53 @@ mod tests {
         assert_eq!(state.bit_exact, BitExactStatus::Verified);
         assert!(!state.stream_silent);
         assert_eq!(state.silent_ms, 0);
+        assert!(state.sources.is_empty());
+        assert_eq!(state.layout, None);
+
+        // Multi-stream manual session exposes sources & layout
+        let sources = vec![
+            ChannelSource {
+                target: "alsa_output.pci".to_string(),
+                node_id: 42,
+                serial: 100,
+                display_name: "System Output".to_string(),
+                media_class: "Audio/Sink".to_string(),
+                channel_indices: vec![0, 1],
+                channel_names: vec!["FL".into(), "FR".into()],
+            },
+            ChannelSource {
+                target: "alsa_input.usb".to_string(),
+                node_id: 130,
+                serial: 200,
+                display_name: "USB Mic".to_string(),
+                media_class: "Audio/Source".to_string(),
+                channel_indices: vec![2],
+                channel_names: vec!["MONO".into()],
+            },
+        ];
+        let multi_spec = crate::audio::PcmSpec::new(48_000, 3, crate::audio::SampleFormat::S24);
+        let multi_meta = crate::mpris::TrackMetadata::manual_fallback("Session", 1_700_000_001);
+        let multi_session = RecordingSession::new_manual_multi(
+            multi_meta,
+            false,
+            true,
+            multi_spec,
+            BitExactStatus::Unverified,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+            sources,
+            Some(MultiStreamLayout::SeparateChannels),
+        );
+        let multi_state = IpcTrackState::from_session(&multi_session, false, false, true);
+        assert_eq!(multi_state.channels, 3);
+        assert_eq!(
+            multi_state.layout,
+            Some(MultiStreamLayout::SeparateChannels)
+        );
+        assert_eq!(multi_state.sources.len(), 2);
+        assert_eq!(multi_state.sources[0].name, "System Output");
+        assert_eq!(multi_state.sources[0].channels, vec![0, 1]);
+        assert_eq!(multi_state.sources[1].name, "USB Mic");
+        assert_eq!(multi_state.sources[1].channels, vec![2]);
     }
 
     #[test]
@@ -587,6 +786,8 @@ mod tests {
             capabilities: IPC_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
             recording_enabled: true,
             manual_recording: true,
+            manual_targets: vec!["alsa_output.pci".to_string(), "alsa_input.usb".to_string()],
+            manual_layout: MultiStreamLayout::MultiTrack,
             capturing: true,
             output_dir: "/tmp".to_string(),
             output_format: OutputFormat::Flac,
@@ -624,8 +825,13 @@ mod tests {
         assert_eq!(val["type"], "snapshot");
         assert_eq!(
             val["capabilities"],
-            serde_json::json!(["bit_exact", "silence_detection"])
+            serde_json::json!(["bit_exact", "silence_detection", "multi_stream"])
         );
+        assert_eq!(
+            val["manual_targets"],
+            serde_json::json!(["alsa_output.pci", "alsa_input.usb"])
+        );
+        assert_eq!(val["manual_layout"], "multi_track");
         assert_eq!(val["bit_exact_strict"], true);
         assert_eq!(val["silence_detection_enabled"], true);
         assert_eq!(

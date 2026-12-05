@@ -263,6 +263,10 @@ pub fn sanitize_component(raw: &str) -> String {
 }
 
 pub fn render_track_path(config: &Config, meta: &TrackMetadata) -> PathBuf {
+    render_track_path_with_ext(config, meta, config.audio.format.extension())
+}
+
+pub fn render_track_path_with_ext(config: &Config, meta: &TrackMetadata, ext: &str) -> PathBuf {
     let artist = sanitize_component(meta.primary_artist());
     let album_artist = sanitize_component(meta.primary_album_artist());
     let album = sanitize_component(if meta.album.trim().is_empty() {
@@ -278,7 +282,6 @@ pub fn render_track_path(config: &Config, meta: &TrackMetadata) -> PathBuf {
         .map(|d| d.to_string())
         .unwrap_or_else(|| "1".to_string());
 
-    let ext = config.audio.format.extension();
     let trimmed_template = config.path_template.trim();
     let base_template = if let Some(prefix) = trimmed_template.strip_suffix(".{ext}") {
         prefix
@@ -330,12 +333,22 @@ pub fn render_track_path(config: &Config, meta: &TrackMetadata) -> PathBuf {
     PathBuf::from(os)
 }
 
+#[cfg(test)]
 pub fn unique_track_path(
     config: &Config,
     meta: &TrackMetadata,
     reserved: &HashSet<PathBuf>,
 ) -> PathBuf {
-    let base = render_track_path(config, meta);
+    unique_track_path_with_ext(config, meta, config.audio.format.extension(), reserved)
+}
+
+pub fn unique_track_path_with_ext(
+    config: &Config,
+    meta: &TrackMetadata,
+    ext: &str,
+    reserved: &HashSet<PathBuf>,
+) -> PathBuf {
+    let base = render_track_path_with_ext(config, meta, ext);
     if !base.exists() && !reserved.contains(&base) {
         return base;
     }

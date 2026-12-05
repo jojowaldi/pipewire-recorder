@@ -9,10 +9,11 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
-use crate::audio::{PcmSpec, SampleFormat, convert_f32le_to_s24le};
-use crate::config::{Config, OutputFormat};
+use crate::audio::{PcmSpec, SampleFormat, convert_f32le_to_s24le, mixdown_to_stereo};
+use crate::config::{Config, MultiStreamLayout, OutputFormat};
 use crate::enrichment::EnrichedMetadata;
 use crate::mpris::TrackMetadata;
+use crate::pipewire::ChannelSource;
 
 pub struct CoverArtCache {
     max_entries: usize,
@@ -289,11 +290,181 @@ fn binary_in_path(name: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(name)))
 }
 
+pub fn has_ffmpeg_in_path() -> bool {
+    binary_in_path("ffmpeg")
+}
+
 pub fn check_tool_in_path(name: &str) -> Result<()> {
     if !binary_in_path(name) {
         anyhow::bail!("required tool '{name}' is not installed or not on PATH");
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiStreamEncodingPlan {
+    SeparateChannels(OutputFormat),
+    MultiTrackMka,
+    MixDown(OutputFormat),
+}
+
+impl MultiStreamEncodingPlan {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::SeparateChannels(fmt) | Self::MixDown(fmt) => fmt.extension(),
+            Self::MultiTrackMka => "mka",
+        }
+    }
+}
+
+/// Resolve the effective multi-stream encoding plan and optional fallback notice.
+/// Handles FLAC >8-channel and lossy channel limits cleanly.
+pub fn resolve_multi_stream_plan(
+    format: OutputFormat,
+    layout: MultiStreamLayout,
+    total_channels: u16,
+    sources: &[ChannelSource],
+    ffmpeg_available: bool,
+) -> (MultiStreamEncodingPlan, Option<String>) {
+    let can_mka = ffmpeg_available
+        && total_channels <= 63
+        && !sources.is_empty()
+        && sources.iter().all(|s| !s.channel_indices.is_empty());
+    let all_sources_fit_flac = sources.iter().all(|s| s.channel_indices.len() <= 8);
+
+    match layout {
+        MultiStreamLayout::MixDown => (MultiStreamEncodingPlan::MixDown(format), None),
+        MultiStreamLayout::MultiTrack => {
+            if can_mka {
+                (MultiStreamEncodingPlan::MultiTrackMka, None)
+            } else {
+                (
+                    MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Wav),
+                    Some(format!(
+                        "Multi-track .mka unavailable ({total_channels}ch, ffmpeg_available={ffmpeg_available}); falling back to multi-channel WAV (WAVEFORMATEXTENSIBLE)"
+                    )),
+                )
+            }
+        }
+        MultiStreamLayout::SeparateChannels => {
+            let max_channels: u16 = match format {
+                OutputFormat::Wav => u16::MAX,
+                OutputFormat::Opus => 255,
+                OutputFormat::Flac | OutputFormat::M4a => 8,
+                OutputFormat::Mp3 | OutputFormat::Ogg => 2,
+            };
+            if total_channels <= max_channels {
+                (MultiStreamEncodingPlan::SeparateChannels(format), None)
+            } else if can_mka && all_sources_fit_flac {
+                (
+                    MultiStreamEncodingPlan::MultiTrackMka,
+                    Some(format!(
+                        "{} supports at most {max_channels} channels ({total_channels} captured); falling back to multi-track .mka (lossless FLAC per track)",
+                        format.as_str().to_ascii_uppercase()
+                    )),
+                )
+            } else {
+                (
+                    MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Wav),
+                    Some(format!(
+                        "{} supports at most {max_channels} channels ({total_channels} captured); falling back to multi-channel WAV (WAVEFORMATEXTENSIBLE)",
+                        format.as_str().to_ascii_uppercase()
+                    )),
+                )
+            }
+        }
+    }
+}
+
+pub fn check_multi_stream_plan_requirements(plan: MultiStreamEncodingPlan) -> Result<()> {
+    match plan {
+        MultiStreamEncodingPlan::SeparateChannels(fmt) | MultiStreamEncodingPlan::MixDown(fmt) => {
+            check_format_requirements(fmt)
+        }
+        MultiStreamEncodingPlan::MultiTrackMka => check_tool_in_path("ffmpeg"),
+    }
+}
+
+fn format_channel_range(indices: &[u16]) -> String {
+    if indices.is_empty() {
+        return String::new();
+    }
+    if indices.len() == 1 {
+        return indices[0].to_string();
+    }
+    let is_contiguous = indices.windows(2).all(|w| w[1] == w[0].saturating_add(1));
+    if is_contiguous {
+        format!("{}-{}", indices[0], indices[indices.len() - 1])
+    } else {
+        indices
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+pub fn format_stream_layout_tag(sources: &[ChannelSource]) -> Option<String> {
+    let mut parts = Vec::new();
+    for src in sources {
+        if src.channel_indices.is_empty() {
+            continue;
+        }
+        let range = format_channel_range(&src.channel_indices);
+        let name = sanitize_tag_value(&src.display_name);
+        let display = if name.is_empty() {
+            sanitize_tag_value(&src.target)
+        } else {
+            name
+        };
+        let names = if src.channel_names.len() == src.channel_indices.len() {
+            src.channel_names
+                .iter()
+                .map(|s| sanitize_tag_value(s))
+                .collect::<Vec<_>>()
+                .join(",")
+        } else {
+            src.channel_indices
+                .iter()
+                .map(|c| format!("AUX{c}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        parts.push(format!("{range}:{display} ({names})"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(";"))
+    }
+}
+
+pub fn build_channel_source_tags(sources: &[ChannelSource]) -> Vec<(String, String)> {
+    let mut tags = Vec::new();
+    if let Some(layout) = format_stream_layout_tag(sources) {
+        tags.push(("STREAM_LAYOUT".to_string(), layout));
+    }
+    for src in sources {
+        let name = sanitize_tag_value(&src.display_name);
+        let display = if name.is_empty() {
+            sanitize_tag_value(&src.target)
+        } else {
+            name
+        };
+        for (i, &ch_idx) in src.channel_indices.iter().enumerate() {
+            let ch_name = src
+                .channel_names
+                .get(i)
+                .map(|s| sanitize_tag_value(s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("AUX{ch_idx}"));
+            tags.push((
+                format!("CHANNEL_{ch_idx}_SOURCE"),
+                format!("{display} ({ch_name})"),
+            ));
+        }
+    }
+    tags
 }
 
 pub fn check_format_requirements(format: OutputFormat) -> Result<()> {
@@ -516,6 +687,7 @@ fn build_vorbis_picture_block_b64(cover_bytes: &[u8], ext: &str) -> String {
     encode_base64(&block)
 }
 
+#[cfg(test)]
 pub async fn encode_and_tag_audio(
     pcm_bytes: &[u8],
     spec: &PcmSpec,
@@ -525,11 +697,81 @@ pub async fn encode_and_tag_audio(
     cover_bytes: Option<&[u8]>,
     enriched: Option<&EnrichedMetadata>,
 ) -> Result<()> {
-    check_format_requirements(config.audio.format)?;
+    encode_and_tag_audio_with_layout(
+        pcm_bytes,
+        spec,
+        meta,
+        config,
+        output_path,
+        cover_bytes,
+        enriched,
+        &[],
+        MultiStreamLayout::SeparateChannels,
+    )
+    .await?;
+    Ok(())
+}
 
-    let parent = output_path
-        .parent()
-        .context("output path has no parent directory")?;
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub async fn encode_and_tag_audio_with_layout(
+    pcm_bytes: &[u8],
+    spec: &PcmSpec,
+    meta: &TrackMetadata,
+    config: &Config,
+    output_path: &Path,
+    cover_bytes: Option<&[u8]>,
+    enriched: Option<&EnrichedMetadata>,
+    sources: &[ChannelSource],
+    layout: MultiStreamLayout,
+) -> Result<MultiStreamEncodingPlan> {
+    let (plan, notice) = resolve_multi_stream_plan(
+        config.audio.format,
+        layout,
+        spec.channels,
+        sources,
+        has_ffmpeg_in_path(),
+    );
+    if let Some(msg) = notice {
+        tracing::info!("{msg}");
+    }
+    encode_and_tag_audio_with_plan(
+        pcm_bytes,
+        spec,
+        meta,
+        config,
+        output_path,
+        cover_bytes,
+        enriched,
+        sources,
+        plan,
+    )
+    .await?;
+    Ok(plan)
+}
+
+fn resolve_output_parent(output_path: &Path) -> &Path {
+    match output_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn encode_and_tag_audio_with_plan(
+    pcm_bytes: &[u8],
+    spec: &PcmSpec,
+    meta: &TrackMetadata,
+    config: &Config,
+    output_path: &Path,
+    cover_bytes: Option<&[u8]>,
+    enriched: Option<&EnrichedMetadata>,
+    sources: &[ChannelSource],
+    plan: MultiStreamEncodingPlan,
+) -> Result<()> {
+    check_multi_stream_plan_requirements(plan)?;
+
+    let parent = resolve_output_parent(output_path);
     tokio::fs::create_dir_all(parent)
         .await
         .with_context(|| format!("failed to create directory {}", parent.display()))?;
@@ -542,37 +784,68 @@ pub async fn encode_and_tag_audio(
             .unwrap_or_default()
             .as_nanos()
     );
-    let ext = config.audio.format.extension();
+    let ext = plan.extension();
     let tmp_output = parent.join(format!(".tmp-{unique}.{ext}"));
 
-    let res = match config.audio.format {
-        OutputFormat::Flac => {
-            write_temp_flac_and_tags(
+    let extra_tags: Vec<(String, String)> = match plan {
+        MultiStreamEncodingPlan::SeparateChannels(_)
+            if sources.len() > 1 || (!sources.is_empty() && spec.channels > 2) =>
+        {
+            build_channel_source_tags(sources)
+        }
+        MultiStreamEncodingPlan::MixDown(_) if sources.len() > 1 => {
+            if let Some(layout_tag) = format_stream_layout_tag(sources) {
+                vec![("STREAM_LAYOUT".to_string(), layout_tag)]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+
+    let res = match plan {
+        MultiStreamEncodingPlan::SeparateChannels(fmt) => {
+            encode_single_stream_to_temp(
                 pcm_bytes,
                 spec,
                 meta,
                 config,
-                &tmp_output,
-                &unique,
-                cover_bytes,
-                enriched,
-            )
-            .await
-        }
-        OutputFormat::Wav => {
-            write_temp_wav_and_tags(pcm_bytes, spec, meta, &tmp_output, enriched).await
-        }
-        OutputFormat::Mp3 | OutputFormat::Opus | OutputFormat::Ogg | OutputFormat::M4a => {
-            write_temp_ffmpeg_and_tags(
-                pcm_bytes,
-                spec,
-                meta,
-                config,
+                fmt,
                 &tmp_output,
                 parent,
                 &unique,
                 cover_bytes,
                 enriched,
+                &extra_tags,
+            )
+            .await
+        }
+        MultiStreamEncodingPlan::MixDown(fmt) => {
+            let (mixed_bytes, stereo_spec) = mixdown_to_stereo(pcm_bytes, spec, sources);
+            encode_single_stream_to_temp(
+                &mixed_bytes,
+                &stereo_spec,
+                meta,
+                config,
+                fmt,
+                &tmp_output,
+                parent,
+                &unique,
+                cover_bytes,
+                enriched,
+                &extra_tags,
+            )
+            .await
+        }
+        MultiStreamEncodingPlan::MultiTrackMka => {
+            write_temp_multitrack_mka(
+                pcm_bytes,
+                spec,
+                meta,
+                config,
+                &tmp_output,
+                enriched,
+                sources,
             )
             .await
         }
@@ -596,6 +869,57 @@ pub async fn encode_and_tag_audio(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn encode_single_stream_to_temp(
+    pcm_bytes: &[u8],
+    spec: &PcmSpec,
+    meta: &TrackMetadata,
+    config: &Config,
+    format: OutputFormat,
+    tmp_output: &Path,
+    parent: &Path,
+    unique: &str,
+    cover_bytes: Option<&[u8]>,
+    enriched: Option<&EnrichedMetadata>,
+    extra_tags: &[(String, String)],
+) -> Result<()> {
+    match format {
+        OutputFormat::Flac => {
+            write_temp_flac_and_tags(
+                pcm_bytes,
+                spec,
+                meta,
+                config,
+                tmp_output,
+                unique,
+                cover_bytes,
+                enriched,
+                extra_tags,
+            )
+            .await
+        }
+        OutputFormat::Wav => {
+            write_temp_wav_and_tags(pcm_bytes, spec, meta, tmp_output, enriched, extra_tags).await
+        }
+        OutputFormat::Mp3 | OutputFormat::Opus | OutputFormat::Ogg | OutputFormat::M4a => {
+            write_temp_ffmpeg_and_tags(
+                pcm_bytes,
+                spec,
+                meta,
+                config,
+                format,
+                tmp_output,
+                parent,
+                unique,
+                cover_bytes,
+                enriched,
+                extra_tags,
+            )
+            .await
+        }
+    }
+}
+
 async fn write_raw_pcm_chunks<W: AsyncWrite + Unpin>(
     writer: &mut W,
     pcm_bytes: &[u8],
@@ -617,6 +941,14 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
 
 fn wav_channel_mask(spec: &PcmSpec) -> u32 {
     if !spec.channel_positions.is_empty() {
+        // Explicit AUX channel positions denote discrete unmapped channels (dwChannelMask = 0)
+        if spec
+            .channel_positions
+            .iter()
+            .any(|p| p.trim().to_ascii_uppercase().starts_with("AUX"))
+        {
+            return 0;
+        }
         let mut mask = 0u32;
         let mut all_known = true;
         for pos in &spec.channel_positions {
@@ -798,6 +1130,7 @@ async fn write_temp_wav_and_tags(
     meta: &TrackMetadata,
     tmp_wav: &Path,
     enriched: Option<&EnrichedMetadata>,
+    extra_tags: &[(String, String)],
 ) -> Result<()> {
     let data_bytes_len = pcm_bytes.len() as u64;
 
@@ -820,6 +1153,16 @@ async fn write_temp_wav_and_tags(
     }
     if !resolved.genres.is_empty() {
         push_riff_info_chunk(&mut info_items, b"IGNR", &resolved.genres.join("; "));
+    }
+    let mut comment_parts = resolved.comments.clone();
+    for (key, val) in extra_tags {
+        let clean_val = sanitize_tag_value(val);
+        if !clean_val.is_empty() {
+            comment_parts.push(format!("{key}={clean_val}"));
+        }
+    }
+    if !comment_parts.is_empty() {
+        push_riff_info_chunk(&mut info_items, b"ICMT", &comment_parts.join(" | "));
     }
 
     let list_chunk_len = if info_items.is_empty() {
@@ -940,6 +1283,7 @@ fn build_ffmetadata_content(
     meta: &TrackMetadata,
     enriched: Option<&EnrichedMetadata>,
     cover_bytes_and_ext: Option<(&[u8], &str)>,
+    extra_tags: &[(String, String)],
 ) -> String {
     let mut out = String::from(";FFMETADATA1\n");
     for (key, val) in collect_ffmpeg_tags(meta, enriched) {
@@ -947,6 +1291,15 @@ fn build_ffmetadata_content(
         out.push('=');
         out.push_str(&escape_ffmetadata_value(&val));
         out.push('\n');
+    }
+    for (key, val) in extra_tags {
+        let clean = sanitize_tag_value(val);
+        if !clean.is_empty() {
+            out.push_str(key);
+            out.push('=');
+            out.push_str(&escape_ffmetadata_value(&clean));
+            out.push('\n');
+        }
     }
     if let Some((bytes, ext)) = cover_bytes_and_ext {
         let pic_b64 = build_vorbis_picture_block_b64(bytes, ext);
@@ -957,16 +1310,18 @@ fn build_ffmetadata_content(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ffmpeg_args(
     spec: &PcmSpec,
     meta: &TrackMetadata,
     enriched: Option<&EnrichedMetadata>,
     config: &Config,
+    format: OutputFormat,
     tmp_output: &Path,
     cover_path: Option<&Path>,
     meta_path: Option<&Path>,
+    extra_tags: &[(String, String)],
 ) -> Vec<String> {
-    let format = config.audio.format;
     let rate = spec.sample_rate.max(1).to_string();
     let channels = spec.channels.max(1).to_string();
     let bitrate = format!("{}k", format.clamp_bitrate(config.audio.bitrate_kbps));
@@ -1041,6 +1396,10 @@ fn build_ffmpeg_args(
                 "-b:a".to_string(),
                 bitrate,
             ]);
+            if spec.channels > 2 {
+                // Opus mapping family 255 supports arbitrary discrete unmapped channels (3..255ch)
+                args.extend(["-mapping_family".to_string(), "255".to_string()]);
+            }
         }
         OutputFormat::Ogg => {
             args.extend([
@@ -1069,6 +1428,13 @@ fn build_ffmpeg_args(
             args.push("-metadata".to_string());
             args.push(format!("{key}={val}"));
         }
+        for (key, val) in extra_tags {
+            let clean = sanitize_tag_value(val);
+            if !clean.is_empty() {
+                args.push("-metadata".to_string());
+                args.push(format!("{key}={clean}"));
+            }
+        }
     }
 
     args.push(tmp_output.to_string_lossy().to_string());
@@ -1081,11 +1447,13 @@ async fn write_temp_ffmpeg_and_tags(
     spec: &PcmSpec,
     meta: &TrackMetadata,
     config: &Config,
+    format: OutputFormat,
     tmp_output: &Path,
     parent: &Path,
     unique: &str,
     cover_bytes: Option<&[u8]>,
     enriched: Option<&EnrichedMetadata>,
+    extra_tags: &[(String, String)],
 ) -> Result<()> {
     let mut cover_tmp_path: Option<PathBuf> = None;
     let mut meta_tmp_path: Option<PathBuf> = None;
@@ -1094,7 +1462,7 @@ async fn write_temp_ffmpeg_and_tags(
         _ => None,
     });
 
-    if matches!(config.audio.format, OutputFormat::Mp3 | OutputFormat::M4a)
+    if matches!(format, OutputFormat::Mp3 | OutputFormat::M4a)
         && let Some((bytes, ext)) = cover_bytes_and_ext
     {
         let cover_path = parent.join(format!(".tmp-cover-{unique}.{ext}"));
@@ -1102,9 +1470,9 @@ async fn write_temp_ffmpeg_and_tags(
             .await
             .with_context(|| format!("failed writing temp cover {}", cover_path.display()))?;
         cover_tmp_path = Some(cover_path);
-    } else if matches!(config.audio.format, OutputFormat::Opus | OutputFormat::Ogg) {
+    } else if matches!(format, OutputFormat::Opus | OutputFormat::Ogg) {
         let meta_path = parent.join(format!(".tmp-meta-{unique}.txt"));
-        let content = build_ffmetadata_content(meta, enriched, cover_bytes_and_ext);
+        let content = build_ffmetadata_content(meta, enriched, cover_bytes_and_ext, extra_tags);
         tokio::fs::write(&meta_path, content)
             .await
             .with_context(|| format!("failed writing temp metadata {}", meta_path.display()))?;
@@ -1116,9 +1484,11 @@ async fn write_temp_ffmpeg_and_tags(
         meta,
         enriched,
         config,
+        format,
         tmp_output,
         cover_tmp_path.as_deref(),
         meta_tmp_path.as_deref(),
+        extra_tags,
     );
 
     let spawn_res = Command::new("ffmpeg")
@@ -1165,7 +1535,228 @@ async fn write_temp_ffmpeg_and_tags(
         let stderr = String::from_utf8_lossy(&ffmpeg_out.stderr);
         anyhow::bail!(
             "ffmpeg encoding ({}) failed ({}): {}",
-            config.audio.format.as_str(),
+            format.as_str(),
+            ffmpeg_out.status,
+            stderr.trim()
+        );
+    }
+    write_res?;
+
+    Ok(())
+}
+
+/// Build ffmpeg arguments to demux a single multi-channel raw PCM stream into separate
+/// named lossless FLAC audio tracks inside one Matroska Audio (`.mka`) container.
+pub fn build_multitrack_mka_args(
+    spec: &PcmSpec,
+    meta: &TrackMetadata,
+    enriched: Option<&EnrichedMetadata>,
+    config: &Config,
+    tmp_output: &Path,
+    sources: &[ChannelSource],
+) -> Result<Vec<String>> {
+    let total_channels = spec.channels.max(1);
+    if total_channels > 63 {
+        anyhow::bail!("multi-track .mka supports at most 63 total channels (got {total_channels})");
+    }
+
+    let active_sources: Vec<&ChannelSource> = sources
+        .iter()
+        .filter(|s| !s.channel_indices.is_empty())
+        .collect();
+    if active_sources.is_empty() {
+        anyhow::bail!("multi-track .mka requires at least one channel source");
+    }
+
+    let rate = spec.sample_rate.max(1).to_string();
+    let compression = config.audio.flac_compression_level.min(8).to_string();
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-v".to_string(),
+        "error".to_string(),
+        "-f".to_string(),
+        spec.format.ffmpeg_format().to_string(),
+        "-ar".to_string(),
+        rate,
+        "-ac".to_string(),
+        total_channels.to_string(),
+        "-i".to_string(),
+        "pipe:0".to_string(),
+    ];
+
+    let single_passthrough = active_sources.len() == 1
+        && active_sources[0].channel_indices.len() == total_channels as usize
+        && active_sources[0]
+            .channel_indices
+            .iter()
+            .enumerate()
+            .all(|(i, &ch)| ch as usize == i);
+
+    let mut map_labels: Vec<String> = Vec::with_capacity(active_sources.len());
+
+    if single_passthrough {
+        map_labels.push("0:a".to_string());
+    } else {
+        let mut filter_parts = Vec::with_capacity(active_sources.len() + 1);
+        if active_sources.len() > 1 {
+            let split_outputs: String = (0..active_sources.len())
+                .map(|i| format!("[in{i}]"))
+                .collect();
+            filter_parts.push(format!(
+                "[0:a]asplit={}{split_outputs}",
+                active_sources.len()
+            ));
+        }
+
+        for (src_idx, src) in active_sources.iter().enumerate() {
+            for &ch in &src.channel_indices {
+                if (ch as usize) >= total_channels as usize {
+                    anyhow::bail!(
+                        "channel index {ch} for '{}' exceeds capture channel count {total_channels}",
+                        src.display_name
+                    );
+                }
+            }
+
+            let in_label = if active_sources.len() > 1 {
+                format!("[in{src_idx}]")
+            } else {
+                "[0:a]".to_string()
+            };
+            let k = src.channel_indices.len();
+            let layout = if k <= 8 {
+                format!("{k}c")
+            } else {
+                format!("{k}C")
+            };
+            let mappings: String = src
+                .channel_indices
+                .iter()
+                .enumerate()
+                .map(|(out_ch, in_ch)| format!("c{out_ch}=c{in_ch}"))
+                .collect::<Vec<_>>()
+                .join("|");
+            let out_label = format!("[s{src_idx}]");
+            filter_parts.push(format!("{in_label}pan={layout}|{mappings}{out_label}"));
+            map_labels.push(out_label);
+        }
+
+        args.push("-filter_complex".to_string());
+        args.push(filter_parts.join(";"));
+    }
+
+    for label in &map_labels {
+        args.push("-map".to_string());
+        args.push(label.clone());
+    }
+
+    let needs_strict_experimental = spec.format == SampleFormat::S32
+        && active_sources.iter().any(|s| s.channel_indices.len() <= 8);
+    if needs_strict_experimental {
+        args.extend(["-strict".to_string(), "experimental".to_string()]);
+    }
+
+    let pcm_fallback_codec = match spec.format {
+        SampleFormat::S16 => "pcm_s16le",
+        SampleFormat::S24 => "pcm_s24le",
+        SampleFormat::S32 => "pcm_s32le",
+        SampleFormat::F32 => "pcm_f32le",
+    };
+
+    for (track_idx, src) in active_sources.iter().enumerate() {
+        if src.channel_indices.len() <= 8 {
+            args.push(format!("-c:a:{track_idx}"));
+            args.push("flac".to_string());
+            args.push(format!("-compression_level:a:{track_idx}"));
+            args.push(compression.clone());
+        } else {
+            args.push(format!("-c:a:{track_idx}"));
+            args.push(pcm_fallback_codec.to_string());
+        }
+
+        let track_title = {
+            let cleaned = sanitize_tag_value(&src.display_name);
+            if cleaned.is_empty() {
+                sanitize_tag_value(&src.target)
+            } else {
+                cleaned
+            }
+        };
+        if !track_title.is_empty() {
+            args.push(format!("-metadata:s:a:{track_idx}"));
+            args.push(format!("title={track_title}"));
+        }
+    }
+
+    for (key, val) in collect_ffmpeg_tags(meta, enriched) {
+        args.push("-metadata".to_string());
+        args.push(format!("{key}={val}"));
+    }
+    if let Some(layout_tag) = format_stream_layout_tag(sources) {
+        args.push("-metadata".to_string());
+        args.push(format!("STREAM_LAYOUT={layout_tag}"));
+    }
+
+    args.extend([
+        "-f".to_string(),
+        "matroska".to_string(),
+        tmp_output.to_string_lossy().to_string(),
+    ]);
+    Ok(args)
+}
+
+async fn write_temp_multitrack_mka(
+    pcm_bytes: &[u8],
+    spec: &PcmSpec,
+    meta: &TrackMetadata,
+    config: &Config,
+    tmp_output: &Path,
+    enriched: Option<&EnrichedMetadata>,
+    sources: &[ChannelSource],
+) -> Result<()> {
+    // Convert F32 PCM to packed 24-bit integer so every FLAC track inside .mka stays lossless
+    let converted_s24;
+    let (effective_bytes, effective_spec);
+    if spec.format == SampleFormat::F32 {
+        converted_s24 = convert_f32le_to_s24le(pcm_bytes);
+        effective_bytes = converted_s24.as_slice();
+        effective_spec = PcmSpec {
+            format: SampleFormat::S24,
+            ..spec.clone()
+        };
+    } else {
+        effective_bytes = pcm_bytes;
+        effective_spec = spec.clone();
+    }
+
+    let args =
+        build_multitrack_mka_args(&effective_spec, meta, enriched, config, tmp_output, sources)?;
+
+    let mut child = Command::new("ffmpeg")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("failed to spawn ffmpeg for multi-track .mka encoding")?;
+
+    let mut stdin = child.stdin.take().context("ffmpeg missing stdin pipe")?;
+    let write_stdin = async {
+        write_raw_pcm_chunks(&mut stdin, effective_bytes)
+            .await
+            .context("failed writing PCM samples to ffmpeg stdin")?;
+        stdin.shutdown().await?;
+        drop(stdin);
+        Ok::<(), anyhow::Error>(())
+    };
+    let (write_res, ffmpeg_out) = tokio::join!(write_stdin, child.wait_with_output());
+    let ffmpeg_out = ffmpeg_out.context("failed waiting for ffmpeg multi-track encoder")?;
+    if !ffmpeg_out.status.success() {
+        let stderr = String::from_utf8_lossy(&ffmpeg_out.stderr);
+        anyhow::bail!(
+            "ffmpeg multi-track .mka encoding failed ({}): {}",
             ffmpeg_out.status,
             stderr.trim()
         );
@@ -1220,6 +1811,7 @@ async fn write_temp_flac_and_tags(
     unique: &str,
     cover_bytes: Option<&[u8]>,
     enriched: Option<&EnrichedMetadata>,
+    extra_tags: &[(String, String)],
 ) -> Result<()> {
     // If output format was switched to FLAC mid-recording while buffering IEEE float PCM,
     // convert F32 -> packed 24-bit signed LE (preserving full 24-bit float mantissa precision).
@@ -1331,6 +1923,12 @@ async fn write_temp_flac_and_tags(
         t.musicbrainz_artist_id,
     );
     push_opt(&mut tag_args, "TRACK_ID", t.track_id);
+    for (key, val) in extra_tags {
+        let clean = sanitize_tag_value(val);
+        if !clean.is_empty() {
+            tag_args.push(format!("--set-tag={key}={clean}"));
+        }
+    }
 
     let mut cover_tmp_path: Option<PathBuf> = None;
     if let Some(bytes) = cover_bytes
@@ -2097,9 +2695,11 @@ mod tests {
             &meta,
             None,
             &cfg,
+            OutputFormat::Mp3,
             Path::new("/tmp/out.mp3"),
             Some(Path::new("/tmp/cover.png")),
             None,
+            &[],
         );
         assert!(mp3_args.windows(2).any(|w| w == ["-f", "s16le"]));
         assert!(mp3_args.contains(&"libmp3lame".to_string()));
@@ -2115,9 +2715,11 @@ mod tests {
             &meta,
             None,
             &cfg,
+            OutputFormat::Opus,
             Path::new("/tmp/out.opus"),
             None,
             Some(Path::new("/tmp/meta.txt")),
+            &[],
         );
         assert!(opus_args.windows(2).any(|w| w == ["-f", "s24le"]));
         assert!(opus_args.windows(2).any(|w| w == ["-ar", "96000"]));
@@ -2126,7 +2728,7 @@ mod tests {
         assert!(opus_args.contains(&"ffmetadata".to_string()));
         assert!(opus_args.contains(&"-map_metadata:s:a:0".to_string()));
 
-        let ffmeta = build_ffmetadata_content(&meta, None, Some((TINY_PNG, "png")));
+        let ffmeta = build_ffmetadata_content(&meta, None, Some((TINY_PNG, "png")), &[]);
         assert!(ffmeta.contains("title=Song\n"));
         assert!(ffmeta.contains("METADATA_BLOCK_PICTURE="));
 
@@ -2138,9 +2740,11 @@ mod tests {
             &meta,
             None,
             &cfg,
+            OutputFormat::Ogg,
             Path::new("/tmp/out.ogg"),
             None,
             Some(Path::new("/tmp/meta.txt")),
+            &[],
         );
         assert!(ogg_args.windows(2).any(|w| w == ["-f", "f32le"]));
         assert!(ogg_args.windows(2).any(|w| w == ["-ac", "6"]));
@@ -2689,6 +3293,819 @@ mod tests {
                     "ffprobe mismatch for {name}"
                 );
             }
+        }
+    }
+
+    fn sample_multi_sources_3ch() -> Vec<ChannelSource> {
+        vec![
+            ChannelSource {
+                target: "alsa_output.pci".to_string(),
+                node_id: 42,
+                serial: 100,
+                display_name: "System Output".to_string(),
+                media_class: "Audio/Sink".to_string(),
+                channel_indices: vec![0, 1],
+                channel_names: vec!["FL".to_string(), "FR".to_string()],
+            },
+            ChannelSource {
+                target: "alsa_input.usb-mic".to_string(),
+                node_id: 130,
+                serial: 200,
+                display_name: "USB Microphone".to_string(),
+                media_class: "Audio/Source".to_string(),
+                channel_indices: vec![2],
+                channel_names: vec!["MONO".to_string()],
+            },
+        ]
+    }
+
+    fn sample_multi_sources_4ch() -> Vec<ChannelSource> {
+        vec![
+            ChannelSource {
+                target: "alsa_output.pci".to_string(),
+                node_id: 42,
+                serial: 100,
+                display_name: "System Output".to_string(),
+                media_class: "Audio/Sink".to_string(),
+                channel_indices: vec![0, 1],
+                channel_names: vec!["FL".to_string(), "FR".to_string()],
+            },
+            ChannelSource {
+                target: "alsa_input.usb-mic".to_string(),
+                node_id: 130,
+                serial: 200,
+                display_name: "USB Stereo Mic".to_string(),
+                media_class: "Audio/Source".to_string(),
+                channel_indices: vec![2, 3],
+                channel_names: vec!["FL".to_string(), "FR".to_string()],
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn multi_stream_3ch_and_4ch_flac_encode_with_channel_mapping_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let meta = TrackMetadata::manual_fallback("Session Notes", 1_700_000_000);
+
+        // 3-channel (stereo sink + mono mic) 24-bit FLAC
+        let sources_3ch = sample_multi_sources_3ch();
+        let spec_3ch = PcmSpec {
+            sample_rate: 48_000,
+            channels: 3,
+            format: SampleFormat::S24,
+            channel_positions: vec!["AUX0".into(), "AUX1".into(), "AUX2".into()],
+        };
+        let mut raw_3ch = Vec::with_capacity(480 * 3 * 3);
+        for i in 0..480i32 {
+            for ch in 0..3i32 {
+                let sample = ((i * (ch + 1) * 1000) % 4_000_000) - 2_000_000;
+                raw_3ch.extend_from_slice(&sample.to_le_bytes()[..3]);
+            }
+        }
+        let out_3ch = dir.path().join("session_3ch.flac");
+        let plan = encode_and_tag_audio_with_layout(
+            &raw_3ch,
+            &spec_3ch,
+            &meta,
+            &cfg,
+            &out_3ch,
+            None,
+            None,
+            &sources_3ch,
+            MultiStreamLayout::SeparateChannels,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            plan,
+            MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Flac)
+        );
+
+        let list_3ch = std::process::Command::new("metaflac")
+            .arg("--list")
+            .arg(&out_3ch)
+            .output()
+            .unwrap();
+        assert!(list_3ch.status.success());
+        let text_3ch = String::from_utf8_lossy(&list_3ch.stdout);
+        assert!(text_3ch.contains("channels: 3"), "text={text_3ch}");
+        assert!(
+            text_3ch.contains("STREAM_LAYOUT=0-1:System Output (FL,FR);2:USB Microphone (MONO)"),
+            "missing STREAM_LAYOUT in:\n{text_3ch}"
+        );
+        assert!(text_3ch.contains("CHANNEL_0_SOURCE=System Output (FL)"));
+        assert!(text_3ch.contains("CHANNEL_1_SOURCE=System Output (FR)"));
+        assert!(text_3ch.contains("CHANNEL_2_SOURCE=USB Microphone (MONO)"));
+
+        // 4-channel (stereo sink + stereo mic) 16-bit FLAC
+        let sources_4ch = sample_multi_sources_4ch();
+        let spec_4ch = PcmSpec {
+            sample_rate: 48_000,
+            channels: 4,
+            format: SampleFormat::S16,
+            channel_positions: vec!["AUX0".into(), "AUX1".into(), "AUX2".into(), "AUX3".into()],
+        };
+        let mut raw_4ch = Vec::with_capacity(480 * 4 * 2);
+        for i in 0..480i16 {
+            for ch in 0..4i16 {
+                raw_4ch.extend_from_slice(&(i.wrapping_mul(ch + 1) * 10).to_le_bytes());
+            }
+        }
+        let out_4ch = dir.path().join("session_4ch.flac");
+        encode_and_tag_audio_with_layout(
+            &raw_4ch,
+            &spec_4ch,
+            &meta,
+            &cfg,
+            &out_4ch,
+            None,
+            None,
+            &sources_4ch,
+            MultiStreamLayout::SeparateChannels,
+        )
+        .await
+        .unwrap();
+
+        let list_4ch = std::process::Command::new("metaflac")
+            .arg("--list")
+            .arg(&out_4ch)
+            .output()
+            .unwrap();
+        assert!(list_4ch.status.success());
+        let text_4ch = String::from_utf8_lossy(&list_4ch.stdout);
+        assert!(text_4ch.contains("channels: 4"), "text={text_4ch}");
+        assert!(
+            text_4ch.contains("STREAM_LAYOUT=0-1:System Output (FL,FR);2-3:USB Stereo Mic (FL,FR)"),
+            "missing STREAM_LAYOUT in:\n{text_4ch}"
+        );
+        assert!(text_4ch.contains("CHANNEL_3_SOURCE=USB Stereo Mic (FR)"));
+    }
+
+    #[tokio::test]
+    async fn multi_stream_4ch_wav_writes_waveformat_extensible_with_zero_mask_and_info_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.audio.format = OutputFormat::Wav;
+        let meta = TrackMetadata::manual_fallback("Quad Session", 1_700_000_000);
+        let sources = sample_multi_sources_4ch();
+        let spec = PcmSpec {
+            sample_rate: 48_000,
+            channels: 4,
+            format: SampleFormat::S24,
+            channel_positions: vec!["AUX0".into(), "AUX1".into(), "AUX2".into(), "AUX3".into()],
+        };
+        let raw = vec![0x2Au8; 480 * spec.bytes_per_frame()];
+        let out = dir.path().join("quad_aux.wav");
+
+        encode_and_tag_audio_with_layout(
+            &raw,
+            &spec,
+            &meta,
+            &cfg,
+            &out,
+            None,
+            None,
+            &sources,
+            MultiStreamLayout::SeparateChannels,
+        )
+        .await
+        .unwrap();
+
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 40);
+        assert_eq!(
+            u16::from_le_bytes(bytes[20..22].try_into().unwrap()),
+            0xFFFE,
+            "4ch WAV must use WAVEFORMATEXTENSIBLE"
+        );
+        assert_eq!(u16::from_le_bytes(bytes[22..24].try_into().unwrap()), 4);
+        assert_eq!(
+            u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
+            0,
+            "AUX multi-stream channels must set dwChannelMask = 0 (discrete)"
+        );
+        assert_eq!(&bytes[44..60], &KSDATAFORMAT_SUBTYPE_PCM);
+        let expected_layout = b"STREAM_LAYOUT=0-1:System Output (FL,FR);2-3:USB Stereo Mic (FL,FR)";
+        assert!(
+            bytes
+                .windows(expected_layout.len())
+                .any(|w| w == expected_layout),
+            "WAV LIST/INFO must embed STREAM_LAYOUT"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_track_mka_produces_named_lossless_flac_streams_in_ffprobe() {
+        if !binary_in_path("ffmpeg") || !binary_in_path("ffprobe") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let meta = TrackMetadata::manual_fallback("Podcast", 1_700_000_000);
+
+        // 3ch input: stereo System Output + mono USB Microphone
+        let sources = sample_multi_sources_3ch();
+        let spec = PcmSpec {
+            sample_rate: 48_000,
+            channels: 3,
+            format: SampleFormat::S24,
+            channel_positions: vec!["AUX0".into(), "AUX1".into(), "AUX2".into()],
+        };
+        let raw = vec![0u8; 4800 * spec.bytes_per_frame()];
+        let out = dir.path().join("podcast.mka");
+
+        let plan = encode_and_tag_audio_with_layout(
+            &raw,
+            &spec,
+            &meta,
+            &cfg,
+            &out,
+            None,
+            None,
+            &sources,
+            MultiStreamLayout::MultiTrack,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan, MultiStreamEncodingPlan::MultiTrackMka);
+        assert!(out.exists());
+
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index,codec_name,channels,sample_rate:stream_tags=title",
+                "-of",
+                "compact=p=0",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected 2 audio streams in .mka:\n{stdout}"
+        );
+        assert!(
+            lines[0].contains("codec_name=flac"),
+            "stream 0: {}",
+            lines[0]
+        );
+        assert!(lines[0].contains("channels=2"), "stream 0: {}", lines[0]);
+        assert!(
+            lines[0].contains("sample_rate=48000"),
+            "stream 0: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("tag:title=System Output"),
+            "stream 0: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("codec_name=flac"),
+            "stream 1: {}",
+            lines[1]
+        );
+        assert!(lines[1].contains("channels=1"), "stream 1: {}", lines[1]);
+        assert!(
+            lines[1].contains("tag:title=USB Microphone"),
+            "stream 1: {}",
+            lines[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn over_8_channel_flac_automatically_falls_back_to_mka_or_wav() {
+        let sources_9ch = vec![
+            ChannelSource {
+                target: "sink".to_string(),
+                node_id: 1,
+                serial: 10,
+                display_name: "System Output".to_string(),
+                media_class: "Audio/Sink".to_string(),
+                channel_indices: vec![0, 1],
+                channel_names: vec!["FL".into(), "FR".into()],
+            },
+            ChannelSource {
+                target: "interface".to_string(),
+                node_id: 2,
+                serial: 20,
+                display_name: "Audio Interface".to_string(),
+                media_class: "Audio/Source".to_string(),
+                channel_indices: vec![2, 3, 4, 5, 6, 7, 8],
+                channel_names: (0..7).map(|i| format!("AUX{i}")).collect(),
+            },
+        ];
+
+        // With ffmpeg available -> falls back to MultiTrackMka
+        let (plan_with_ffmpeg, notice_mka) = resolve_multi_stream_plan(
+            OutputFormat::Flac,
+            MultiStreamLayout::SeparateChannels,
+            9,
+            &sources_9ch,
+            true,
+        );
+        assert_eq!(plan_with_ffmpeg, MultiStreamEncodingPlan::MultiTrackMka);
+        assert_eq!(plan_with_ffmpeg.extension(), "mka");
+        assert!(notice_mka.unwrap().contains("8 channels"));
+
+        // Without ffmpeg available -> falls back to WAV (WAVEFORMATEXTENSIBLE)
+        let (plan_no_ffmpeg, notice_wav) = resolve_multi_stream_plan(
+            OutputFormat::Flac,
+            MultiStreamLayout::SeparateChannels,
+            9,
+            &sources_9ch,
+            false,
+        );
+        assert_eq!(
+            plan_no_ffmpeg,
+            MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Wav)
+        );
+        assert_eq!(plan_no_ffmpeg.extension(), "wav");
+        assert!(notice_wav.unwrap().contains("WAV"));
+
+        // End-to-end 9ch encoding when ffmpeg is installed
+        if binary_in_path("ffmpeg") && binary_in_path("ffprobe") {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = Config::default(); // format = Flac
+            let meta = TrackMetadata::manual_fallback("9ch Session", 1_700_000_000);
+            let spec_9ch = PcmSpec {
+                sample_rate: 48_000,
+                channels: 9,
+                format: SampleFormat::S16,
+                channel_positions: (0..9).map(|i| format!("AUX{i}")).collect(),
+            };
+            let raw_9ch = vec![0u8; 4800 * spec_9ch.bytes_per_frame()];
+            let out = dir.path().join("fallback_9ch.mka");
+            let actual_plan = encode_and_tag_audio_with_layout(
+                &raw_9ch,
+                &spec_9ch,
+                &meta,
+                &cfg,
+                &out,
+                None,
+                None,
+                &sources_9ch,
+                MultiStreamLayout::SeparateChannels,
+            )
+            .await
+            .unwrap();
+            assert_eq!(actual_plan, MultiStreamEncodingPlan::MultiTrackMka);
+
+            let probe = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a",
+                    "-show_entries",
+                    "stream=codec_name,channels:stream_tags=title",
+                    "-of",
+                    "compact=p=0",
+                ])
+                .arg(&out)
+                .output()
+                .unwrap();
+            assert!(probe.status.success());
+            let stdout = String::from_utf8_lossy(&probe.stdout);
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert_eq!(
+                lines.len(),
+                2,
+                "expected 2 tracks in 9ch fallback .mka:\n{stdout}"
+            );
+            assert!(lines[0].contains("channels=2"));
+            assert!(lines[1].contains("channels=7"));
+        }
+    }
+
+    #[tokio::test]
+    async fn mix_down_layout_encodes_valid_stereo_flac_without_clipping() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let meta = TrackMetadata::manual_fallback("Mixdown Session", 1_700_000_000);
+        let sources = sample_multi_sources_3ch();
+        let spec = PcmSpec {
+            sample_rate: 48_000,
+            channels: 3,
+            format: SampleFormat::S16,
+            channel_positions: vec!["AUX0".into(), "AUX1".into(), "AUX2".into()],
+        };
+        let mut raw = Vec::with_capacity(4800 * 6);
+        for _ in 0..4800 {
+            raw.extend_from_slice(&30_000i16.to_le_bytes()); // sink FL
+            raw.extend_from_slice(&(-10_000i16).to_le_bytes()); // sink FR
+            raw.extend_from_slice(&30_000i16.to_le_bytes()); // mic MONO
+        }
+        let out = dir.path().join("mixdown.flac");
+        let plan = encode_and_tag_audio_with_layout(
+            &raw,
+            &spec,
+            &meta,
+            &cfg,
+            &out,
+            None,
+            None,
+            &sources,
+            MultiStreamLayout::MixDown,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan, MultiStreamEncodingPlan::MixDown(OutputFormat::Flac));
+        assert_eq!(read_flac_stream_channels_bps(&out), Some((2, 16)));
+    }
+
+    #[tokio::test]
+    async fn multi_track_mka_5ch_separates_distinct_signals_and_handles_asymmetric_channel_counts()
+    {
+        if !binary_in_path("ffmpeg") || !binary_in_path("ffprobe") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let meta = TrackMetadata::manual_fallback("5ch MultiTrack", 1_700_000_000);
+
+        // 5ch: 2ch System Output + 1ch USB Mic + 2ch Discord
+        let sources_5ch = vec![
+            ChannelSource {
+                target: "sink".to_string(),
+                node_id: 1,
+                serial: 10,
+                display_name: "System Output".to_string(),
+                media_class: "Audio/Sink".to_string(),
+                channel_indices: vec![0, 1],
+                channel_names: vec!["FL".into(), "FR".into()],
+            },
+            ChannelSource {
+                target: "mic".to_string(),
+                node_id: 2,
+                serial: 20,
+                display_name: "USB Mic".to_string(),
+                media_class: "Audio/Source".to_string(),
+                channel_indices: vec![2],
+                channel_names: vec!["MONO".into()],
+            },
+            ChannelSource {
+                target: "discord".to_string(),
+                node_id: 3,
+                serial: 30,
+                display_name: "Discord".to_string(),
+                media_class: "Stream/Output/Audio".to_string(),
+                channel_indices: vec![3, 4],
+                channel_names: vec!["FL".into(), "FR".into()],
+            },
+        ];
+
+        let spec_5ch = PcmSpec {
+            sample_rate: 48_000,
+            channels: 5,
+            format: SampleFormat::S16,
+            channel_positions: (0..5).map(|i| format!("AUX{i}")).collect(),
+        };
+        let frames = 4800usize;
+        let ch_vals: [i16; 5] = [1000, -2000, 3000, -4000, 5000];
+        let mut raw_5ch = Vec::with_capacity(frames * 5 * 2);
+        for _ in 0..frames {
+            for &val in &ch_vals {
+                raw_5ch.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+
+        let out_5ch = dir.path().join("session_5ch.mka");
+        let plan = encode_and_tag_audio_with_layout(
+            &raw_5ch,
+            &spec_5ch,
+            &meta,
+            &cfg,
+            &out_5ch,
+            None,
+            None,
+            &sources_5ch,
+            MultiStreamLayout::MultiTrack,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan, MultiStreamEncodingPlan::MultiTrackMka);
+
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index,codec_name,channels,sample_rate:stream_tags=title",
+                "-of",
+                "compact=p=0",
+            ])
+            .arg(&out_5ch)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 streams in 5ch .mka:\n{stdout}");
+        assert!(
+            lines[0].contains("codec_name=flac")
+                && lines[0].contains("channels=2")
+                && lines[0].contains("tag:title=System Output")
+        );
+        assert!(
+            lines[1].contains("codec_name=flac")
+                && lines[1].contains("channels=1")
+                && lines[1].contains("tag:title=USB Mic")
+        );
+        assert!(
+            lines[2].contains("codec_name=flac")
+                && lines[2].contains("channels=2")
+                && lines[2].contains("tag:title=Discord")
+        );
+
+        // Decode each track back to raw s16le and verify bit-exact per-channel separation
+        let expected_tracks: [(usize, Vec<i16>); 3] = [
+            (0, vec![1000, -2000]),
+            (1, vec![3000]),
+            (2, vec![-4000, 5000]),
+        ];
+        for (track_idx, expected_frame) in expected_tracks {
+            let dec = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-i",
+                    &out_5ch.to_string_lossy(),
+                    "-map",
+                    &format!("0:a:{track_idx}"),
+                    "-f",
+                    "s16le",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                dec.status.success(),
+                "ffmpeg decode failed for track {track_idx}: {}",
+                String::from_utf8_lossy(&dec.stderr)
+            );
+            let samples: Vec<i16> = dec
+                .stdout
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| i16::from_le_bytes(b))
+                .collect();
+            assert_eq!(samples.len(), frames * expected_frame.len());
+            for frame in samples.chunks_exact(expected_frame.len()) {
+                assert_eq!(
+                    frame,
+                    expected_frame.as_slice(),
+                    "track {track_idx} crosstalk"
+                );
+            }
+        }
+
+        // Also verify 7ch, 10ch, and 14ch asymmetric totals encode cleanly
+        for (total_ch, split) in [(7u16, vec![2u16, 3, 2]), (10, vec![2, 8]), (14, vec![6, 8])] {
+            let mut next = 0u16;
+            let sources: Vec<ChannelSource> = split
+                .iter()
+                .enumerate()
+                .map(|(i, &cnt)| {
+                    let indices: Vec<u16> = (next..next + cnt).collect();
+                    next += cnt;
+                    ChannelSource {
+                        target: format!("src_{i}"),
+                        node_id: i as u32 + 1,
+                        serial: (i as u32 + 1) * 10,
+                        display_name: format!("Source {i}"),
+                        media_class: "Audio/Source".to_string(),
+                        channel_names: indices.iter().map(|c| format!("AUX{c}")).collect(),
+                        channel_indices: indices,
+                    }
+                })
+                .collect();
+            let spec = PcmSpec {
+                sample_rate: 48_000,
+                channels: total_ch,
+                format: SampleFormat::S16,
+                channel_positions: (0..total_ch).map(|i| format!("AUX{i}")).collect(),
+            };
+            let raw = vec![0u8; 480 * spec.bytes_per_frame()];
+            let out = dir.path().join(format!("asym_{total_ch}ch.mka"));
+            encode_and_tag_audio_with_layout(
+                &raw,
+                &spec,
+                &meta,
+                &cfg,
+                &out,
+                None,
+                None,
+                &sources,
+                MultiStreamLayout::MultiTrack,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("multi-track {total_ch}ch failed: {e:#}"));
+            assert!(out.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_relative_output_path_resolves_parent_to_dot_without_error() {
+        assert_eq!(
+            resolve_output_parent(Path::new("session.flac")),
+            Path::new(".")
+        );
+        assert_eq!(
+            resolve_output_parent(Path::new("./session.flac")),
+            Path::new(".")
+        );
+        assert_eq!(
+            resolve_output_parent(Path::new("sub/session.flac")),
+            Path::new("sub")
+        );
+        assert_eq!(
+            resolve_output_parent(Path::new("/tmp/session.flac")),
+            Path::new("/tmp")
+        );
+        // Ensuring create_dir_all on the resolved parent for a bare filename succeeds
+        tokio::fs::create_dir_all(resolve_output_parent(Path::new("session.flac")))
+            .await
+            .expect("create_dir_all on resolved bare parent must succeed");
+    }
+
+    #[test]
+    fn ogg_separate_channels_caps_at_stereo_and_falls_back_cleanly() {
+        let sources_3ch = sample_multi_sources_3ch();
+        let (stereo_plan, stereo_notice) = resolve_multi_stream_plan(
+            OutputFormat::Ogg,
+            MultiStreamLayout::SeparateChannels,
+            2,
+            &sources_3ch[..1],
+            true,
+        );
+        assert_eq!(
+            stereo_plan,
+            MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Ogg)
+        );
+        assert!(stereo_notice.is_none());
+
+        let (mka_plan, mka_notice) = resolve_multi_stream_plan(
+            OutputFormat::Ogg,
+            MultiStreamLayout::SeparateChannels,
+            3,
+            &sources_3ch,
+            true,
+        );
+        assert_eq!(mka_plan, MultiStreamEncodingPlan::MultiTrackMka);
+        assert!(mka_notice.unwrap().contains("2 channels"));
+
+        let (wav_plan, wav_notice) = resolve_multi_stream_plan(
+            OutputFormat::Ogg,
+            MultiStreamLayout::SeparateChannels,
+            3,
+            &sources_3ch,
+            false,
+        );
+        assert_eq!(
+            wav_plan,
+            MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Wav)
+        );
+        assert!(wav_notice.unwrap().contains("WAV"));
+    }
+
+    #[tokio::test]
+    async fn multi_track_mka_handles_over_8ch_pcm_fallback_and_32bit_flac() {
+        let cfg = Config::default();
+        let meta = TrackMetadata::manual_fallback("High-Channel & 32-bit", 1_700_000_000);
+
+        // 12ch (2ch stereo + 10ch interface): track 0 uses FLAC, track 1 uses pan=10C + pcm_s24le
+        let sources_12ch = vec![
+            ChannelSource {
+                target: "sink".to_string(),
+                node_id: 1,
+                serial: 10,
+                display_name: "System Output".to_string(),
+                media_class: "Audio/Sink".to_string(),
+                channel_indices: vec![0, 1],
+                channel_names: vec!["FL".into(), "FR".into()],
+            },
+            ChannelSource {
+                target: "interface".to_string(),
+                node_id: 2,
+                serial: 20,
+                display_name: "10ch Interface".to_string(),
+                media_class: "Audio/Source".to_string(),
+                channel_indices: (2..12).collect(),
+                channel_names: (0..10).map(|i| format!("AUX{i}")).collect(),
+            },
+        ];
+        let spec_12ch = PcmSpec {
+            sample_rate: 48_000,
+            channels: 12,
+            format: SampleFormat::S24,
+            channel_positions: (0..12).map(|i| format!("AUX{i}")).collect(),
+        };
+        let args_12ch = build_multitrack_mka_args(
+            &spec_12ch,
+            &meta,
+            None,
+            &cfg,
+            Path::new("/tmp/test_12ch.mka"),
+            &sources_12ch,
+        )
+        .unwrap();
+        assert!(args_12ch.iter().any(|a| a.contains("pan=10C|c0=c2")));
+        assert!(args_12ch.windows(2).any(|w| w == ["-c:a:0", "flac"]));
+        assert!(args_12ch.windows(2).any(|w| w == ["-c:a:1", "pcm_s24le"]));
+
+        // 3ch S32: passes -strict experimental for 32-bit FLAC tracks
+        let sources_3ch = sample_multi_sources_3ch();
+        let spec_s32 = PcmSpec {
+            sample_rate: 48_000,
+            channels: 3,
+            format: SampleFormat::S32,
+            channel_positions: vec!["AUX0".into(), "AUX1".into(), "AUX2".into()],
+        };
+        let args_s32 = build_multitrack_mka_args(
+            &spec_s32,
+            &meta,
+            None,
+            &cfg,
+            Path::new("/tmp/test_s32.mka"),
+            &sources_3ch,
+        )
+        .unwrap();
+        assert!(
+            args_s32
+                .windows(2)
+                .any(|w| w == ["-strict", "experimental"])
+        );
+
+        if binary_in_path("ffmpeg") && binary_in_path("ffprobe") {
+            let dir = tempfile::tempdir().unwrap();
+
+            let raw_12ch = vec![0u8; 480 * spec_12ch.bytes_per_frame()];
+            let out_12ch = dir.path().join("session_12ch.mka");
+            encode_and_tag_audio_with_layout(
+                &raw_12ch,
+                &spec_12ch,
+                &meta,
+                &cfg,
+                &out_12ch,
+                None,
+                None,
+                &sources_12ch,
+                MultiStreamLayout::MultiTrack,
+            )
+            .await
+            .unwrap();
+            let probe = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a",
+                    "-show_entries",
+                    "stream=codec_name,channels",
+                    "-of",
+                    "compact=p=0",
+                ])
+                .arg(&out_12ch)
+                .output()
+                .unwrap();
+            assert!(probe.status.success());
+            let stdout = String::from_utf8_lossy(&probe.stdout);
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "stdout={stdout}");
+            assert!(lines[0].contains("codec_name=flac") && lines[0].contains("channels=2"));
+            assert!(lines[1].contains("codec_name=pcm_s24le") && lines[1].contains("channels=10"));
+
+            let raw_s32 = vec![0u8; 480 * spec_s32.bytes_per_frame()];
+            let out_s32 = dir.path().join("session_s32.mka");
+            encode_and_tag_audio_with_layout(
+                &raw_s32,
+                &spec_s32,
+                &meta,
+                &cfg,
+                &out_s32,
+                None,
+                None,
+                &sources_3ch,
+                MultiStreamLayout::MultiTrack,
+            )
+            .await
+            .unwrap();
+            assert!(out_s32.exists());
         }
     }
 }
