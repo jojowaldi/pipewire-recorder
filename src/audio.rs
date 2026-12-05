@@ -47,12 +47,24 @@ impl SampleFormat {
         matches!(self, Self::F32)
     }
 
-    pub fn pw_record_format(self) -> &'static str {
+    /// Format argument passed to `pw-record --raw --format`.
+    ///
+    /// PipeWire's `pw-record --raw --format s24` actually outputs 4-byte `S32LE` (`samplesize=4`)
+    /// rather than 3-byte packed `S24LE`. Requesting `s32` explicitly guarantees a deterministic
+    /// 4-byte `S32LE` wire stream across all PipeWire versions, which we then pack to 3-byte `S24LE`.
+    pub fn pw_record_wire_format(self) -> &'static str {
         match self {
             Self::S16 => "s16",
-            Self::S24 => "s24",
-            Self::S32 => "s32",
+            Self::S24 | Self::S32 => "s32",
             Self::F32 => "f32",
+        }
+    }
+
+    /// Bytes per sample emitted on stdout by `pw-record --raw` for [`Self::pw_record_wire_format`].
+    pub fn pw_record_wire_bytes_per_sample(self) -> usize {
+        match self {
+            Self::S16 => 2,
+            Self::S24 | Self::S32 | Self::F32 => 4,
         }
     }
 
@@ -91,7 +103,12 @@ impl SampleFormat {
 
 impl fmt::Display for SampleFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.pw_record_format())
+        f.write_str(match self {
+            Self::S16 => "s16",
+            Self::S24 => "s24",
+            Self::S32 => "s32",
+            Self::F32 => "f32",
+        })
     }
 }
 
@@ -125,6 +142,10 @@ impl PcmSpec {
 
     pub fn bytes_per_frame(&self) -> usize {
         (self.channels.max(1) as usize) * self.format.bytes_per_sample()
+    }
+
+    pub fn pw_record_wire_bytes_per_frame(&self) -> usize {
+        (self.channels.max(1) as usize) * self.format.pw_record_wire_bytes_per_sample()
     }
 
     pub fn bit_depth(&self) -> u16 {
@@ -665,6 +686,23 @@ pub fn convert_f32le_to_s24le(f32_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Pack 4-byte little-endian `S32LE` PCM (with 24-bit audio left-justified in bits `31..8`,
+/// as emitted by PipeWire's `pw-record --raw --format s32`/`s24`) into 3-byte packed `S24LE`.
+///
+/// Exact `S24` integer samples (`x << 8`, low byte `0x00`) round-trip bit-for-bit without loss,
+/// while sub-24-bit LSBs from float sources round cleanly without overflow.
+pub fn pack_s32le_to_s24le(s32_bytes: &[u8]) -> Vec<u8> {
+    let (chunks, _) = s32_bytes.as_chunks::<4>();
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for &chunk in chunks {
+        let s32 = i32::from_le_bytes(chunk);
+        let s24 = s32.saturating_add(128) >> 8;
+        let le = s24.to_le_bytes();
+        out.extend_from_slice(&le[..3]);
+    }
+    out
+}
+
 /// Trim leading and trailing digital silence from frame-aligned raw LE PCM bytes.
 pub fn trim_silence_bytes<'a>(
     data: &'a [u8],
@@ -860,10 +898,10 @@ mod tests {
         assert_eq!(SampleFormat::S32.bytes_per_sample(), 4);
         assert_eq!(SampleFormat::F32.bytes_per_sample(), 4);
 
-        assert_eq!(SampleFormat::S16.pw_record_format(), "s16");
-        assert_eq!(SampleFormat::S24.pw_record_format(), "s24");
-        assert_eq!(SampleFormat::S32.pw_record_format(), "s32");
-        assert_eq!(SampleFormat::F32.pw_record_format(), "f32");
+        assert_eq!(SampleFormat::S16.to_string(), "s16");
+        assert_eq!(SampleFormat::S24.to_string(), "s24");
+        assert_eq!(SampleFormat::S32.to_string(), "s32");
+        assert_eq!(SampleFormat::F32.to_string(), "f32");
 
         assert_eq!(SampleFormat::S16.ffmpeg_format(), "s16le");
         assert_eq!(SampleFormat::S24.ffmpeg_format(), "s24le");
@@ -1016,6 +1054,47 @@ mod tests {
         assert_eq!(decode_s24(5), 8_388_607);
         assert_eq!(decode_s24(6), -8_388_608);
         assert_eq!(decode_s24(7), 0);
+    }
+
+    #[test]
+    fn pack_s32le_to_s24le_roundtrips_exact_s24_and_rounds_float_lsbs() {
+        assert_eq!(SampleFormat::S16.pw_record_wire_format(), "s16");
+        assert_eq!(SampleFormat::S24.pw_record_wire_format(), "s32");
+        assert_eq!(SampleFormat::S32.pw_record_wire_format(), "s32");
+        assert_eq!(SampleFormat::F32.pw_record_wire_format(), "f32");
+        assert_eq!(SampleFormat::S16.pw_record_wire_bytes_per_sample(), 2);
+        assert_eq!(SampleFormat::S24.pw_record_wire_bytes_per_sample(), 4);
+        assert_eq!(SampleFormat::S32.pw_record_wire_bytes_per_sample(), 4);
+        assert_eq!(SampleFormat::F32.pw_record_wire_bytes_per_sample(), 4);
+
+        let exact_s24_values: [i32; 7] = [0, 1, -1, 123_456, -654_321, 8_388_607, -8_388_608];
+        let mut s32_input = Vec::new();
+        for &v in &exact_s24_values {
+            s32_input.extend_from_slice(&(v << 8).to_le_bytes());
+        }
+        // Plus full-scale i32::MAX (0x7FFFFFFF -> must saturate to i24::MAX = 8_388_607 without wrap)
+        s32_input.extend_from_slice(&i32::MAX.to_le_bytes());
+        // Plus a real float-derived S32 sample with non-zero low byte (0x041bf3b0 -> rounds to 0x041bf4)
+        s32_input.extend_from_slice(&0x041b_f3b0_i32.to_le_bytes());
+
+        let packed = pack_s32le_to_s24le(&s32_input);
+        assert_eq!(packed.len(), (exact_s24_values.len() + 2) * 3);
+
+        let decode = |idx: usize| -> i32 {
+            let b = &packed[idx * 3..idx * 3 + 3];
+            let sign = if b[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+            i32::from_le_bytes([b[0], b[1], b[2], sign])
+        };
+
+        for (i, &expected) in exact_s24_values.iter().enumerate() {
+            assert_eq!(
+                decode(i),
+                expected,
+                "exact S24 sample {expected} must round-trip bit-for-bit"
+            );
+        }
+        assert_eq!(decode(7), 8_388_607);
+        assert_eq!(decode(8), 0x0004_1bf4);
     }
 
     fn make_pcm_frames(spec: &PcmSpec, frames: usize, normalized_amp: f64) -> Vec<u8> {
