@@ -333,7 +333,7 @@ pub fn render_track_path_with_ext(config: &Config, meta: &TrackMetadata, ext: &s
     PathBuf::from(os)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn unique_track_path(
     config: &Config,
     meta: &TrackMetadata,
