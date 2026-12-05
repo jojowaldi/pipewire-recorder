@@ -809,6 +809,13 @@ pub async fn encode_and_tag_audio_with_layout(
     Ok(plan)
 }
 
+fn resolve_output_parent(output_path: &Path) -> &Path {
+    match output_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn encode_and_tag_audio_with_plan(
     pcm_bytes: &[u8],
@@ -823,9 +830,7 @@ pub async fn encode_and_tag_audio_with_plan(
 ) -> Result<()> {
     check_multi_stream_plan_requirements(plan)?;
 
-    let parent = output_path
-        .parent()
-        .context("output path has no parent directory")?;
+    let parent = resolve_output_parent(output_path);
     tokio::fs::create_dir_all(parent)
         .await
         .with_context(|| format!("failed to create directory {}", parent.display()))?;
@@ -1652,13 +1657,17 @@ pub fn build_multitrack_mka_args(
     if single_passthrough {
         map_labels.push("0:a".to_string());
     } else {
-        let mask: u64 = (1u64 << total_channels) - 1;
-        let split_outputs: String = (0..total_channels).map(|i| format!("[ch{i}]")).collect();
-        let mut filter_parts = vec![format!(
-            "[0:a]aformat=channel_layouts=0x{mask:x},channelsplit=channel_layout=0x{mask:x}{split_outputs}"
-        )];
+        let mut filter_parts = Vec::with_capacity(active_sources.len() + 1);
+        if active_sources.len() > 1 {
+            let split_outputs: String = (0..active_sources.len())
+                .map(|i| format!("[in{i}]"))
+                .collect();
+            filter_parts.push(format!(
+                "[0:a]asplit={}{split_outputs}",
+                active_sources.len()
+            ));
+        }
 
-        let mut used_channels = vec![false; total_channels as usize];
         for (src_idx, src) in active_sources.iter().enumerate() {
             for &ch in &src.channel_indices {
                 if (ch as usize) >= total_channels as usize {
@@ -1667,30 +1676,29 @@ pub fn build_multitrack_mka_args(
                         src.display_name
                     );
                 }
-                used_channels[ch as usize] = true;
             }
 
-            if src.channel_indices.len() == 1 {
-                map_labels.push(format!("[ch{}]", src.channel_indices[0]));
+            let in_label = if active_sources.len() > 1 {
+                format!("[in{src_idx}]")
             } else {
-                let inputs: String = src
-                    .channel_indices
-                    .iter()
-                    .map(|ch| format!("[ch{ch}]"))
-                    .collect();
-                let out_label = format!("[s{src_idx}]");
-                filter_parts.push(format!(
-                    "{inputs}amerge=inputs={}{out_label}",
-                    src.channel_indices.len()
-                ));
-                map_labels.push(out_label);
-            }
-        }
-
-        for (ch, used) in used_channels.iter().enumerate() {
-            if !used {
-                filter_parts.push(format!("[ch{ch}]anullsink"));
-            }
+                "[0:a]".to_string()
+            };
+            let k = src.channel_indices.len();
+            let layout = if k <= 8 {
+                format!("{k}c")
+            } else {
+                format!("{k}C")
+            };
+            let mappings: String = src
+                .channel_indices
+                .iter()
+                .enumerate()
+                .map(|(out_ch, in_ch)| format!("c{out_ch}=c{in_ch}"))
+                .collect::<Vec<_>>()
+                .join("|");
+            let out_label = format!("[s{src_idx}]");
+            filter_parts.push(format!("{in_label}pan={layout}|{mappings}{out_label}"));
+            map_labels.push(out_label);
         }
 
         args.push("-filter_complex".to_string());
@@ -3774,5 +3782,223 @@ mod tests {
         .unwrap();
         assert_eq!(plan, MultiStreamEncodingPlan::MixDown(OutputFormat::Flac));
         assert_eq!(read_flac_stream_channels_bps(&out), Some((2, 16)));
+    }
+
+    #[tokio::test]
+    async fn multi_track_mka_5ch_separates_distinct_signals_and_handles_asymmetric_channel_counts()
+    {
+        if !binary_in_path("ffmpeg") || !binary_in_path("ffprobe") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let meta = TrackMetadata::manual_fallback("5ch MultiTrack", 1_700_000_000);
+
+        // 5ch: 2ch System Output + 1ch USB Mic + 2ch Discord
+        let sources_5ch = vec![
+            ChannelSource {
+                target: "sink".to_string(),
+                node_id: 1,
+                serial: 10,
+                display_name: "System Output".to_string(),
+                media_class: "Audio/Sink".to_string(),
+                channel_indices: vec![0, 1],
+                channel_names: vec!["FL".into(), "FR".into()],
+            },
+            ChannelSource {
+                target: "mic".to_string(),
+                node_id: 2,
+                serial: 20,
+                display_name: "USB Mic".to_string(),
+                media_class: "Audio/Source".to_string(),
+                channel_indices: vec![2],
+                channel_names: vec!["MONO".into()],
+            },
+            ChannelSource {
+                target: "discord".to_string(),
+                node_id: 3,
+                serial: 30,
+                display_name: "Discord".to_string(),
+                media_class: "Stream/Output/Audio".to_string(),
+                channel_indices: vec![3, 4],
+                channel_names: vec!["FL".into(), "FR".into()],
+            },
+        ];
+
+        let spec_5ch = PcmSpec {
+            sample_rate: 48_000,
+            channels: 5,
+            format: SampleFormat::S16,
+            channel_positions: (0..5).map(|i| format!("AUX{i}")).collect(),
+        };
+        let frames = 4800usize;
+        let ch_vals: [i16; 5] = [1000, -2000, 3000, -4000, 5000];
+        let mut raw_5ch = Vec::with_capacity(frames * 5 * 2);
+        for _ in 0..frames {
+            for &val in &ch_vals {
+                raw_5ch.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+
+        let out_5ch = dir.path().join("session_5ch.mka");
+        let plan = encode_and_tag_audio_with_layout(
+            &raw_5ch,
+            &spec_5ch,
+            &meta,
+            &cfg,
+            &out_5ch,
+            None,
+            None,
+            &sources_5ch,
+            MultiStreamLayout::MultiTrack,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan, MultiStreamEncodingPlan::MultiTrackMka);
+
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index,codec_name,channels,sample_rate:stream_tags=title",
+                "-of",
+                "compact=p=0",
+            ])
+            .arg(&out_5ch)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 streams in 5ch .mka:\n{stdout}");
+        assert!(
+            lines[0].contains("codec_name=flac")
+                && lines[0].contains("channels=2")
+                && lines[0].contains("tag:title=System Output")
+        );
+        assert!(
+            lines[1].contains("codec_name=flac")
+                && lines[1].contains("channels=1")
+                && lines[1].contains("tag:title=USB Mic")
+        );
+        assert!(
+            lines[2].contains("codec_name=flac")
+                && lines[2].contains("channels=2")
+                && lines[2].contains("tag:title=Discord")
+        );
+
+        // Decode each track back to raw s16le and verify bit-exact per-channel separation
+        let expected_tracks: [(usize, Vec<i16>); 3] = [
+            (0, vec![1000, -2000]),
+            (1, vec![3000]),
+            (2, vec![-4000, 5000]),
+        ];
+        for (track_idx, expected_frame) in expected_tracks {
+            let dec = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-i",
+                    &out_5ch.to_string_lossy(),
+                    "-map",
+                    &format!("0:a:{track_idx}"),
+                    "-f",
+                    "s16le",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                dec.status.success(),
+                "ffmpeg decode failed for track {track_idx}: {}",
+                String::from_utf8_lossy(&dec.stderr)
+            );
+            let samples: Vec<i16> = dec
+                .stdout
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| i16::from_le_bytes(b))
+                .collect();
+            assert_eq!(samples.len(), frames * expected_frame.len());
+            for frame in samples.chunks_exact(expected_frame.len()) {
+                assert_eq!(
+                    frame,
+                    expected_frame.as_slice(),
+                    "track {track_idx} crosstalk"
+                );
+            }
+        }
+
+        // Also verify 7ch, 10ch, and 14ch asymmetric totals encode cleanly
+        for (total_ch, split) in [(7u16, vec![2u16, 3, 2]), (10, vec![2, 8]), (14, vec![6, 8])] {
+            let mut next = 0u16;
+            let sources: Vec<ChannelSource> = split
+                .iter()
+                .enumerate()
+                .map(|(i, &cnt)| {
+                    let indices: Vec<u16> = (next..next + cnt).collect();
+                    next += cnt;
+                    ChannelSource {
+                        target: format!("src_{i}"),
+                        node_id: i as u32 + 1,
+                        serial: (i as u32 + 1) * 10,
+                        display_name: format!("Source {i}"),
+                        media_class: "Audio/Source".to_string(),
+                        channel_names: indices.iter().map(|c| format!("AUX{c}")).collect(),
+                        channel_indices: indices,
+                    }
+                })
+                .collect();
+            let spec = PcmSpec {
+                sample_rate: 48_000,
+                channels: total_ch,
+                format: SampleFormat::S16,
+                channel_positions: (0..total_ch).map(|i| format!("AUX{i}")).collect(),
+            };
+            let raw = vec![0u8; 480 * spec.bytes_per_frame()];
+            let out = dir.path().join(format!("asym_{total_ch}ch.mka"));
+            encode_and_tag_audio_with_layout(
+                &raw,
+                &spec,
+                &meta,
+                &cfg,
+                &out,
+                None,
+                None,
+                &sources,
+                MultiStreamLayout::MultiTrack,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("multi-track {total_ch}ch failed: {e:#}"));
+            assert!(out.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_relative_output_path_resolves_parent_to_dot_without_error() {
+        assert_eq!(
+            resolve_output_parent(Path::new("session.flac")),
+            Path::new(".")
+        );
+        assert_eq!(
+            resolve_output_parent(Path::new("./session.flac")),
+            Path::new(".")
+        );
+        assert_eq!(
+            resolve_output_parent(Path::new("sub/session.flac")),
+            Path::new("sub")
+        );
+        assert_eq!(
+            resolve_output_parent(Path::new("/tmp/session.flac")),
+            Path::new("/tmp")
+        );
+        // Ensuring create_dir_all on the resolved parent for a bare filename succeeds
+        tokio::fs::create_dir_all(resolve_output_parent(Path::new("session.flac")))
+            .await
+            .expect("create_dir_all on resolved bare parent must succeed");
     }
 }

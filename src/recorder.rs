@@ -15,7 +15,9 @@ use crate::audio::{
     BitExactStatus, DEFAULT_FALLBACK_CHANNELS, PcmBuffer, PcmSpec, SilenceTracker,
     negotiate_multi_pcm_spec, negotiate_pcm_spec,
 };
-use crate::config::{Config, MultiStreamLayout, expand_path, normalize_manual_targets};
+use crate::config::{
+    Config, MultiStreamLayout, OutputFormat, expand_path, normalize_manual_targets,
+};
 use crate::enrichment::{EnrichmentClient, PROVIDER_LRCLIB, TrackLookupQuery, write_lrc_sidecar};
 use crate::index::{
     EnrichmentRecord, RecordedIndex, now_unix, render_track_path, unique_track_path_with_ext,
@@ -34,9 +36,10 @@ use crate::mpris::{
 use crate::pipewire::{
     ChannelSource, NodeState, PipeWireClockInfo, PipeWireNode, PipeWirePort, PipeWireSink,
     PipeWireSnapshot, PwLoopbackProcess, PwMultiRecorderProcess, PwRecorderProcess, PwStreamEvent,
-    build_channel_sources, clear_stream_route, enforce_node_unity_volume, evaluate_bit_exact_status,
-    find_matching_node, find_sink_by_name, list_audio_output_streams, query_pipewire_snapshot,
-    resolve_source_ports, route_stream_to_sink, set_clock_force_rate, wait_for_virtual_sink,
+    build_channel_sources, clear_stream_route, enforce_node_unity_volume,
+    evaluate_bit_exact_status, find_matching_node, find_sink_by_name, list_audio_output_streams,
+    query_pipewire_snapshot, resolve_source_ports, route_stream_to_sink, set_clock_force_rate,
+    wait_for_virtual_sink,
 };
 use crate::tagger::{
     CoverArtCache, MultiStreamEncodingPlan, check_multi_stream_plan_requirements,
@@ -3591,19 +3594,11 @@ async fn start_manual_recording(
                 .iter()
                 .map(|(_, _, ports)| ports.len() as u16)
                 .sum();
-            let node_refs: Vec<&PipeWireNode> = resolved.iter().map(|(_, n, _)| n).collect();
-            let spec = negotiate_multi_pcm_spec(
-                config,
-                &node_refs,
-                total_channels,
-                effective_layout,
-                Some(current_clock),
-            );
             let sources = build_channel_sources(&resolved);
             let (plan, _) = resolve_multi_stream_plan(
                 config.audio.format,
                 effective_layout,
-                spec.channels,
+                total_channels,
                 &sources,
                 has_ffmpeg_in_path(),
             );
@@ -3636,6 +3631,20 @@ async fn start_manual_recording(
             if let Some((old_pw, _)) = active_pw.take() {
                 old_pw.stop().await;
             }
+
+            if forced_clock_rate.is_some() {
+                maybe_restore_clock_rate(forced_clock_rate).await;
+                current_clock.force_rate = None;
+            }
+
+            let node_refs: Vec<&PipeWireNode> = resolved.iter().map(|(_, n, _)| n).collect();
+            let spec = negotiate_multi_pcm_spec(
+                config,
+                &node_refs,
+                total_channels,
+                effective_layout,
+                Some(current_clock),
+            );
 
             for (_, node, _) in &resolved {
                 if node.is_app_stream()
@@ -3952,15 +3961,23 @@ fn finalize_manual_session(
     );
 }
 
+fn is_known_audio_extension(ext: &str) -> bool {
+    OutputFormat::is_known_extension(ext) || ext.eq_ignore_ascii_case("mka")
+}
+
 fn adjust_cli_output_extension(path: PathBuf, required_ext: &str) -> PathBuf {
-    let matches_ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case(required_ext));
-    if matches_ext {
-        return path;
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case(required_ext) {
+            return path;
+        }
+        if is_known_audio_extension(ext) {
+            return path.with_extension(required_ext);
+        }
     }
-    path.with_extension(required_ext)
+    let mut os = path.into_os_string();
+    os.push(".");
+    os.push(required_ext);
+    PathBuf::from(os)
 }
 
 /// Standalone single- or multi-stream manual recording command (`pipewire-recorder record`).
@@ -4195,7 +4212,10 @@ pub async fn run_manual_record_cli(
     };
     tokio::pin!(duration_sleep);
 
-    let mut relink_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut relink_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
     relink_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -4208,9 +4228,9 @@ pub async fn run_manual_record_cli(
                 info!(duration_secs = ?duration_secs, "Reached requested manual recording duration");
                 break;
             }
-            Some(ev) = rx.recv() => {
+            ev = rx.recv() => {
                 match ev {
-                    PwStreamEvent::Bytes(bytes) => {
+                    Some(PwStreamEvent::Bytes(bytes)) => {
                         pcm.push_bytes_capped(&bytes, MAX_MANUAL_PCM_BYTES);
                         if pcm
                             .len_bytes()
@@ -4224,8 +4244,12 @@ pub async fn run_manual_record_cli(
                             break;
                         }
                     }
-                    PwStreamEvent::Ended(err_msg) => {
+                    Some(PwStreamEvent::Ended(err_msg)) => {
                         warn!(error = ?err_msg, "pw-record stream ended");
+                        break;
+                    }
+                    None => {
+                        warn!("pw-record stream channel closed");
                         break;
                     }
                 }
@@ -5854,8 +5878,21 @@ mod tests {
             PathBuf::from("/tmp/session.mka")
         );
         assert_eq!(
+            adjust_cli_output_extension(PathBuf::from("/tmp/session.mka"), "wav"),
+            PathBuf::from("/tmp/session.wav")
+        );
+        assert_eq!(
             adjust_cli_output_extension(PathBuf::from("/tmp/session"), "wav"),
             PathBuf::from("/tmp/session.wav")
+        );
+        // Non-audio dotted suffixes (e.g. dates or version tags) must be preserved, not stripped
+        assert_eq!(
+            adjust_cli_output_extension(PathBuf::from("/tmp/session.2026-12-04"), "flac"),
+            PathBuf::from("/tmp/session.2026-12-04.flac")
+        );
+        assert_eq!(
+            adjust_cli_output_extension(PathBuf::from("/tmp/session.v1"), "mka"),
+            PathBuf::from("/tmp/session.v1.mka")
         );
     }
 }

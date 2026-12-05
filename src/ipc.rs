@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -14,6 +14,14 @@ pub const IPC_CAPABILITIES: &[&str] = &["bit_exact", "silence_detection", "multi
 
 fn default_recent_limit() -> usize {
     20
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -72,7 +80,7 @@ pub enum IpcCommand {
     ListStreams,
     VerifyIndex,
     StartManualRecording {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         targets: Vec<String>,
         #[serde(default)]
         layout: Option<MultiStreamLayout>,
@@ -82,7 +90,7 @@ pub enum IpcCommand {
     StopManualRecording,
     CancelManualRecording,
     ToggleManualRecording {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         targets: Vec<String>,
         #[serde(default)]
         layout: Option<MultiStreamLayout>,
@@ -90,6 +98,7 @@ pub enum IpcCommand {
         title: Option<String>,
     },
     SetManualTargets {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         targets: Vec<String>,
         #[serde(default)]
         layout: Option<MultiStreamLayout>,
@@ -617,6 +626,41 @@ mod tests {
             cmd,
             IpcCommand::SetManualTargets {
                 targets: vec!["sink".to_string()],
+                layout: None,
+            }
+        );
+
+        // Explicit JSON null for targets degrades cleanly to empty Vec
+        let cmd: IpcCommand = serde_json::from_str(
+            r#"{"cmd":"start_manual_recording","targets":null,"layout":null,"title":null}"#,
+        )
+        .expect("parse start_manual_recording with null targets");
+        assert_eq!(
+            cmd,
+            IpcCommand::StartManualRecording {
+                targets: Vec::new(),
+                layout: None,
+                title: None,
+            }
+        );
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"toggle_manual_recording","targets":null}"#)
+                .expect("parse toggle_manual_recording with null targets");
+        assert_eq!(
+            cmd,
+            IpcCommand::ToggleManualRecording {
+                targets: Vec::new(),
+                layout: None,
+                title: None,
+            }
+        );
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_manual_targets","targets":null}"#)
+                .expect("parse set_manual_targets with null targets");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetManualTargets {
+                targets: Vec::new(),
                 layout: None,
             }
         );

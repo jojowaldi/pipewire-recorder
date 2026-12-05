@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1032,13 +1033,6 @@ pub fn parse_pw_dump_output(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
     Ok(parse_nodes_from_objects(&objects))
 }
 
-#[cfg(test)]
-pub fn parse_pw_dump_ports(json_str_raw: &str) -> Result<Vec<PipeWirePort>> {
-    let objects: Vec<RawPwObject> =
-        serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
-    Ok(parse_ports_from_objects(&objects))
-}
-
 pub fn parse_pw_dump_snapshot(json_str_raw: &str) -> Result<PipeWireSnapshot> {
     let objects: Vec<RawPwObject> =
         serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
@@ -1632,6 +1626,10 @@ pub fn build_multi_pw_record_props(node_name: &str, channels: u16) -> String {
 
 pub fn build_multi_pw_record_args(node_name: &str, spec: &PcmSpec) -> Vec<String> {
     let channels = spec.channels.max(1);
+    let channel_map = (0..channels)
+        .map(|i| format!("AUX{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
     vec![
         "--raw".to_string(),
         "--format".to_string(),
@@ -1640,6 +1638,8 @@ pub fn build_multi_pw_record_args(node_name: &str, spec: &PcmSpec) -> Vec<String
         spec.sample_rate.max(1).to_string(),
         "--channels".to_string(),
         channels.to_string(),
+        "--channel-map".to_string(),
+        channel_map,
         "--volume".to_string(),
         "1.0".to_string(),
         "-P".to_string(),
@@ -1792,6 +1792,28 @@ pub struct PwMultiRecorderProcess {
     stderr_task: tokio::task::JoinHandle<()>,
 }
 
+/// Select the PipeWire node to link for `source` during a hot-relink pass:
+/// 1. Fast path: exact `(node_id, serial)` match if still alive (not claimed by another source).
+/// 2. Fallback path: matcher search over `nodes` excluding all node IDs claimed by other sources.
+pub fn select_relink_node(
+    source: &ChannelSource,
+    nodes: &[PipeWireNode],
+    claimed_by_others: &HashSet<u32>,
+) -> Option<PipeWireNode> {
+    if let Some(exact) = nodes.iter().find(|n| {
+        n.id == source.node_id && n.serial == source.serial && !claimed_by_others.contains(&n.id)
+    }) {
+        return Some(exact.clone());
+    }
+
+    let candidates: Vec<PipeWireNode> = nodes
+        .iter()
+        .filter(|n| !claimed_by_others.contains(&n.id))
+        .cloned()
+        .collect();
+    find_matching_node(&candidates, &source.target)
+}
+
 impl PwMultiRecorderProcess {
     pub async fn spawn(
         resolved_targets: &[(String, PipeWireNode, Vec<PipeWirePort>)],
@@ -1896,21 +1918,54 @@ impl PwMultiRecorderProcess {
     /// Returns the number of newly created links.
     pub async fn relink_sources(&mut self, snapshot: &PipeWireSnapshot) -> usize {
         let mut relinked = 0usize;
-        for source in &mut self.sources {
-            let matched_node = snapshot
-                .nodes
-                .iter()
-                .find(|n| n.id == source.node_id)
-                .cloned()
-                .or_else(|| find_matching_node(&snapshot.nodes, &source.target));
 
+        // Pre-identify node IDs whose exact `(node_id, serial)` is still active for each source,
+        // so a missing source's fallback matcher can never steal another active source's node.
+        let mut active_by_source: Vec<Option<u32>> = self
+            .sources
+            .iter()
+            .map(|s| {
+                snapshot
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == s.node_id && n.serial == s.serial)
+                    .map(|n| n.id)
+            })
+            .collect();
+        let mut newly_claimed: HashSet<u32> = HashSet::new();
+
+        for idx in 0..self.sources.len() {
+            let mut claimed_by_others: HashSet<u32> = newly_claimed.clone();
+            for (other_idx, other_id) in active_by_source.iter().enumerate() {
+                if other_idx != idx
+                    && let Some(id) = *other_id
+                {
+                    claimed_by_others.insert(id);
+                }
+            }
+
+            let matched_node =
+                select_relink_node(&self.sources[idx], &snapshot.nodes, &claimed_by_others);
             let Some(node) = matched_node else {
                 continue;
             };
+            newly_claimed.insert(node.id);
+            active_by_source[idx] = Some(node.id);
 
+            let source = &mut self.sources[idx];
             let src_ports = resolve_source_ports(&node, &snapshot.ports);
             if src_ports.is_empty() {
                 continue;
+            }
+
+            if src_ports.len() != source.channel_indices.len() {
+                warn!(
+                    target = %source.target,
+                    node_id = node.id,
+                    expected_channels = source.channel_indices.len(),
+                    actual_channels = src_ports.len(),
+                    "Restarted PipeWire source exposed a different channel count than reserved AUX slots"
+                );
             }
 
             let mut node_relinked = false;
@@ -2942,6 +2997,10 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--format", "s24"]));
         assert!(args.windows(2).any(|w| w == ["--rate", "48000"]));
         assert!(args.windows(2).any(|w| w == ["--channels", "5"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--channel-map", "AUX0,AUX1,AUX2,AUX3,AUX4"])
+        );
         assert!(args.windows(2).any(|w| w == ["--volume", "1.0"]));
         assert_eq!(args.last().map(String::as_str), Some("-"));
 
@@ -2956,5 +3015,83 @@ mod tests {
             props["audio.position"],
             serde_json::json!(["AUX0", "AUX1", "AUX2", "AUX3", "AUX4"])
         );
+    }
+
+    #[test]
+    fn select_relink_node_never_steals_claimed_nodes_and_checks_serial() {
+        let make_node = |id: u32, serial: u32, name: &str| PipeWireNode {
+            id,
+            serial,
+            node_name: name.to_string(),
+            app_name: name.to_string(),
+            binary_name: name.to_ascii_lowercase(),
+            media_name: name.to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            state: NodeState::Running,
+            native_rate: Some(48_000),
+            native_channels: Some(2),
+            native_format: Some("F32P".to_string()),
+            channel_positions: vec!["FL".into(), "FR".into()],
+            channel_volumes: vec![1.0, 1.0],
+            mute: false,
+        };
+
+        let active_firefox = make_node(10, 100, "Firefox");
+        let recycled_other_app = make_node(20, 999, "Spotify"); // same id=20, different serial
+        let restarted_discord = make_node(30, 300, "Discord");
+
+        // Case 1: Missing source with a broad matcher ("Firefox") must NOT steal node 10
+        // because node 10 is claimed by another active source.
+        let missing_src = ChannelSource {
+            target: "Firefox".to_string(),
+            node_id: 99,
+            serial: 990,
+            display_name: "Firefox Tab 2".to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            channel_indices: vec![2, 3],
+            channel_names: vec!["FL".into(), "FR".into()],
+        };
+        let claimed: HashSet<u32> = [10u32].into_iter().collect();
+        assert!(
+            select_relink_node(
+                &missing_src,
+                std::slice::from_ref(&active_firefox),
+                &claimed
+            )
+            .is_none(),
+            "missing source must not steal a node claimed by another active source"
+        );
+
+        // Case 2: Recycled node ID (id=20, old serial=200 vs new serial=999 belonging to Spotify)
+        // must NOT match the fast path, and instead relinks to the restarted Discord node (id=30).
+        let discord_src = ChannelSource {
+            target: "Discord".to_string(),
+            node_id: 20,
+            serial: 200,
+            display_name: "Discord".to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            channel_indices: vec![2, 3],
+            channel_names: vec!["FL".into(), "FR".into()],
+        };
+        let nodes = vec![
+            active_firefox,
+            recycled_other_app,
+            restarted_discord.clone(),
+        ];
+        let picked = select_relink_node(&discord_src, &nodes, &claimed)
+            .expect("should fall back to restarted Discord node");
+        assert_eq!(picked.id, 30);
+        assert_eq!(picked.serial, 300);
+
+        // Case 3: Exact (id, serial) fast path returns the matching active node cleanly.
+        let active_discord_src = ChannelSource {
+            node_id: 30,
+            serial: 300,
+            ..discord_src
+        };
+        let exact = select_relink_node(&active_discord_src, &nodes, &claimed)
+            .expect("exact (id, serial) should match");
+        assert_eq!(exact.id, 30);
+        assert_eq!(exact.serial, 300);
     }
 }
