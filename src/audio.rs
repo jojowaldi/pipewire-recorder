@@ -444,21 +444,17 @@ pub fn trim_silence_bytes<'a>(
 
 pub const DEFAULT_SILENCE_THRESHOLD_DB: f32 = -80.0;
 
-fn db_to_linear(threshold_db: f32) -> f32 {
-    let db = if threshold_db.is_nan() || threshold_db >= 0.0 {
-        DEFAULT_SILENCE_THRESHOLD_DB as f64
+pub fn sanitize_silence_threshold_db(threshold_db: f32) -> f32 {
+    if threshold_db.is_nan() || threshold_db >= 0.0 {
+        DEFAULT_SILENCE_THRESHOLD_DB
     } else {
-        threshold_db as f64
-    };
-    10.0_f64.powf(db / 20.0).clamp(0.0, 1.0) as f32
+        threshold_db
+    }
 }
 
-fn linear_to_dbfs(level: f64) -> f32 {
-    if level > 0.0 && level.is_finite() {
-        (20.0 * level.log10()) as f32
-    } else {
-        f32::NEG_INFINITY
-    }
+fn db_to_linear(threshold_db: f32) -> f64 {
+    let db = sanitize_silence_threshold_db(threshold_db) as f64;
+    10.0_f64.powf(db / 20.0).clamp(0.0, 1.0)
 }
 
 fn frames_to_ms(frames: u64, sample_rate: u32) -> u64 {
@@ -469,19 +465,13 @@ fn frames_to_ms(frames: u64, sample_rate: u32) -> u64 {
 /// Zero-allocation, frame-accurate real-time PCM silence analyzer across S16, S24, S32, and F32.
 #[derive(Debug, Clone)]
 pub struct SilenceTracker {
-    threshold_linear: f32,
+    threshold_linear: f64,
     total_frames: u64,
     audible_frames: u64,
-    leading_silence_frames: u64,
     continuous_silence_frames: u64,
-    max_continuous_silence_frames: u64,
     pub audible_ms: u64,
-    pub leading_silence_ms: u64,
     pub continuous_silence_ms: u64,
-    pub max_continuous_silence_ms: u64,
     pub ever_audible: bool,
-    pub last_chunk_peak_dbfs: f32,
-    pub last_chunk_rms_dbfs: f32,
 }
 
 impl Default for SilenceTracker {
@@ -496,32 +486,20 @@ impl SilenceTracker {
             threshold_linear: db_to_linear(threshold_db),
             total_frames: 0,
             audible_frames: 0,
-            leading_silence_frames: 0,
             continuous_silence_frames: 0,
-            max_continuous_silence_frames: 0,
             audible_ms: 0,
-            leading_silence_ms: 0,
             continuous_silence_ms: 0,
-            max_continuous_silence_ms: 0,
             ever_audible: false,
-            last_chunk_peak_dbfs: f32::NEG_INFINITY,
-            last_chunk_rms_dbfs: f32::NEG_INFINITY,
         }
     }
 
     pub fn reset(&mut self) {
         self.total_frames = 0;
         self.audible_frames = 0;
-        self.leading_silence_frames = 0;
         self.continuous_silence_frames = 0;
-        self.max_continuous_silence_frames = 0;
         self.audible_ms = 0;
-        self.leading_silence_ms = 0;
         self.continuous_silence_ms = 0;
-        self.max_continuous_silence_ms = 0;
         self.ever_audible = false;
-        self.last_chunk_peak_dbfs = f32::NEG_INFINITY;
-        self.last_chunk_rms_dbfs = f32::NEG_INFINITY;
     }
 
     /// Fraction of analyzed frames that exceeded the silence threshold (`0.0..=1.0`).
@@ -545,101 +523,19 @@ impl SilenceTracker {
         }
 
         let aligned = &bytes[..chunk_frames * frame_bytes];
-        let channels = spec.channels.max(1) as usize;
-        let threshold = self.threshold_linear as f64;
-
-        let mut chunk_peak: f64 = 0.0;
-        let mut sum_sq: f64 = 0.0;
-
         for frame in aligned.chunks_exact(frame_bytes) {
-            let frame_peak = match spec.format {
-                SampleFormat::S16 => {
-                    let mut peak = 0.0_f64;
-                    for &sample_bytes in frame.as_chunks::<2>().0 {
-                        let amp =
-                            (i16::from_le_bytes(sample_bytes).unsigned_abs() as f64) / 32_768.0;
-                        sum_sq += amp * amp;
-                        if amp > peak {
-                            peak = amp;
-                        }
-                    }
-                    peak
-                }
-                SampleFormat::S24 => {
-                    let mut peak = 0.0_f64;
-                    for &sample_bytes in frame.as_chunks::<3>().0 {
-                        let raw = (sample_bytes[0] as i32)
-                            | ((sample_bytes[1] as i32) << 8)
-                            | ((sample_bytes[2] as i32) << 16);
-                        let signed = (raw << 8) >> 8;
-                        let amp = (signed.unsigned_abs() as f64) / 8_388_608.0;
-                        sum_sq += amp * amp;
-                        if amp > peak {
-                            peak = amp;
-                        }
-                    }
-                    peak
-                }
-                SampleFormat::S32 => {
-                    let mut peak = 0.0_f64;
-                    for &sample_bytes in frame.as_chunks::<4>().0 {
-                        let amp = (i32::from_le_bytes(sample_bytes).unsigned_abs() as f64)
-                            / 2_147_483_648.0;
-                        sum_sq += amp * amp;
-                        if amp > peak {
-                            peak = amp;
-                        }
-                    }
-                    peak
-                }
-                SampleFormat::F32 => {
-                    let mut peak = 0.0_f64;
-                    for &sample_bytes in frame.as_chunks::<4>().0 {
-                        let sample = f32::from_le_bytes(sample_bytes);
-                        let amp = if sample.is_finite() {
-                            (sample as f64).abs().min(1.0)
-                        } else {
-                            0.0
-                        };
-                        sum_sq += amp * amp;
-                        if amp > peak {
-                            peak = amp;
-                        }
-                    }
-                    peak
-                }
-            };
-
-            if frame_peak > chunk_peak {
-                chunk_peak = frame_peak;
-            }
-
             self.total_frames += 1;
-            if frame_peak > threshold {
+            if frame_exceeds_threshold(frame, spec.format, self.threshold_linear) {
                 self.audible_frames += 1;
                 self.ever_audible = true;
                 self.continuous_silence_frames = 0;
             } else {
-                if !self.ever_audible {
-                    self.leading_silence_frames += 1;
-                }
                 self.continuous_silence_frames += 1;
-                if self.continuous_silence_frames > self.max_continuous_silence_frames {
-                    self.max_continuous_silence_frames = self.continuous_silence_frames;
-                }
             }
         }
 
         self.audible_ms = frames_to_ms(self.audible_frames, spec.sample_rate);
-        self.leading_silence_ms = frames_to_ms(self.leading_silence_frames, spec.sample_rate);
         self.continuous_silence_ms = frames_to_ms(self.continuous_silence_frames, spec.sample_rate);
-        self.max_continuous_silence_ms =
-            frames_to_ms(self.max_continuous_silence_frames, spec.sample_rate);
-
-        let total_samples = (chunk_frames * channels) as f64;
-        let rms = (sum_sq / total_samples).sqrt();
-        self.last_chunk_peak_dbfs = linear_to_dbfs(chunk_peak);
-        self.last_chunk_rms_dbfs = linear_to_dbfs(rms);
     }
 }
 
@@ -906,14 +802,8 @@ mod tests {
             tracker.analyze_chunk(&zeros, &spec);
             assert!(!tracker.ever_audible);
             assert_eq!(tracker.audible_ms, 0);
-            assert_eq!(tracker.leading_silence_ms, 500);
             assert_eq!(tracker.continuous_silence_ms, 500);
-            assert_eq!(tracker.max_continuous_silence_ms, 500);
             assert_eq!(tracker.audible_ratio(), 0.0);
-            assert!(tracker.last_chunk_peak_dbfs.is_infinite());
-            assert!(tracker.last_chunk_peak_dbfs.is_sign_negative());
-            assert!(tracker.last_chunk_rms_dbfs.is_infinite());
-            assert!(tracker.last_chunk_rms_dbfs.is_sign_negative());
 
             // 2. Below-threshold dither/noise (-90 dBFS -> ~3.16e-5 < 1e-4)
             let quiet = make_pcm_frames(&spec, 24_000, 3.16e-5);
@@ -923,24 +813,16 @@ mod tests {
                 "format={format:?} should stay silent"
             );
             assert_eq!(tracker.audible_ms, 0);
-            assert_eq!(tracker.leading_silence_ms, 1000);
             assert_eq!(tracker.continuous_silence_ms, 1000);
-            assert_eq!(tracker.max_continuous_silence_ms, 1000);
             assert_eq!(tracker.audible_ratio(), 0.0);
-            assert!(tracker.last_chunk_peak_dbfs < -80.0);
 
             // 3. Audible signal (500 ms at -6 dBFS -> ~0.5 amplitude)
             let loud = make_pcm_frames(&spec, 24_000, 0.5);
             tracker.analyze_chunk(&loud, &spec);
             assert!(tracker.ever_audible, "format={format:?} must be audible");
             assert_eq!(tracker.audible_ms, 500);
-            // leading_silence_ms froze at 1000 ms once audio began
-            assert_eq!(tracker.leading_silence_ms, 1000);
             assert_eq!(tracker.continuous_silence_ms, 0);
-            assert_eq!(tracker.max_continuous_silence_ms, 1000);
             assert!((tracker.audible_ratio() - (1.0 / 3.0)).abs() < 1e-4);
-            assert!((tracker.last_chunk_peak_dbfs - (-6.0206)).abs() < 0.05);
-            assert!((tracker.last_chunk_rms_dbfs - (-6.0206)).abs() < 0.05);
         }
     }
 
@@ -951,51 +833,42 @@ mod tests {
 
         // 200 ms leading silence
         tracker.analyze_chunk(&make_pcm_frames(&spec, 9_600, 0.0), &spec);
-        assert_eq!(tracker.leading_silence_ms, 200);
+        assert!(!tracker.ever_audible);
         assert_eq!(tracker.continuous_silence_ms, 200);
 
-        // 500 ms audible
-        tracker.analyze_chunk(&make_pcm_frames(&spec, 24_000, 0.25), &spec);
-        assert!(tracker.ever_audible);
-        assert_eq!(tracker.leading_silence_ms, 200);
-        assert_eq!(tracker.audible_ms, 500);
-        assert_eq!(tracker.continuous_silence_ms, 0);
-        assert_eq!(tracker.max_continuous_silence_ms, 200);
-
-        // 1500 ms mid-track silence
-        tracker.analyze_chunk(&make_pcm_frames(&spec, 72_000, 0.0), &spec);
-        assert_eq!(tracker.leading_silence_ms, 200);
-        assert_eq!(tracker.continuous_silence_ms, 1500);
-        assert_eq!(tracker.max_continuous_silence_ms, 1500);
-
-        // Signal returns for 300 ms -> continuous_silence resets, max stays 1500
-        tracker.analyze_chunk(&make_pcm_frames(&spec, 14_400, 0.1), &spec);
-        assert_eq!(tracker.continuous_silence_ms, 0);
-        assert_eq!(tracker.max_continuous_silence_ms, 1500);
-        assert_eq!(tracker.audible_ms, 800);
-
-        // Another shorter 400 ms silence -> max stays 1500
-        tracker.analyze_chunk(&make_pcm_frames(&spec, 19_200, 0.0), &spec);
-        assert_eq!(tracker.continuous_silence_ms, 400);
-        assert_eq!(tracker.max_continuous_silence_ms, 1500);
-        // Total = 200 + 500 + 1500 + 300 + 400 = 2900 ms; audible = 800 ms
-        assert!((tracker.audible_ratio() - (800.0 / 2900.0)).abs() < 1e-4);
-
-        // Non-finite F32 samples (NaN/Inf) are safely treated as 0.0 without corrupting dBFS
+        // Non-finite F32 samples (NaN/Inf) are treated as silent
         let mut bad_f32 = Vec::new();
         for s in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
             bad_f32.extend_from_slice(&s.to_le_bytes());
         }
         tracker.analyze_chunk(&bad_f32, &spec);
-        assert!(tracker.last_chunk_peak_dbfs.is_infinite());
-        assert!(tracker.last_chunk_rms_dbfs.is_infinite());
+        assert!(!tracker.ever_audible);
+
+        // 500 ms audible
+        tracker.analyze_chunk(&make_pcm_frames(&spec, 24_000, 0.25), &spec);
+        assert!(tracker.ever_audible);
+        assert_eq!(tracker.audible_ms, 500);
+        assert_eq!(tracker.continuous_silence_ms, 0);
+
+        // 1500 ms mid-track silence
+        tracker.analyze_chunk(&make_pcm_frames(&spec, 72_000, 0.0), &spec);
+        assert_eq!(tracker.continuous_silence_ms, 1500);
+
+        // Signal returns for 300 ms -> continuous_silence resets
+        tracker.analyze_chunk(&make_pcm_frames(&spec, 14_400, 0.1), &spec);
+        assert_eq!(tracker.continuous_silence_ms, 0);
+        assert_eq!(tracker.audible_ms, 800);
+
+        // Another shorter 400 ms silence
+        tracker.analyze_chunk(&make_pcm_frames(&spec, 19_200, 0.0), &spec);
+        assert_eq!(tracker.continuous_silence_ms, 400);
+        // Total = 200 + 500 + 1500 + 300 + 400 = 2900 ms (+ 2 bad frames); audible = 800 ms
+        assert!((tracker.audible_ratio() - (800.0 / 2900.0)).abs() < 1e-4);
 
         tracker.reset();
         assert!(!tracker.ever_audible);
         assert_eq!(tracker.audible_ms, 0);
-        assert_eq!(tracker.leading_silence_ms, 0);
         assert_eq!(tracker.continuous_silence_ms, 0);
-        assert_eq!(tracker.max_continuous_silence_ms, 0);
         assert_eq!(tracker.audible_ratio(), 0.0);
     }
 
@@ -1010,9 +883,7 @@ mod tests {
         for _ in 0..441 {
             tracker.analyze_chunk(&silent_chunk, &spec);
         }
-        assert_eq!(tracker.leading_silence_ms, 2560);
         assert_eq!(tracker.continuous_silence_ms, 2560);
-        assert_eq!(tracker.max_continuous_silence_ms, 2560);
 
         let loud_chunk = make_pcm_frames(&spec, 256, 0.25);
         for _ in 0..441 {

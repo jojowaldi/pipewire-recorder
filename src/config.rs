@@ -432,11 +432,7 @@ impl SilenceDetectionConfig {
     }
 
     pub fn effective_threshold_db(&self) -> f32 {
-        if self.threshold_db.is_nan() || self.threshold_db >= 0.0 {
-            Self::default().threshold_db
-        } else {
-            self.threshold_db
-        }
+        crate::audio::sanitize_silence_threshold_db(self.threshold_db)
     }
 }
 
@@ -444,7 +440,7 @@ impl Default for SilenceDetectionConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            threshold_db: -80.0,
+            threshold_db: crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
             no_stream_timeout_ms: 5000,
             max_leading_silence_ms: 10000,
             max_mid_track_silence_ms: 15000,

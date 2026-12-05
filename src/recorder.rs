@@ -270,22 +270,18 @@ impl RecordingSession {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) {
+        let before = self.pcm.len_bytes();
         if self.manual {
-            let before = self.pcm.len_bytes();
             self.pcm.push_bytes_capped(bytes, MAX_MANUAL_PCM_BYTES);
-            let pushed = self.pcm.len_bytes().saturating_sub(before);
-            if pushed > 0 {
-                self.last_pcm_at = Some(Instant::now());
-                self.silence.analyze_chunk(&bytes[..pushed], &self.pcm.spec);
-            }
         } else if !self.skip_buffering && self.invalidated.is_none() {
-            let before = self.pcm.len_bytes();
             self.pcm.push_bytes(bytes);
-            let pushed = self.pcm.len_bytes().saturating_sub(before);
-            if pushed > 0 {
-                self.last_pcm_at = Some(Instant::now());
-                self.silence.analyze_chunk(&bytes[..pushed], &self.pcm.spec);
-            }
+        } else {
+            return;
+        }
+        let pushed = self.pcm.len_bytes().saturating_sub(before);
+        if pushed > 0 {
+            self.last_pcm_at = Some(Instant::now());
+            self.silence.analyze_chunk(&bytes[..pushed], &self.pcm.spec);
         }
     }
 
@@ -440,10 +436,7 @@ pub fn validate_completeness(
         let silent_ms = if !session.silence.ever_audible {
             captured_ms
         } else {
-            session
-                .silence
-                .max_continuous_silence_ms
-                .max(captured_ms.saturating_sub(session.silence.audible_ms))
+            captured_ms.saturating_sub(session.silence.audible_ms)
         };
         return Err(InvalidationReason::StreamSilent {
             silent_ms,
@@ -456,7 +449,8 @@ pub fn validate_completeness(
 
 /// Layer 1 silence check: invalidate automatic takes when no running local PipeWire node delivers
 /// audio within `no_stream_timeout_ms` at track start, or when the stream disappears/stalls
-/// mid-track for `max_mid_track_silence_ms` (e.g. switching to a remote playback device).
+/// after bytes arrived (using `max_leading_silence_ms` before audio begins, or
+/// `max_mid_track_silence_ms` mid-track).
 fn check_no_audio_stream_timeout(
     session: &mut RecordingSession,
     config: &Config,
@@ -501,7 +495,15 @@ fn check_no_audio_stream_timeout(
             });
             return true;
         }
-    } else if sd.max_mid_track_silence_ms > 0 {
+    } else {
+        let limit_ms = if !session.silence.ever_audible {
+            sd.max_leading_silence_ms
+        } else {
+            sd.max_mid_track_silence_ms
+        };
+        if limit_ms == 0 {
+            return false;
+        }
         let stall_ms = now
             .saturating_duration_since(session.last_pcm_at.unwrap_or(session.started_at))
             .as_millis() as u64;
@@ -509,13 +511,14 @@ fn check_no_audio_stream_timeout(
             .silence
             .continuous_silence_ms
             .saturating_add(stall_ms);
-        if total_silent_ms >= sd.max_mid_track_silence_ms {
+        if total_silent_ms >= limit_ms {
             warn!(
                 title = %session.meta.title,
                 stall_ms,
                 silent_ms = total_silent_ms,
+                ever_audible = session.silence.ever_audible,
                 node_state = ?current_pw_node.map(|n| n.state),
-                "Invalidating take: local PipeWire audio stream disappeared/stalled mid-track"
+                "Invalidating take: local PipeWire audio stream disappeared/stalled"
             );
             session.invalidate(InvalidationReason::StreamSilent {
                 silent_ms: total_silent_ms,
@@ -533,6 +536,7 @@ fn check_live_pcm_silence(
     session: &mut RecordingSession,
     config: &Config,
     recording_enabled: bool,
+    is_paused: bool,
 ) -> bool {
     let sd = &config.completeness.silence_detection;
     if !sd.enabled
@@ -540,21 +544,19 @@ fn check_live_pcm_silence(
         || !recording_enabled
         || session.skip_buffering
         || session.invalidated.is_some()
+        || is_paused
     {
         return false;
     }
 
-    let triggered_ms = if !session.silence.ever_audible {
-        (sd.max_leading_silence_ms > 0
-            && session.silence.leading_silence_ms >= sd.max_leading_silence_ms)
-            .then_some(session.silence.leading_silence_ms)
+    let limit_ms = if !session.silence.ever_audible {
+        sd.max_leading_silence_ms
     } else {
-        (sd.max_mid_track_silence_ms > 0
-            && session.silence.continuous_silence_ms >= sd.max_mid_track_silence_ms)
-            .then_some(session.silence.continuous_silence_ms)
+        sd.max_mid_track_silence_ms
     };
+    let silent_ms = session.silence.continuous_silence_ms;
 
-    if let Some(silent_ms) = triggered_ms {
+    if limit_ms > 0 && silent_ms >= limit_ms {
         warn!(
             title = %session.meta.title,
             silent_ms,
@@ -1391,7 +1393,12 @@ async fn run_daemon_inner(
                                 paused_since.is_some(),
                                 current_pw_node.as_ref(),
                                 Instant::now(),
-                            ) || check_live_pcm_silence(session, &config, recording_enabled))
+                            ) || check_live_pcm_silence(
+                                session,
+                                &config,
+                                recording_enabled,
+                                paused_since.is_some(),
+                            ))
                         {
                             if let Some((pw, _)) = active_pw.take() {
                                 pw.stop().await;
@@ -1784,14 +1791,18 @@ async fn run_daemon_inner(
                         let mut hit_manual_limit = false;
                         let mut invalidated_by_silence = false;
                         if let Some(ref mut session) = active_session
-                            && (session.manual || recording_enabled)
+                            && (session.manual || (recording_enabled && paused_since.is_none()))
                         {
                             session.push_bytes(&bytes);
                             if session.manual {
                                 hit_manual_limit = session.is_at_manual_limit();
                             } else {
-                                invalidated_by_silence =
-                                    check_live_pcm_silence(session, &config, recording_enabled);
+                                invalidated_by_silence = check_live_pcm_silence(
+                                    session,
+                                    &config,
+                                    recording_enabled,
+                                    paused_since.is_some(),
+                                );
                             }
                         }
                         if invalidated_by_silence {
@@ -4418,11 +4429,15 @@ mod tests {
             cfg.completeness.silence_detection.threshold_db,
         );
         leading.push_bytes(&s16_bytes(48_000, 1_500, 0));
-        assert!(!check_live_pcm_silence(&mut leading, &cfg, true));
+        assert!(!check_live_pcm_silence(&mut leading, &cfg, true, false));
         assert!(!leading.pcm.is_empty());
 
         leading.push_bytes(&s16_bytes(48_000, 600, 0));
-        assert!(check_live_pcm_silence(&mut leading, &cfg, true));
+        // Paused takes must not be invalidated by live PCM silence checks
+        assert!(!check_live_pcm_silence(&mut leading, &cfg, true, true));
+        assert!(leading.invalidated.is_none());
+
+        assert!(check_live_pcm_silence(&mut leading, &cfg, true, false));
         assert_eq!(
             leading.invalidated,
             Some(InvalidationReason::StreamSilent {
@@ -4445,19 +4460,19 @@ mod tests {
             cfg.completeness.silence_detection.threshold_db,
         );
         mid.push_bytes(&s16_bytes(48_000, 1_000, 8_000));
-        assert!(!check_live_pcm_silence(&mut mid, &cfg, true));
+        assert!(!check_live_pcm_silence(&mut mid, &cfg, true, false));
 
         mid.push_bytes(&s16_bytes(48_000, 2_500, 0));
-        assert!(!check_live_pcm_silence(&mut mid, &cfg, true));
+        assert!(!check_live_pcm_silence(&mut mid, &cfg, true, false));
 
         // Signal returns -> continuous silence resets
         mid.push_bytes(&s16_bytes(48_000, 500, 8_000));
         assert_eq!(mid.silence.continuous_silence_ms, 0);
-        assert!(!check_live_pcm_silence(&mut mid, &cfg, true));
+        assert!(!check_live_pcm_silence(&mut mid, &cfg, true, false));
 
         // Now 3_100 ms continuous mid-track silence -> invalidates
         mid.push_bytes(&s16_bytes(48_000, 3_100, 0));
-        assert!(check_live_pcm_silence(&mut mid, &cfg, true));
+        assert!(check_live_pcm_silence(&mut mid, &cfg, true, false));
         assert_eq!(
             mid.invalidated,
             Some(InvalidationReason::StreamSilent {
@@ -4573,7 +4588,7 @@ mod tests {
 
         // Prolonged PCM silence (4 seconds): NOT invalidated, PCM preserved, stream_silent == true
         session.push_bytes(&s16_bytes(48_000, 4_000, 0));
-        assert!(!check_live_pcm_silence(&mut session, &cfg, true));
+        assert!(!check_live_pcm_silence(&mut session, &cfg, true, false));
         session.invalidate(InvalidationReason::StreamSilent {
             silent_ms: 4_000,
             no_audio_stream: false,
@@ -4754,18 +4769,28 @@ mod tests {
                 .effective_threshold_db(),
         );
         s2.push_bytes(&s16_bytes(48_000, 12_000, 0));
-        assert!(!check_live_pcm_silence(&mut s2, &cfg_leading_off, true));
+        assert!(!check_live_pcm_silence(
+            &mut s2,
+            &cfg_leading_off,
+            true,
+            false
+        ));
         assert!(s2.invalidated.is_none());
 
         // 3. max_mid_track_silence_ms = 0 disables mid-track PCM silence and mid-track node stall
+        //    once audible, while a never-audible stream that stalls still obeys max_leading_silence_ms
         let mut cfg_mid_off = Config::default();
+        cfg_mid_off
+            .completeness
+            .silence_detection
+            .max_leading_silence_ms = 5_000;
         cfg_mid_off
             .completeness
             .silence_detection
             .max_mid_track_silence_ms = 0;
         let mut s3 = RecordingSession::new(
             test_meta(180_000),
-            spec,
+            spec.clone(),
             BitExactStatus::Verified,
             0,
             0,
@@ -4777,7 +4802,7 @@ mod tests {
         );
         s3.push_bytes(&s16_bytes(48_000, 1_000, 8_000));
         s3.push_bytes(&s16_bytes(48_000, 20_000, 0));
-        assert!(!check_live_pcm_silence(&mut s3, &cfg_mid_off, true));
+        assert!(!check_live_pcm_silence(&mut s3, &cfg_mid_off, true, false));
         let t_stall = s3.last_pcm_at.unwrap() + Duration::from_secs(60);
         assert!(!check_no_audio_stream_timeout(
             &mut s3,
@@ -4788,6 +4813,36 @@ mod tests {
             t_stall,
         ));
         assert!(s3.invalidated.is_none());
+
+        let mut s4 = RecordingSession::new(
+            test_meta(180_000),
+            spec,
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            cfg_mid_off
+                .completeness
+                .silence_detection
+                .effective_threshold_db(),
+        );
+        s4.push_bytes(&s16_bytes(48_000, 1_000, 0));
+        let t_leading_stall = s4.last_pcm_at.unwrap() + Duration::from_millis(4_000);
+        assert!(check_no_audio_stream_timeout(
+            &mut s4,
+            &cfg_mid_off,
+            true,
+            false,
+            None,
+            t_leading_stall,
+        ));
+        assert_eq!(
+            s4.invalidated,
+            Some(InvalidationReason::StreamSilent {
+                silent_ms: 5_000,
+                no_audio_stream: true,
+            })
+        );
     }
 
     #[tokio::test]
