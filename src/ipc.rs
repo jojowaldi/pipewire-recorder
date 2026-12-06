@@ -31,6 +31,15 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Tells an omitted field (`None`) from an explicit `null` (`Some(None)`).
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
@@ -78,6 +87,13 @@ pub enum IpcCommand {
     },
     SetOutputDir {
         output_dir: String,
+    },
+    /// Fields left out keep their current value; `spool_dir: null` resets to the default dir.
+    SetSpool {
+        #[serde(default, deserialize_with = "deserialize_present")]
+        spool_dir: Option<Option<String>>,
+        #[serde(default)]
+        threshold_mib: Option<u64>,
     },
     SetLanguage {
         #[serde(default)]
@@ -267,7 +283,8 @@ pub struct IpcTrackState {
     pub silent_ms: u64,
     pub sources: Vec<IpcChannelSource>,
     pub layout: Option<MultiStreamLayout>,
-    /// Raw PCM bytes captured so far: disk spool for manual takes, RAM for auto takes or a failed spool.
+    /// Raw PCM bytes captured so far: disk spool for manual takes, RAM for auto takes (disk once they
+    /// pass `audio.spool_threshold_mib`) or a failed spool.
     /// Always `Some` today; `Option` keeps the wire contract open for idle states (see #28).
     pub spool_bytes: Option<u64>,
 }
@@ -394,6 +411,9 @@ pub enum IpcEvent {
         silence_detection_enabled: bool,
         track_end_grace_ms: u64,
         pre_roll_ms: u64,
+        /// `audio.spool_dir` as configured; `null` = default dir.
+        spool_dir: Option<String>,
+        spool_threshold_mib: u64,
         language: String,
         enrichment_enabled: bool,
         musicbrainz: bool,
@@ -725,6 +745,32 @@ mod tests {
             .expect("parse set_pre_roll");
         assert_eq!(cmd, IpcCommand::SetPreRoll { pre_roll_ms: 1500 });
 
+        assert_eq!(
+            serde_json::from_str::<IpcCommand>(
+                r#"{"cmd":"set_spool","spool_dir":"/var/spool","threshold_mib":0}"#
+            )
+            .expect("parse set_spool"),
+            IpcCommand::SetSpool {
+                spool_dir: Some(Some("/var/spool".to_string())),
+                threshold_mib: Some(0),
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<IpcCommand>(r#"{"cmd":"set_spool","spool_dir":null}"#)
+                .expect("parse set_spool null"),
+            IpcCommand::SetSpool {
+                spool_dir: Some(None),
+                threshold_mib: None,
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<IpcCommand>(r#"{"cmd":"set_spool"}"#)
+                .expect("parse set_spool empty"),
+            IpcCommand::SetSpool {
+                spool_dir: None,
+                threshold_mib: None,
+            }
+        );
         let cmd: IpcCommand =
             serde_json::from_str(r#"{"cmd":"set_output_dir","output_dir":"~/Music/New"}"#)
                 .expect("parse set_output_dir");
@@ -1009,6 +1055,8 @@ mod tests {
             silence_detection_enabled: true,
             track_end_grace_ms: 3000,
             pre_roll_ms: 1500,
+            spool_dir: None,
+            spool_threshold_mib: 64,
             language: "en".to_string(),
             enrichment_enabled: false,
             musicbrainz: true,
@@ -1047,6 +1095,8 @@ mod tests {
         assert_eq!(val["manual_layout"], "multi_track");
         assert_eq!(val["bit_exact_strict"], true);
         assert_eq!(val["silence_detection_enabled"], true);
+        assert!(val["spool_dir"].is_null());
+        assert_eq!(val["spool_threshold_mib"], 64);
         assert_eq!(
             val["bit_exact_status"],
             serde_json::json!({"clock_resampled": {"source_rate": 44100, "graph_rate": 48000}})

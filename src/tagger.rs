@@ -10,7 +10,10 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
-use crate::audio::{PcmSpec, SampleFormat, convert_f32le_to_s24le, mixdown_to_stereo};
+use crate::audio::{
+    PCM_CHUNK_BYTES, PcmSource, PcmSpec, SampleFormat, convert_f32le_to_s24le, mixdown_to_stereo,
+    stereo_mix_spec,
+};
 use crate::config::{Config, MultiStreamLayout, OutputFormat};
 use crate::enrichment::EnrichedMetadata;
 use crate::mpris::TrackMetadata;
@@ -801,7 +804,7 @@ pub async fn encode_and_tag_audio_with_layout(
         tracing::info!("{msg}");
     }
     encode_and_tag_audio_with_plan(
-        pcm_bytes,
+        PcmSource::Bytes(pcm_bytes),
         spec,
         meta,
         config,
@@ -835,7 +838,7 @@ fn resolve_output_parent(output_path: &Path) -> &Path {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn encode_and_tag_audio_with_plan(
-    pcm_bytes: &[u8],
+    pcm: PcmSource<'_>,
     spec: &PcmSpec,
     meta: &TrackMetadata,
     config: &Config,
@@ -872,11 +875,16 @@ pub async fn encode_and_tag_audio_with_plan(
         _ => Vec::new(),
     };
 
+    let stream = PcmStream {
+        src: pcm,
+        spec,
+        mixdown: None,
+        f32_to_s24: false,
+    };
     let res = match plan {
         MultiStreamEncodingPlan::SeparateChannels(fmt) => {
             encode_single_stream_to_temp(
-                pcm_bytes,
-                spec,
+                stream,
                 meta,
                 config,
                 fmt,
@@ -890,10 +898,12 @@ pub async fn encode_and_tag_audio_with_plan(
             .await
         }
         MultiStreamEncodingPlan::MixDown(fmt) => {
-            let (mixed_bytes, stereo_spec) = mixdown_to_stereo(pcm_bytes, spec, sources);
+            let mixed = PcmStream {
+                mixdown: Some(sources),
+                ..stream
+            };
             encode_single_stream_to_temp(
-                &mixed_bytes,
-                &stereo_spec,
+                mixed,
                 meta,
                 config,
                 fmt,
@@ -907,16 +917,7 @@ pub async fn encode_and_tag_audio_with_plan(
             .await
         }
         MultiStreamEncodingPlan::MultiTrackMka => {
-            write_temp_multitrack_mka(
-                pcm_bytes,
-                spec,
-                meta,
-                config,
-                &tmp_output,
-                enriched,
-                sources,
-            )
-            .await
+            write_temp_multitrack_mka(stream, meta, config, &tmp_output, enriched, sources).await
         }
     };
 
@@ -941,8 +942,7 @@ pub async fn encode_and_tag_audio_with_plan(
 
 #[allow(clippy::too_many_arguments)]
 async fn encode_single_stream_to_temp(
-    pcm_bytes: &[u8],
-    spec: &PcmSpec,
+    stream: PcmStream<'_>,
     meta: &TrackMetadata,
     config: &Config,
     format: OutputFormat,
@@ -956,8 +956,7 @@ async fn encode_single_stream_to_temp(
     match format {
         OutputFormat::Flac => {
             write_temp_flac_and_tags(
-                pcm_bytes,
-                spec,
+                stream,
                 meta,
                 config,
                 tmp_output,
@@ -969,12 +968,11 @@ async fn encode_single_stream_to_temp(
             .await
         }
         OutputFormat::Wav => {
-            write_temp_wav_and_tags(pcm_bytes, spec, meta, tmp_output, enriched, extra_tags).await
+            write_temp_wav_and_tags(stream, meta, tmp_output, enriched, extra_tags).await
         }
         OutputFormat::Mp3 | OutputFormat::Opus | OutputFormat::Ogg | OutputFormat::M4a => {
             write_temp_ffmpeg_and_tags(
-                pcm_bytes,
-                spec,
+                stream,
                 meta,
                 config,
                 format,
@@ -990,11 +988,11 @@ async fn encode_single_stream_to_temp(
     }
 }
 
-/// Spawn `program`, stream `pcm_bytes` to its stdin and fail with its stderr on non-zero exit.
+/// Spawn `program`, stream `pcm` to its stdin and fail with its stderr on non-zero exit.
 async fn run_encoder(
     program: &str,
     args: &[String],
-    pcm_bytes: &[u8],
+    pcm: PcmStream<'_>,
     what: &str,
     failed_msg: &str,
 ) -> Result<()> {
@@ -1012,7 +1010,7 @@ async fn run_encoder(
         .take()
         .with_context(|| format!("{program} missing stdin pipe"))?;
     let write_stdin = async {
-        write_raw_pcm_chunks(&mut stdin, pcm_bytes)
+        pcm.write_to(&mut stdin)
             .await
             .with_context(|| format!("failed writing PCM samples to {program} stdin"))?;
         stdin.shutdown().await?;
@@ -1028,28 +1026,79 @@ async fn run_encoder(
     write_res
 }
 
-/// FLAC cannot take IEEE float; convert F32 to packed 24-bit signed LE, keeping full mantissa precision.
-fn f32_to_s24_if_needed<'a>(pcm_bytes: &'a [u8], spec: &PcmSpec) -> (Cow<'a, [u8]>, PcmSpec) {
-    if spec.format == SampleFormat::F32 {
-        let spec = PcmSpec {
-            format: SampleFormat::S24,
-            ..spec.clone()
-        };
-        (Cow::Owned(convert_f32le_to_s24le(pcm_bytes)), spec)
-    } else {
-        (Cow::Borrowed(pcm_bytes), spec.clone())
-    }
+/// Encoder input: PCM read in frame-aligned chunks of at most `PCM_CHUNK_BYTES` and converted
+/// chunk by chunk, so neither a spool nor a conversion ever needs a full-size copy in RAM.
+#[derive(Clone, Copy)]
+struct PcmStream<'a> {
+    src: PcmSource<'a>,
+    spec: &'a PcmSpec,
+    /// Mix all channels down to stereo (see `mixdown_to_stereo`).
+    mixdown: Option<&'a [ChannelSource]>,
+    /// FLAC cannot take IEEE float; convert F32 to packed 24-bit signed LE, keeping full mantissa precision.
+    f32_to_s24: bool,
 }
 
-async fn write_raw_pcm_chunks<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    pcm_bytes: &[u8],
-) -> std::io::Result<()> {
-    const CHUNK_BYTES: usize = 64 * 1024;
-    for chunk in pcm_bytes.chunks(CHUNK_BYTES) {
-        writer.write_all(chunk).await?;
+impl PcmStream<'_> {
+    /// Spec of the bytes `write_to` produces.
+    fn out_spec(&self) -> PcmSpec {
+        let spec = match self.mixdown {
+            Some(_) => stereo_mix_spec(self.spec),
+            None => self.spec.clone(),
+        };
+        if self.f32_to_s24 {
+            PcmSpec {
+                format: SampleFormat::S24,
+                ..spec
+            }
+        } else {
+            spec
+        }
     }
-    Ok(())
+
+    /// Converts F32 to S24 if the (mixed) output would otherwise be float.
+    fn with_f32_as_s24(self) -> Self {
+        Self {
+            f32_to_s24: self.out_spec().format == SampleFormat::F32,
+            ..self
+        }
+    }
+
+    /// Number of bytes `write_to` produces.
+    fn out_len(&self) -> u64 {
+        let mut len = self.src.len();
+        if self.mixdown.is_some() {
+            len = len / self.spec.bytes_per_frame().max(1) as u64
+                * stereo_mix_spec(self.spec).bytes_per_frame() as u64;
+        }
+        if self.f32_to_s24 {
+            len = len / 4 * 3;
+        }
+        len
+    }
+
+    // shortcut: spool reads are blocking `pread`s of 64 KiB on the async runtime (page cache, like the
+    // old mmap faults); move them to `spawn_blocking` if slow disks ever stall other tasks.
+    async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> std::io::Result<()> {
+        let frame_bytes = self.spec.bytes_per_frame().max(1);
+        // Whole frames per chunk, so per-frame conversions give the same bytes as one big pass.
+        let step = ((PCM_CHUNK_BYTES / frame_bytes).max(1) * frame_bytes) as u64;
+        let len = self.src.len();
+        let mut buf = Vec::new();
+        let mut offset = 0u64;
+        while offset < len {
+            let n = (len - offset).min(step) as usize;
+            let mut chunk = Cow::Borrowed(self.src.chunk(offset, n, &mut buf)?);
+            if let Some(sources) = self.mixdown {
+                chunk = Cow::Owned(mixdown_to_stereo(&chunk, self.spec, sources).0);
+            }
+            if self.f32_to_s24 {
+                chunk = Cow::Owned(convert_f32le_to_s24le(&chunk));
+            }
+            writer.write_all(&chunk).await?;
+            offset += n as u64;
+        }
+        Ok(())
+    }
 }
 
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
@@ -1246,14 +1295,14 @@ fn push_riff_info_chunk(info: &mut Vec<u8>, tag: &[u8; 4], value: &str) {
 }
 
 async fn write_temp_wav_and_tags(
-    pcm_bytes: &[u8],
-    spec: &PcmSpec,
+    pcm: PcmStream<'_>,
     meta: &TrackMetadata,
     tmp_wav: &Path,
     enriched: Option<&EnrichedMetadata>,
     extra_tags: &[(String, String)],
 ) -> Result<()> {
-    let data_bytes_len = pcm_bytes.len() as u64;
+    let spec = &pcm.out_spec();
+    let data_bytes_len = pcm.out_len();
 
     let resolved = ResolvedTags::from_metadata(meta, enriched);
     let mut info_items = Vec::new();
@@ -1302,12 +1351,12 @@ async fn write_temp_wav_and_tags(
         .write_all(&header)
         .await
         .with_context(|| format!("failed writing WAV header {}", tmp_wav.display()))?;
-    write_raw_pcm_chunks(&mut writer, pcm_bytes)
+    pcm.write_to(&mut writer)
         .await
         .with_context(|| format!("failed writing WAV PCM samples {}", tmp_wav.display()))?;
 
     // RIFF word alignment pad byte if data payload is odd-length
-    if pcm_bytes.len() % 2 == 1 {
+    if data_bytes_len % 2 == 1 {
         writer
             .write_all(&[0u8])
             .await
@@ -1559,8 +1608,7 @@ fn build_ffmpeg_args(
 
 #[allow(clippy::too_many_arguments)]
 async fn write_temp_ffmpeg_and_tags(
-    pcm_bytes: &[u8],
-    spec: &PcmSpec,
+    pcm: PcmStream<'_>,
     meta: &TrackMetadata,
     config: &Config,
     format: OutputFormat,
@@ -1596,7 +1644,7 @@ async fn write_temp_ffmpeg_and_tags(
     }
 
     let args = build_ffmpeg_args(
-        spec,
+        &pcm.out_spec(),
         meta,
         enriched,
         config,
@@ -1610,7 +1658,7 @@ async fn write_temp_ffmpeg_and_tags(
     let res = run_encoder(
         "ffmpeg",
         &args,
-        pcm_bytes,
+        pcm,
         "ffmpeg encoder",
         &format!("ffmpeg encoding ({})", format.extension()),
     )
@@ -1781,8 +1829,7 @@ pub fn build_multitrack_mka_args(
 }
 
 async fn write_temp_multitrack_mka(
-    pcm_bytes: &[u8],
-    spec: &PcmSpec,
+    pcm: PcmStream<'_>,
     meta: &TrackMetadata,
     config: &Config,
     tmp_output: &Path,
@@ -1790,15 +1837,15 @@ async fn write_temp_multitrack_mka(
     sources: &[ChannelSource],
 ) -> Result<()> {
     // Convert F32 PCM to packed 24-bit integer so every FLAC track inside .mka stays lossless
-    let (effective_bytes, effective_spec) = f32_to_s24_if_needed(pcm_bytes, spec);
+    let pcm = pcm.with_f32_as_s24();
 
     let args =
-        build_multitrack_mka_args(&effective_spec, meta, enriched, config, tmp_output, sources)?;
+        build_multitrack_mka_args(&pcm.out_spec(), meta, enriched, config, tmp_output, sources)?;
 
     run_encoder(
         "ffmpeg",
         &args,
-        &effective_bytes,
+        pcm,
         "ffmpeg multi-track encoder",
         "ffmpeg multi-track .mka encoding",
     )
@@ -1844,8 +1891,7 @@ fn build_flac_args(spec: &PcmSpec, config: &Config, tmp_flac: &Path) -> Result<(
 
 #[allow(clippy::too_many_arguments)]
 async fn write_temp_flac_and_tags(
-    pcm_bytes: &[u8],
-    spec: &PcmSpec,
+    pcm: PcmStream<'_>,
     meta: &TrackMetadata,
     config: &Config,
     tmp_flac: &Path,
@@ -1856,6 +1902,7 @@ async fn write_temp_flac_and_tags(
 ) -> Result<()> {
     // If output format was switched to FLAC mid-recording while buffering IEEE float PCM,
     // convert F32 -> packed 24-bit signed LE (preserving full 24-bit float mantissa precision).
+    let spec = &pcm.out_spec();
     if spec.format == SampleFormat::F32 {
         warn!(
             rate = spec.sample_rate,
@@ -1863,18 +1910,11 @@ async fn write_temp_flac_and_tags(
             "Converting in-flight F32 PCM buffer to 24-bit signed LE for FLAC encoding"
         );
     }
-    let (effective_bytes, effective_spec) = f32_to_s24_if_needed(pcm_bytes, spec);
+    let pcm = pcm.with_f32_as_s24();
 
-    let (flac_args, bps) = build_flac_args(&effective_spec, config, tmp_flac)?;
+    let (flac_args, bps) = build_flac_args(&pcm.out_spec(), config, tmp_flac)?;
 
-    run_encoder(
-        "flac",
-        &flac_args,
-        &effective_bytes,
-        "flac encoder",
-        "flac encoding",
-    )
-    .await?;
+    run_encoder("flac", &flac_args, pcm, "flac encoder", "flac encoding").await?;
 
     let mut tag_args: Vec<String> = vec!["--remove-all-tags".to_string()];
     for (_, key, vals) in ResolvedTags::from_metadata(meta, enriched).into_tag_list() {
@@ -2889,6 +2929,86 @@ mod tests {
             let converted = convert_webp_to_png(TINY_WEBP).await.unwrap();
             assert_eq!(detect_image_extension(&converted), Some("png"));
         }
+    }
+
+    #[tokio::test]
+    async fn spooled_and_ram_pcm_encode_byte_identically_across_chunk_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool_dir = dir.path().join("spool");
+        let cfg = Config::default();
+        let meta = TrackMetadata {
+            track_id: "/track/spool".to_string(),
+            title: "Spool Test".to_string(),
+            artists: vec!["Artist".to_string()],
+            length_us: 1_000_000,
+            ..Default::default()
+        };
+        // Frame sizes 24 and 9 bytes do not divide the 64 KiB chunk, so chunk edges fall mid-buffer.
+        let f32_spec = PcmSpec::new(48_000, 6, SampleFormat::F32);
+        let raw_f32: Vec<u8> = (0..20_000u32 * 6)
+            .flat_map(|i| ((((i * 7919) % 20_001) as f32 / 10_000.0) - 1.0).to_le_bytes())
+            .collect();
+        let s24_spec = PcmSpec::new(48_000, 3, SampleFormat::S24);
+        let raw_s24: Vec<u8> = (0..30_000u32 * 9).map(|i| (i * 31 % 251) as u8).collect();
+
+        let encode = async |src: PcmSource<'_>, spec: &PcmSpec, plan, name: &str| {
+            let out = dir.path().join(name);
+            encode_and_tag_audio_with_plan(src, spec, &meta, &cfg, &out, None, None, &[], plan)
+                .await
+                .unwrap();
+            std::fs::read(&out).unwrap()
+        };
+        let flac = MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Flac);
+        let wav = MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Wav);
+        let mix_flac = MultiStreamEncodingPlan::MixDown(OutputFormat::Flac);
+        let mix_wav = MultiStreamEncodingPlan::MixDown(OutputFormat::Wav);
+
+        for (spec, raw, plan, name) in [
+            (&f32_spec, &raw_f32, flac, "f32.flac"),
+            (&s24_spec, &raw_s24, wav, "s24.wav"),
+            (&f32_spec, &raw_f32, mix_flac, "mix.flac"),
+            (&f32_spec, &raw_f32, mix_wav, "mix.wav"),
+        ] {
+            let mut spool = PcmBuffer::new_spooled(spec.clone(), &spool_dir).unwrap();
+            spool.push_bytes(raw);
+            assert!(spool.is_spooled());
+            let from_ram = encode(PcmSource::Bytes(raw), spec, plan, &format!("ram-{name}")).await;
+            let from_spool = encode(spool.source(), spec, plan, &format!("spool-{name}")).await;
+            assert!(
+                from_ram == from_spool,
+                "{name}: spool output differs from RAM"
+            );
+        }
+
+        // Chunked conversion matches the old whole-buffer conversion.
+        let (mixed, stereo_spec) = mixdown_to_stereo(&raw_f32, &f32_spec, &[]);
+        let whole = encode(PcmSource::Bytes(&mixed), &stereo_spec, wav, "whole-mix.wav").await;
+        let chunked = encode(
+            PcmSource::Bytes(&raw_f32),
+            &f32_spec,
+            mix_wav,
+            "chunked-mix.wav",
+        )
+        .await;
+        assert!(
+            whole == chunked,
+            "chunked mixdown differs from whole-buffer mixdown"
+        );
+
+        let decoded = std::process::Command::new("flac")
+            .args([
+                "--silent",
+                "-d",
+                "--force-raw-format",
+                "--endian=little",
+                "--sign=signed",
+                "-c",
+            ])
+            .arg(dir.path().join("spool-f32.flac"))
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        assert!(decoded.stdout == convert_f32le_to_s24le(&raw_f32));
     }
 
     #[tokio::test]
@@ -4192,7 +4312,7 @@ mod tests {
             let raw_96k = vec![0u8; 9_600 * spec_ogg_96k.bytes_per_frame()];
             let out_ogg_96k = dir.path().join("hires_96k.ogg");
             encode_and_tag_audio_with_plan(
-                &raw_96k,
+                PcmSource::Bytes(&raw_96k),
                 &spec_ogg_96k,
                 &meta,
                 &cfg,
@@ -4210,7 +4330,7 @@ mod tests {
             let raw_mono = vec![0u8; 4_800 * spec_mono.bytes_per_frame()];
             let out_ogg_mono = dir.path().join("mono_48k.ogg");
             encode_and_tag_audio_with_plan(
-                &raw_mono,
+                PcmSource::Bytes(&raw_mono),
                 &spec_mono,
                 &meta,
                 &cfg,
@@ -4228,7 +4348,7 @@ mod tests {
             let raw_low = vec![0u8; 2_205 * spec_ogg_low.bytes_per_frame()];
             let out_ogg_low = dir.path().join("low_22k.ogg");
             encode_and_tag_audio_with_plan(
-                &raw_low,
+                PcmSource::Bytes(&raw_low),
                 &spec_ogg_low,
                 &meta,
                 &cfg,
@@ -4246,7 +4366,7 @@ mod tests {
             cfg.audio.format = OutputFormat::Opus;
             let out_opus_mono = dir.path().join("mono_48k.opus");
             encode_and_tag_audio_with_plan(
-                &raw_mono,
+                PcmSource::Bytes(&raw_mono),
                 &spec_mono,
                 &meta,
                 &cfg,

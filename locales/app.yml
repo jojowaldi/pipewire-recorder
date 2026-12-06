@@ -64,6 +64,9 @@ error:
   split_recording:
     en: "could not split \"%{path}\": %{err}"
     de: "„%{path}“ konnte nicht aufgeteilt werden: %{err}"
+  invalid_spool_dir:
+    en: "spool directory \"%{dir}\" is not usable: %{err}"
+    de: "Spool-Ordner „%{dir}“ ist nicht nutzbar: %{err}"
   no_pipewire_target:
     en: "no PipeWire target selected"
     de: "kein PipeWire-Ziel ausgewählt"

@@ -112,6 +112,10 @@ audio:
   # Recent capture audio (ms, max 5000) kept while pw-record runs; prepended to a track whose
   # player reports Playing late (position > 0). 0 = disabled.
   pre_roll_ms: 0
+  # Directory for temporary raw PCM spool files (null = $XDG_CACHE_HOME/pipewire-recorder/spool)
+  spool_dir: null
+  # Auto takes move from RAM to a spool file once they exceed this many MiB (0 = only manual takes spool)
+  spool_threshold_mib: 64
 
 # Optional external metadata enrichment (disabled by default; toggle with `pipewire-recorder enrichment on|off|toggle`)
 enrichment:
@@ -527,6 +531,8 @@ pub struct AudioConfig {
     pub max_trim_ms: u64,
     pub idle_timeout_secs: u64,
     pub pre_roll_ms: u64,
+    pub spool_dir: Option<String>,
+    pub spool_threshold_mib: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -640,6 +646,8 @@ impl Default for AudioConfig {
             max_trim_ms: 1500,
             idle_timeout_secs: 15,
             pre_roll_ms: 0,
+            spool_dir: None,
+            spool_threshold_mib: 64,
         }
     }
 }
@@ -834,6 +842,17 @@ impl Config {
 
     pub fn resolved_output_dir(&self) -> PathBuf {
         expand_path(&self.output_dir)
+    }
+
+    /// `audio.spool_dir`, else `$XDG_CACHE_HOME/pipewire-recorder/spool` (temp dir without a cache dir).
+    pub fn resolved_spool_dir(&self) -> PathBuf {
+        match self.audio.spool_dir.as_deref().map(str::trim) {
+            Some(dir) if !dir.is_empty() => expand_path(dir),
+            _ => dirs::cache_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("pipewire-recorder")
+                .join("spool"),
+        }
     }
 
     pub fn resolved_index_path(&self) -> PathBuf {
