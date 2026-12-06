@@ -252,6 +252,8 @@ impl IpcTrackState {
         recording_enabled: bool,
         is_paused: bool,
         node_running: bool,
+        capturing: bool,
+        silence_detection_enabled: bool,
     ) -> Self {
         let (status, reason) = if session.manual {
             (IpcTrackStatus::Recording, None)
@@ -275,9 +277,11 @@ impl IpcTrackState {
         };
 
         let (stream_silent, silent_ms) = session.live_silence_state(
+            silence_detection_enabled,
             recording_enabled,
             is_paused,
             node_running,
+            capturing,
             std::time::Instant::now(),
         );
 
@@ -697,7 +701,7 @@ mod tests {
             BitExactStatus::Verified,
             crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
         );
-        let state = IpcTrackState::from_session(&session, false, true, true);
+        let state = IpcTrackState::from_session(&session, false, true, true, true, true);
         assert!(state.manual);
         assert_eq!(state.status, IpcTrackStatus::Recording);
         assert_eq!(state.reason, None);
@@ -743,7 +747,8 @@ mod tests {
             sources,
             Some(MultiStreamLayout::SeparateChannels),
         );
-        let multi_state = IpcTrackState::from_session(&multi_session, false, false, true);
+        let multi_state =
+            IpcTrackState::from_session(&multi_session, false, false, true, true, true);
         assert_eq!(multi_state.channels, 3);
         assert_eq!(
             multi_state.layout,
@@ -778,7 +783,13 @@ mod tests {
         );
         // Push 2.5 seconds of digital silence
         silent_manual.push_bytes(&vec![0u8; 48_000 * 5 / 2 * spec.bytes_per_frame()]);
-        let track_state = IpcTrackState::from_session(&silent_manual, false, true, true);
+        let suppressed_state =
+            IpcTrackState::from_session(&silent_manual, false, true, true, true, false);
+        assert!(!suppressed_state.stream_silent);
+        assert_eq!(suppressed_state.silent_ms, 0);
+
+        let track_state =
+            IpcTrackState::from_session(&silent_manual, false, true, true, true, true);
         assert!(track_state.stream_silent);
         assert_eq!(track_state.silent_ms, 2500);
 
