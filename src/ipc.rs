@@ -72,6 +72,9 @@ pub enum IpcCommand {
     SetTrackEndGrace {
         track_end_grace_ms: u64,
     },
+    SetPreRoll {
+        pre_roll_ms: u64,
+    },
     SetOutputDir {
         output_dir: String,
     },
@@ -385,6 +388,7 @@ pub enum IpcEvent {
         bit_exact_detail: Option<String>,
         silence_detection_enabled: bool,
         track_end_grace_ms: u64,
+        pre_roll_ms: u64,
         language: String,
         enrichment_enabled: bool,
         musicbrainz: bool,
@@ -712,6 +716,10 @@ mod tests {
             }
         );
 
+        let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"set_pre_roll","pre_roll_ms":1500}"#)
+            .expect("parse set_pre_roll");
+        assert_eq!(cmd, IpcCommand::SetPreRoll { pre_roll_ms: 1500 });
+
         let cmd: IpcCommand =
             serde_json::from_str(r#"{"cmd":"set_output_dir","output_dir":"~/Music/New"}"#)
                 .expect("parse set_output_dir");
@@ -995,6 +1003,7 @@ mod tests {
             bit_exact_detail: Some("add 44100 to allowed-rates".to_string()),
             silence_detection_enabled: true,
             track_end_grace_ms: 3000,
+            pre_roll_ms: 1500,
             language: "en".to_string(),
             enrichment_enabled: false,
             musicbrainz: true,

@@ -1079,6 +1079,33 @@ mod tests {
     }
 
     #[test]
+    fn pcm_ring_buffer_keeps_whole_frames_for_every_sample_format() {
+        for format in [
+            SampleFormat::S16,
+            SampleFormat::S24,
+            SampleFormat::S32,
+            SampleFormat::F32,
+        ] {
+            // 1 kHz stereo, capacity 3 frames; chunks end mid-frame and wrap
+            let spec = PcmSpec::new(1000, 2, format);
+            let bpf = spec.bytes_per_frame();
+            let mut ring = PcmRingBuffer::new(spec, 3);
+            let frames = |r: std::ops::Range<u8>| -> Vec<u8> {
+                r.flat_map(|f| std::iter::repeat_n(f, bpf)).collect()
+            };
+            for chunk in [frames(0..2), frames(2..4), frames(4..5)] {
+                let mut partial = chunk.clone();
+                partial.extend(std::iter::repeat_n(0xee, bpf - 1));
+                ring.push(&partial);
+                let (a, b) = ring.tail(10);
+                assert_eq!((a.len() + b.len()) % bpf, 0, "{format}");
+            }
+            let (a, b) = ring.tail(10);
+            assert_eq!([a, b].concat(), frames(2..5), "{format}");
+        }
+    }
+
+    #[test]
     fn sample_format_parses_all_pw_dump_variants_and_maps_encoder_strings() {
         assert_eq!(
             SampleFormat::from_pw_dump_format("S16LE"),
