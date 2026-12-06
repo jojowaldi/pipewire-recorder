@@ -206,7 +206,7 @@ Supported placeholders: `{artist}`, `{album}`, `{album_artist}`, `{track_number}
 
 ### Pre-Roll (late `Playing` announcements)
 
-Some players announce a new track a few hundred ms after its audio has started. With `audio.pre_roll_ms` (e.g. `1500`, max `5000`, default `0` = off) the daemon keeps that much recent audio while `pw-record` is attached and prepends the missed part (up to the reported start position) to the new track. Recoverable audio also counts toward `completeness.max_start_offset_ms`: a track announced 3 s in with 1.5 s of pre-roll is treated as starting ~1.5 s late and is not skipped.
+Some players announce a new track a few hundred ms after its audio has started. With `audio.pre_roll_ms` (e.g. `1500`, max `5000`, default `0` = off) the daemon keeps that much recent audio while `pw-record` is attached and prepends the missed part (up to the reported start position) to the new track. Recoverable audio also counts toward `completeness.max_start_offset_ms`: a track announced 3 s in with 1.5 s of pre-roll is treated as starting ~1.5 s late and is not skipped. Only audio captured after the previous track's predicted end (from its last known position and length) is ever prepended, so a stale position report at a track change cannot pull in the end of the previous track.
 
 ---
 
