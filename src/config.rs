@@ -695,11 +695,6 @@ impl Config {
         if path.exists() && !force {
             anyhow::bail!("config file already exists at {}", path.display());
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create config directory {}", parent.display())
-            })?;
-        }
 
         let content = match format {
             ConfigFormat::Yaml => DEFAULT_YAML_WITH_COMMENTS.to_string(),
@@ -710,9 +705,8 @@ impl Config {
             }
         };
 
-        std::fs::write(path, content)
-            .with_context(|| format!("failed to write config file {}", path.display()))?;
-        Ok(())
+        crate::index::atomic_write(path, content.as_bytes())
+            .with_context(|| format!("failed to write config file {}", path.display()))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

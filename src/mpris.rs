@@ -332,6 +332,7 @@ pub fn parse_metadata_map(map: &HashMap<String, OwnedValue>) -> Option<TrackMeta
     let length_us = map
         .get("mpris:length")
         .and_then(|v| value_as_u64(v))
+        .filter(|&len| len < i64::MAX as u64)
         .unwrap_or(0);
     let genres = map
         .get("xesam:genre")
@@ -638,6 +639,13 @@ mod tests {
         );
         let ad_meta = parse_metadata_map(&map).unwrap();
         assert!(ad_meta.is_advertisement());
+
+        // Chromium livestream sentinel (i64::MAX) and u64::MAX normalize to unknown (0).
+        for sentinel in [Value::I64(i64::MAX), Value::U64(u64::MAX)] {
+            map.insert("mpris:length".to_string(), sentinel.try_to_owned().unwrap());
+            let live_meta = parse_metadata_map(&map).unwrap();
+            assert_eq!(live_meta.length_us, 0);
+        }
     }
 
     #[test]

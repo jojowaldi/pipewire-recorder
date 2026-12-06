@@ -1265,27 +1265,10 @@ fn pick_sink_by_name(
     sink_name: &str,
     owner_pid: Option<u32>,
 ) -> Option<PipeWireSink> {
-    let mut matches: Vec<(PipeWireSink, Option<u32>)> = sinks
+    sinks
         .into_iter()
-        .filter(|(s, _)| s.node_name == sink_name)
-        .collect();
-    if let Some(target_pid) = owner_pid {
-        return matches
-            .into_iter()
-            .find(|(_, pid)| *pid == Some(target_pid))
-            .map(|(sink, _)| sink);
-    }
-    // a stale pw-loopback from a crashed run can own a same-named sink; prefer our own child's
-    let own_pid = std::process::id();
-    let idx = if matches.len() > 1 {
-        matches
-            .iter()
-            .position(|(_, pid)| pid.and_then(proc_parent_pid) == Some(own_pid))
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    (idx < matches.len()).then(|| matches.swap_remove(idx).0)
+        .find(|(s, pid)| s.node_name == sink_name && owner_pid.is_none_or(|p| *pid == Some(p)))
+        .map(|(sink, _)| sink)
 }
 
 async fn find_sink_by_name_for_owner(
