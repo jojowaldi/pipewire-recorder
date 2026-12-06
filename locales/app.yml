@@ -73,6 +73,9 @@ error:
   empty_manual_recording:
     en: "manual recording captured no audio"
     de: "manuelle Aufnahme enthält kein Audio"
+  manual_buffer_full:
+    en: "manual recording stopped: buffer full or disk write failed; saving audio captured so far"
+    de: "manuelle Aufnahme gestoppt: Puffer voll oder Schreiben auf die Platte fehlgeschlagen; bisheriges Audio wird gespeichert"
   no_ports_for_target:
     en: "no capturable PipeWire ports found for \"%{target}\""
     de: "keine aufnehmbaren PipeWire-Ports für „%{target}“ gefunden"

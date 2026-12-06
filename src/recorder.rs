@@ -71,8 +71,28 @@ fn is_seek(
 /// Minimum continuous silence (ms) before reporting `stream_silent: true` in IPC track state.
 pub const STREAM_SILENT_WARNING_MS: u64 = 2_000;
 
-// shortcut: manual takes buffer PCM in RAM (~512 MiB cap); stream to a temp file if multi-hour manual sessions are needed
+// Manual takes spool PCM to disk (see `manual_pcm_buffer`); this RAM cap (~512 MiB) only applies
+// when the spool file cannot be created and the take falls back to an in-memory buffer.
 const MAX_MANUAL_PCM_BYTES: usize = 512 * 1024 * 1024;
+
+fn spool_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("pipewire-recorder")
+        .join("spool")
+}
+
+/// Manual takes have no length limit, so their PCM goes to a disk spool instead of RAM.
+fn manual_pcm_buffer(spec: PcmSpec) -> PcmBuffer {
+    let dir = spool_dir();
+    match PcmBuffer::new_spooled(spec.clone(), &dir) {
+        Ok(buf) => buf,
+        Err(err) => {
+            warn!(dir = %dir.display(), error = %err, "Cannot create PCM spool; buffering manual take in RAM");
+            PcmBuffer::new(spec)
+        }
+    }
+}
 
 /// Auto takes with no track length buffer at most this long (~230 MB at 48 kHz f32 stereo).
 const NO_LENGTH_BUFFER_LIMIT_MS: u64 = 10 * 60 * 1000;
@@ -249,7 +269,7 @@ fn format_seconds(ms: i64, locale: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RecordingSession {
     pub meta: TrackMetadata,
     pub pcm: PcmBuffer,
@@ -335,7 +355,7 @@ impl RecordingSession {
         let now = Instant::now();
         Self {
             meta,
-            pcm: PcmBuffer::new(spec),
+            pcm: manual_pcm_buffer(spec),
             bit_exact,
             started_at: now,
             last_pcm_at: None,
@@ -415,12 +435,7 @@ impl RecordingSession {
     }
 
     pub fn is_at_manual_limit(&self) -> bool {
-        self.manual
-            && self
-                .pcm
-                .len_bytes()
-                .saturating_add(self.pcm.spec.bytes_per_frame())
-                > MAX_MANUAL_PCM_BYTES
+        self.manual && self.pcm.is_full(MAX_MANUAL_PCM_BYTES)
     }
 
     pub fn invalidate(&mut self, reason: InvalidationReason) {
@@ -500,7 +515,11 @@ impl RecordingSession {
     }
 
     pub fn reset_spec(&mut self, spec: PcmSpec, bit_exact: BitExactStatus) {
-        self.pcm = PcmBuffer::new(spec);
+        self.pcm = if self.manual {
+            manual_pcm_buffer(spec)
+        } else {
+            PcmBuffer::new(spec)
+        };
         self.bit_exact = bit_exact;
         self.silence.reset();
         self.started_at = Instant::now();
@@ -1647,6 +1666,7 @@ async fn run_daemon_inner(
     let sweep_dir = config.resolved_output_dir();
     tokio::spawn(async move {
         crate::tagger::sweep_stale_temp_files(&sweep_dir, Duration::from_secs(3600)).await;
+        crate::tagger::sweep_stale_temp_files(&spool_dir(), Duration::from_secs(3600)).await;
     });
 
     info!(
@@ -2573,8 +2593,11 @@ async fn run_daemon_inner(
                         } else if hit_manual_limit {
                             warn!(
                                 max_bytes = MAX_MANUAL_PCM_BYTES,
-                                "Manual recording reached in-memory buffer limit; saving and stopping"
+                                "Manual recording buffer full (RAM limit or spool write failed); saving and stopping"
                             );
+                            if let Some(em) = emitter.as_ref() {
+                                em.emit_error(t!("error.manual_buffer_full"));
+                            }
                             stop_manual_recording(
                                 &config,
                                 &index,
@@ -4230,7 +4253,7 @@ fn select_pcm_bytes_for_encoding<'a>(pcm: &'a PcmBuffer, config: &Config) -> &'a
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_save_session(
-    session: RecordingSession,
+    mut session: RecordingSession,
     output_path: PathBuf,
     captured_ms: u64,
     plan: MultiStreamEncodingPlan,
@@ -4243,6 +4266,17 @@ fn spawn_save_session(
     save_tasks: &mut JoinSet<()>,
     emitter: Option<IpcEmitter>,
 ) {
+    if let Err(err) = session.pcm.seal() {
+        error!(title = %session.meta.title, error = %err, "Failed mapping PCM spool for encoding");
+        if let Some(ref em) = emitter {
+            em.emit_error(t!(
+                "error.save_track",
+                title = session.meta.title,
+                err = err.to_string()
+            ));
+        }
+        return;
+    }
     let cfg = config.clone();
     let idx = Arc::clone(index);
     let idx_path = index_path.to_path_buf();
@@ -5259,7 +5293,7 @@ pub async fn run_manual_record_cli(
         println!("Press Ctrl+C to stop and save...");
     }
 
-    let mut pcm = PcmBuffer::new(spec.clone());
+    let mut pcm = manual_pcm_buffer(spec.clone());
 
     let stop_signal = wait_for_shutdown_signal();
     tokio::pin!(stop_signal);
@@ -5292,14 +5326,10 @@ pub async fn run_manual_record_cli(
                 match ev {
                     Some(PwStreamEvent::Bytes(bytes, _)) => {
                         pcm.push_bytes_capped(&bytes, MAX_MANUAL_PCM_BYTES);
-                        if pcm
-                            .len_bytes()
-                            .saturating_add(pcm.spec.bytes_per_frame())
-                            > MAX_MANUAL_PCM_BYTES
-                        {
+                        if pcm.is_full(MAX_MANUAL_PCM_BYTES) {
                             warn!(
                                 max_bytes = MAX_MANUAL_PCM_BYTES,
-                                "Manual recording reached in-memory buffer limit; stopping and saving"
+                                "Manual recording buffer full (RAM limit or spool write failed); stopping and saving"
                             );
                             break;
                         }
@@ -5336,6 +5366,7 @@ pub async fn run_manual_record_cli(
     }
 
     meta.length_us = captured_ms.saturating_mul(1000);
+    pcm.seal()?;
     let pcm_slice = select_pcm_bytes_for_encoding(&pcm, &config);
 
     if let Err(err) = encode_and_tag_audio_with_plan(
@@ -7089,7 +7120,9 @@ mod tests {
     fn s16_bytes(sample_rate: u32, duration_ms: u64, sample_val: i16) -> Vec<u8> {
         let frames = (sample_rate as u64 * duration_ms / 1000) as usize;
         let samples = vec![sample_val; frames * 2];
-        PcmBuffer::from_i16_samples(sample_rate, 2, &samples).data
+        PcmBuffer::from_i16_samples(sample_rate, 2, &samples)
+            .as_bytes()
+            .to_vec()
     }
 
     #[test]
