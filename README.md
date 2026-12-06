@@ -269,7 +269,7 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 
 ### Events (`stdout`, daemon → client)
 
-- `{"type":"snapshot", ...}` — Full state snapshot emitted on startup, state changes, and once per second while recording (`recording_enabled`, `capturing`, `output_dir`, `output_format`, `bitrate_kbps`, `mpris_player`, `pipewire_target`, `enforce_unity_volume`, `track_end_grace_ms`, `pre_roll_ms`, `language`, `enrichment_enabled`, `musicbrainz`, `lrclib`, `deezer_itunes`, `player`, `pw_node`, `virtual_sink`, `track`, `index_count`).
+- `{"type":"snapshot", ...}` — Full state snapshot emitted on startup, state changes, and once per second while recording (`capabilities`, `recording_enabled`, `capturing`, `output_dir`, `output_format`, `bitrate_kbps`, `mpris_player`, `pipewire_target`, `enforce_unity_volume`, `track_end_grace_ms`, `pre_roll_ms`, `language`, `enrichment_enabled`, `musicbrainz`, `lrclib`, `deezer_itunes`, `player`, `pw_node`, `virtual_sink`, `track`, `index_count`). `track.spool_bytes` is the raw PCM size captured so far for the active recording (disk spool for manual takes, RAM for auto takes). It is set whenever `track` is present; when idle, `track` itself is `null`.
 - `{"type":"track_saved","entry":{...},"index_count":42}` — Emitted after a complete track is encoded, tagged, and indexed.
 - `{"type":"recent_tracks","entries":[...],"total":42}` — Most recently recorded tracks (newest first).
 
@@ -280,7 +280,7 @@ Entries in `track_saved` and `recent_tracks` look like `{"track_id":"...","title
 - `{"type":"error","message":"..."}` — Runtime error notification.
 - `{"type":"audio_levels","peak_dbfs":-12.4,"peak_hold_dbfs":-3.2,"rms_dbfs":-18.7,"clipping":false,"channels":[{"index":0,"peak_dbfs":-12.4,"peak_hold_dbfs":-3.2,"rms_dbfs":-18.7,"clipping":false}],"sources":[{"name":"USB Microphone","peak_dbfs":-9.1,"peak_hold_dbfs":-3.2,"rms_dbfs":-15.2,"clipping":false,"silent":false}]}` — Live level meter, only after `set_level_meter` opted in and only while capturing. Levels are dBFS over the last interval, clamped to `-120..0`; `peak_hold_dbfs` is the highest peak of the last 1.5 s, then drops to the current peak; `clipping` is set at `>= -0.1 dBFS` and held for 1.5 s; `sources` is filled for multi-stream captures only (`silent` uses `completeness.silence_detection.threshold_db`). One frame with all levels at `-120` is sent when capture stops, is replaced by another capture, or delivers no audio for at least two intervals (minimum 500 ms, checked once per second); it keeps the capture's `sources` names with `silent: true`. Advertised as `"level_meter"` in `snapshot.capabilities`.
 
-`snapshot.capabilities` lists optional features this daemon supports: `"bit_exact"`, `"silence_detection"`, `"multi_stream"`, `"split_recording"`, `"level_meter"`. Clients should only offer `split_recording` when `"split_recording"` is present.
+`snapshot.capabilities` lists optional features this daemon supports: `"bit_exact"`, `"silence_detection"`, `"multi_stream"`, `"split_recording"`, `"level_meter"`, `"disk_spool"`. Clients should only offer `split_recording` when `"split_recording"` is present; `"disk_spool"` means manual takes spool PCM to disk, falling back to RAM if the spool file cannot be created.
 
 ### Commands (`stdin`, client → daemon)
 

@@ -16,6 +16,7 @@ pub const IPC_CAPABILITIES: &[&str] = &[
     "multi_stream",
     "split_recording",
     "level_meter",
+    "disk_spool",
 ];
 
 fn default_recent_limit() -> usize {
@@ -266,6 +267,9 @@ pub struct IpcTrackState {
     pub silent_ms: u64,
     pub sources: Vec<IpcChannelSource>,
     pub layout: Option<MultiStreamLayout>,
+    /// Raw PCM bytes captured so far: disk spool for manual takes, RAM for auto takes or a failed spool.
+    /// Always `Some` today; `Option` keeps the wire contract open for idle states (see #28).
+    pub spool_bytes: Option<u64>,
 }
 
 impl IpcTrackState {
@@ -325,6 +329,7 @@ impl IpcTrackState {
             silent_ms,
             sources: session.sources.iter().map(IpcChannelSource::from).collect(),
             layout: session.layout,
+            spool_bytes: Some(session.pcm.len_bytes() as u64),
         }
     }
 }
@@ -1031,7 +1036,8 @@ mod tests {
                 "silence_detection",
                 "multi_stream",
                 "split_recording",
-                "level_meter"
+                "level_meter",
+                "disk_spool"
             ])
         );
         assert_eq!(
@@ -1048,6 +1054,11 @@ mod tests {
         assert_eq!(val["bit_exact_detail"], "add 44100 to allowed-rates");
         assert_eq!(val["track"]["stream_silent"], true);
         assert_eq!(val["track"]["silent_ms"], 2500);
+        let silent_frames = 48_000 * 5 / 2;
+        assert_eq!(
+            val["track"]["spool_bytes"],
+            silent_frames * spec.bytes_per_frame()
+        );
 
         let node = PipeWireNode {
             id: 77,
