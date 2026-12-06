@@ -750,6 +750,7 @@ async fn maybe_match_clock_rate(
 }
 
 async fn restore_clock_rate_with<F, Fut>(
+    clock: &mut PipeWireClockInfo,
     forced_clock_rate: &mut Option<ForcedClockRate>,
     apply_rate: F,
 ) where
@@ -762,6 +763,7 @@ async fn restore_clock_rate_with<F, Fut>(
     match apply_rate(state.previous).await {
         Ok(()) => {
             *forced_clock_rate = None;
+            clock.force_rate = (state.previous > 0).then_some(state.previous);
             info!(
                 applied_rate = state.applied,
                 restored_rate = state.previous,
@@ -779,15 +781,18 @@ async fn restore_clock_rate_with<F, Fut>(
     }
 }
 
-async fn maybe_restore_clock_rate(forced_clock_rate: &mut Option<ForcedClockRate>) {
-    restore_clock_rate_with(forced_clock_rate, set_clock_force_rate).await;
+async fn maybe_restore_clock_rate(
+    clock: &mut PipeWireClockInfo,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
+) {
+    restore_clock_rate_with(clock, forced_clock_rate, set_clock_force_rate).await;
 }
 
 fn desired_loopback_params(
     config: &Config,
     node: Option<&PipeWireNode>,
-    existing: Option<(Option<u32>, u16)>,
-) -> (Option<u32>, u16) {
+    existing: Option<(u16, Option<&[String]>)>,
+) -> (Option<u32>, u16, Vec<String>) {
     // Only pin an explicit rate when configured; in "auto" mode return None so pw-loopback
     // follows PipeWire's graph clock with resample.disable=true and never respawns mid-track.
     let sample_rate = config.stream.sample_rate.value();
@@ -796,10 +801,19 @@ fn desired_loopback_params(
         .channels
         .value()
         .or_else(|| node.and_then(|n| n.native_channels).filter(|&c| c > 0))
-        .or_else(|| existing.map(|(_, ch)| ch))
+        .or_else(|| existing.map(|(ch, _)| ch))
         .unwrap_or(DEFAULT_FALLBACK_CHANNELS)
         .max(1);
-    (sample_rate, channels)
+    let positions = node
+        .filter(|n| n.channel_positions.len() == channels as usize)
+        .map(|n| n.channel_positions.clone())
+        .or_else(|| {
+            existing
+                .filter(|(ch, _)| *ch == channels)
+                .and_then(|(_, pos)| pos.map(|p| p.to_vec()))
+        })
+        .unwrap_or_default();
+    (sample_rate, channels, positions)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1216,31 +1230,11 @@ async fn run_daemon_inner(
     }
 
     if config.stream.virtual_sink.enabled {
-        let (sink_rate, sink_channels) = desired_loopback_params(
-            &config,
-            current_pw_node.as_ref(),
-            active_loopback
-                .as_ref()
-                .map(|lb| (lb.sample_rate, lb.channels)),
-        );
-        let sink_positions: Vec<String> = current_pw_node
-            .as_ref()
-            .filter(|n| n.channel_positions.len() == sink_channels as usize)
-            .map(|n| n.channel_positions.clone())
-            .or_else(|| {
-                active_loopback
-                    .as_ref()
-                    .filter(|lb| lb.channels == sink_channels)
-                    .and_then(|lb| lb.channel_positions.clone())
-            })
-            .unwrap_or_default();
         ensure_virtual_sink_running(
             &conn,
             active_bus.as_deref(),
             &config,
-            sink_rate,
-            sink_channels,
-            &sink_positions,
+            current_pw_node.as_ref(),
             false,
             &mut active_loopback,
             &mut active_virtual_sink,
@@ -1365,7 +1359,7 @@ async fn run_daemon_inner(
                 if let Some(lb) = active_loopback.take() {
                     lb.stop().await;
                 }
-                maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                 drain_save_tasks(&mut save_tasks, Duration::from_secs(30)).await;
                 break;
             }
@@ -1404,7 +1398,7 @@ async fn run_daemon_inner(
                         if let Some(lb) = active_loopback.take() {
                             lb.stop().await;
                         }
-                        maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                        maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                         drain_save_tasks(&mut save_tasks, Duration::from_secs(30)).await;
                         break;
                     }
@@ -1418,7 +1412,7 @@ async fn run_daemon_inner(
                                 if let Some((pw, _)) = active_pw.take() {
                                     pw.stop().await;
                                 }
-                                maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                                maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                                 if let Some(ref mut session) = active_session {
                                     session.skip_buffering = true;
                                     session.pcm.clear_and_shrink();
@@ -1468,31 +1462,11 @@ async fn run_daemon_inner(
                                         && !s.skip_buffering
                                         && paused_since.is_none())
                             });
-                            let (sink_rate, sink_channels) = desired_loopback_params(
-                                &config,
-                                current_pw_node.as_ref(),
-                                active_loopback
-                                    .as_ref()
-                                    .map(|lb| (lb.sample_rate, lb.channels)),
-                            );
-                            let sink_positions: Vec<String> = current_pw_node
-                                .as_ref()
-                                .filter(|n| n.channel_positions.len() == sink_channels as usize)
-                                .map(|n| n.channel_positions.clone())
-                                .or_else(|| {
-                                    active_loopback
-                                        .as_ref()
-                                        .filter(|lb| lb.channels == sink_channels)
-                                        .and_then(|lb| lb.channel_positions.clone())
-                                })
-                                .unwrap_or_default();
                             ensure_virtual_sink_running(
                                 &conn,
                                 active_bus.as_deref(),
                                 &config,
-                                sink_rate,
-                                sink_channels,
-                                &sink_positions,
+                                current_pw_node.as_ref(),
                                 active_recording,
                                 &mut active_loopback,
                                 &mut active_virtual_sink,
@@ -1561,7 +1535,7 @@ async fn run_daemon_inner(
                             active_session.as_mut(),
                         );
                         if invalidated {
-                            maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                            maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                         }
                     }
                     IpcCommand::SetSilenceDetection { enabled } => {
@@ -1596,7 +1570,7 @@ async fn run_daemon_inner(
                             if let Some((pw, _)) = active_pw.take() {
                                 pw.stop().await;
                             }
-                            maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                            maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                         }
                     }
                     IpcCommand::SetEnrichment { enabled } => {
@@ -1702,7 +1676,7 @@ async fn run_daemon_inner(
                             if let Some((node_id, _)) = routed_stream.take() {
                                 let _ = clear_stream_route(node_id).await;
                             }
-                            maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                            maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                             config.stream.mpris_player = mpris_player;
                             config.stream.pipewire_target = pipewire_target;
                             persist_setting(&config_path, "target", emitter.as_ref(), |c| {
@@ -1927,6 +1901,7 @@ async fn run_daemon_inner(
                             &mut active_pw,
                             &mut current_pw_node,
                             &mut multi_any_source_running,
+                            &mut current_clock,
                             &mut bit_exact_status,
                             &mut bit_exact_detail,
                             &mut forced_clock_rate,
@@ -1940,6 +1915,7 @@ async fn run_daemon_inner(
                             &mut active_pw,
                             &mut current_pw_node,
                             &mut multi_any_source_running,
+                            &mut current_clock,
                             &mut bit_exact_status,
                             &mut bit_exact_detail,
                             &mut forced_clock_rate,
@@ -1964,6 +1940,7 @@ async fn run_daemon_inner(
                                 &mut active_pw,
                                 &mut current_pw_node,
                                 &mut multi_any_source_running,
+                                &mut current_clock,
                                 &mut bit_exact_status,
                                 &mut bit_exact_detail,
                                 &mut forced_clock_rate,
@@ -2071,7 +2048,7 @@ async fn run_daemon_inner(
                             if let Some((pw, _)) = active_pw.take() {
                                 pw.stop().await;
                             }
-                            maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                            maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                             emit_snapshot_if_changed(
                                 emitter.as_ref(),
                                 &mut last_emitted,
@@ -2107,6 +2084,7 @@ async fn run_daemon_inner(
                                 &mut active_pw,
                                 &mut current_pw_node,
                                 &mut multi_any_source_running,
+                                &mut current_clock,
                                 &mut bit_exact_status,
                                 &mut bit_exact_detail,
                                 &mut forced_clock_rate,
@@ -2155,60 +2133,37 @@ async fn run_daemon_inner(
                                 &mut active_pw,
                                 &mut current_pw_node,
                                 &mut multi_any_source_running,
+                                &mut current_clock,
                                 &mut bit_exact_status,
                                 &mut bit_exact_detail,
                                 &mut forced_clock_rate,
                             )
                             .await;
-                            current_pw_node = None;
-                            multi_any_source_running = None;
-                            bit_exact_status = None;
-                            bit_exact_detail = None;
-                            emit_snapshot_if_changed(
-                                emitter.as_ref(),
-                                &mut last_emitted,
-                                &config,
-                                recording_enabled,
-                                active_pw.is_some(),
-                                last_player.as_ref(),
-                                current_pw_node.as_ref(),
-                                multi_any_source_running,
-                                bit_exact_status.as_ref(),
-                                bit_exact_detail.as_deref(),
-                                active_virtual_sink.as_ref(),
-                                routed_stream,
-                                active_session.as_ref(),
-                                paused_since,
-                                &index,
-                            )
-                            .await;
-                        } else {
-                            if let Some((pw, _)) = active_pw.take() {
-                                pw.stop().await;
-                            }
-                            current_pw_node = None;
-                            multi_any_source_running = None;
-                            bit_exact_status = None;
-                            bit_exact_detail = None;
-                            emit_snapshot_if_changed(
-                                emitter.as_ref(),
-                                &mut last_emitted,
-                                &config,
-                                recording_enabled,
-                                active_pw.is_some(),
-                                last_player.as_ref(),
-                                current_pw_node.as_ref(),
-                                multi_any_source_running,
-                                bit_exact_status.as_ref(),
-                                bit_exact_detail.as_deref(),
-                                active_virtual_sink.as_ref(),
-                                routed_stream,
-                                active_session.as_ref(),
-                                paused_since,
-                                &index,
-                            )
-                            .await;
+                        } else if let Some((pw, _)) = active_pw.take() {
+                            pw.stop().await;
                         }
+                        current_pw_node = None;
+                        multi_any_source_running = None;
+                        bit_exact_status = None;
+                        bit_exact_detail = None;
+                        emit_snapshot_if_changed(
+                            emitter.as_ref(),
+                            &mut last_emitted,
+                            &config,
+                            recording_enabled,
+                            active_pw.is_some(),
+                            last_player.as_ref(),
+                            current_pw_node.as_ref(),
+                            multi_any_source_running,
+                            bit_exact_status.as_ref(),
+                            bit_exact_detail.as_deref(),
+                            active_virtual_sink.as_ref(),
+                            routed_stream,
+                            active_session.as_ref(),
+                            paused_since,
+                            &index,
+                        )
+                        .await;
                     }
                 }
             }
@@ -2362,7 +2317,7 @@ async fn run_daemon_inner(
                                     if let Some((pw, _)) = active_pw.take() {
                                         pw.stop().await;
                                     }
-                                    maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                                    maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                                     current_pw_node = None;
                                     bit_exact_status = None;
                                     bit_exact_detail = None;
@@ -2482,31 +2437,11 @@ async fn run_daemon_inner(
 
                 // Keep virtual capture sink + playback loopback alive when enabled (never respawn mid-recording)
                 if config.stream.virtual_sink.enabled {
-                    let (sink_rate, sink_channels) = desired_loopback_params(
-                        &config,
-                        current_pw_node.as_ref(),
-                        active_loopback
-                            .as_ref()
-                            .map(|lb| (lb.sample_rate, lb.channels)),
-                    );
-                    let sink_positions: Vec<String> = current_pw_node
-                        .as_ref()
-                        .filter(|n| n.channel_positions.len() == sink_channels as usize)
-                        .map(|n| n.channel_positions.clone())
-                        .or_else(|| {
-                            active_loopback
-                                .as_ref()
-                                .filter(|lb| lb.channels == sink_channels)
-                                .and_then(|lb| lb.channel_positions.clone())
-                        })
-                        .unwrap_or_default();
                     ensure_virtual_sink_running(
                         &conn,
                         active_bus.as_deref(),
                         &config,
-                        sink_rate,
-                        sink_channels,
-                        &sink_positions,
+                        current_pw_node.as_ref(),
                         should_capture,
                         &mut active_loopback,
                         &mut active_virtual_sink,
@@ -2633,7 +2568,7 @@ async fn run_daemon_inner(
                                                 if let Some((pw, _)) = active_pw.take() {
                                                     pw.stop().await;
                                                 }
-                                                maybe_restore_clock_rate(&mut forced_clock_rate)
+                                                maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate)
                                                     .await;
                                                 let (st_opt, detail_opt) = audit_bit_exact(
                                                     &config,
@@ -2755,6 +2690,7 @@ async fn run_daemon_inner(
                                                             current_pw_node = Some(node);
                                                         } else {
                                                             maybe_restore_clock_rate(
+                                                                &mut current_clock,
                                                                 &mut forced_clock_rate,
                                                             )
                                                             .await;
@@ -2764,6 +2700,7 @@ async fn run_daemon_inner(
                                                     }
                                                 } else {
                                                     maybe_restore_clock_rate(
+                                                        &mut current_clock,
                                                         &mut forced_clock_rate,
                                                     )
                                                     .await;
@@ -2802,7 +2739,7 @@ async fn run_daemon_inner(
                                         }
                                         bit_exact_status = None;
                                         bit_exact_detail = None;
-                                        maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                                        maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                                     }
                                 }
                             }
@@ -2828,7 +2765,7 @@ async fn run_daemon_inner(
                     if let Some((pw, _)) = active_pw.take() {
                         pw.stop().await;
                     }
-                    maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                    maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                 }
 
                 let still_capturing = active_session.as_ref().is_some_and(|s| {
@@ -2840,7 +2777,7 @@ async fn run_daemon_inner(
                             !s.manual && !s.skip_buffering && s.invalidated.is_none()
                         });
                     if !waiting_for_pause_resume {
-                        maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                        maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                     }
                     if let Some(since) = paused_since
                         && since.elapsed() >= Duration::from_secs(config.audio.idle_timeout_secs)
@@ -2849,7 +2786,7 @@ async fn run_daemon_inner(
                             info!("Stopping pw-record after idle timeout");
                             pw.stop().await;
                         }
-                        maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                        maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                     }
                 }
 
@@ -2899,9 +2836,7 @@ async fn ensure_virtual_sink_running(
     conn: &Connection,
     active_bus: Option<&str>,
     config: &Config,
-    sample_rate: Option<u32>,
-    channels: u16,
-    channel_positions: &[String],
+    current_pw_node: Option<&PipeWireNode>,
     active_recording: bool,
     active_loopback: &mut Option<PwLoopbackProcess>,
     active_virtual_sink: &mut Option<PipeWireSink>,
@@ -2911,7 +2846,14 @@ async fn ensure_virtual_sink_running(
         return;
     }
 
-    let desired_positions = loopback_channel_positions(channels.max(1), channel_positions);
+    let (sample_rate, channels, channel_positions) = desired_loopback_params(
+        config,
+        current_pw_node,
+        active_loopback
+            .as_ref()
+            .map(|lb| (lb.channels, lb.channel_positions.as_deref())),
+    );
+    let desired_positions = loopback_channel_positions(channels.max(1), &channel_positions);
     let needs_spawn = match active_loopback.as_mut() {
         Some(lb) => should_respawn_loopback(
             lb.is_alive(),
@@ -2955,7 +2897,7 @@ async fn ensure_virtual_sink_running(
         &config.stream.virtual_sink,
         sample_rate,
         channels,
-        channel_positions,
+        &channel_positions,
     )
     .await
     {
@@ -3142,28 +3084,38 @@ async fn handle_snapshot(
                             } else {
                                 current.last_pcm_at = Some(now);
                             }
-                            if active_pw.is_none()
-                                && let Some(ref node) = *current_pw_node
-                            {
-                                maybe_match_clock_rate(
-                                    config,
-                                    node,
-                                    current_clock,
-                                    forced_clock_rate,
-                                )
-                                .await;
-                                let spawned = spawn_pw_record_for_node(
-                                    config,
-                                    node,
-                                    current.pcm.spec.clone(),
-                                    &current.bit_exact,
-                                    active_pw,
-                                    emitter,
-                                    "Re-attached pw-record after pause resume",
-                                )
-                                .await;
-                                if !spawned {
-                                    maybe_restore_clock_rate(forced_clock_rate).await;
+                            if active_pw.is_none() {
+                                if !config.stream.pipewire_target.trim().is_empty()
+                                    && let Ok(pw_snap) = query_pipewire_snapshot().await
+                                {
+                                    *current_clock = pw_snap.clock;
+                                    *current_pw_node = find_matching_node(
+                                        &pw_snap.nodes,
+                                        &config.stream.pipewire_target,
+                                    );
+                                }
+                                if let Some(ref node) = *current_pw_node {
+                                    maybe_match_clock_rate(
+                                        config,
+                                        node,
+                                        current_clock,
+                                        forced_clock_rate,
+                                    )
+                                    .await;
+                                    let spawned = spawn_pw_record_for_node(
+                                        config,
+                                        node,
+                                        current.pcm.spec.clone(),
+                                        &current.bit_exact,
+                                        active_pw,
+                                        emitter,
+                                        "Re-attached pw-record after pause resume",
+                                    )
+                                    .await;
+                                    if !spawned {
+                                        maybe_restore_clock_rate(current_clock, forced_clock_rate)
+                                            .await;
+                                    }
                                 }
                             }
                         }
@@ -3267,7 +3219,7 @@ async fn handle_snapshot(
             });
 
             if !recording_enabled || skip_reason.is_some() {
-                maybe_restore_clock_rate(forced_clock_rate).await;
+                maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
             }
 
             // If pw-record is running with an incompatible spec (e.g. rate/bit-depth changed between tracks),
@@ -3304,7 +3256,7 @@ async fn handle_snapshot(
                 )
                 .await;
                 if !spawned {
-                    maybe_restore_clock_rate(forced_clock_rate).await;
+                    maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
                 }
             }
 
@@ -3995,12 +3947,7 @@ async fn start_manual_recording(
                 old_pw.stop().await;
             }
 
-            if let Some(prev) = forced_clock_rate.map(|f| f.previous) {
-                maybe_restore_clock_rate(forced_clock_rate).await;
-                if forced_clock_rate.is_none() {
-                    current_clock.force_rate = (prev > 0).then_some(prev);
-                }
-            }
+            maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
 
             let node_refs: Vec<&PipeWireNode> = resolved.iter().map(|(_, n, _)| n).collect();
             let spec = negotiate_multi_pcm_spec(
@@ -4163,7 +4110,7 @@ async fn start_manual_recording(
         )
         .await
     {
-        maybe_restore_clock_rate(forced_clock_rate).await;
+        maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
         return;
     }
 
@@ -4267,6 +4214,7 @@ async fn stop_manual_recording(
     active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
     current_pw_node: &mut Option<PipeWireNode>,
     multi_any_source_running: &mut Option<bool>,
+    current_clock: &mut PipeWireClockInfo,
     bit_exact_status: &mut Option<BitExactStatus>,
     bit_exact_detail: &mut Option<String>,
     forced_clock_rate: &mut Option<ForcedClockRate>,
@@ -4302,7 +4250,7 @@ async fn stop_manual_recording(
     if let Some((pw, _)) = active_pw.take() {
         pw.stop().await;
     }
-    maybe_restore_clock_rate(forced_clock_rate).await;
+    maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4312,6 +4260,7 @@ async fn cancel_manual_recording(
     active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
     current_pw_node: &mut Option<PipeWireNode>,
     multi_any_source_running: &mut Option<bool>,
+    current_clock: &mut PipeWireClockInfo,
     bit_exact_status: &mut Option<BitExactStatus>,
     bit_exact_detail: &mut Option<String>,
     forced_clock_rate: &mut Option<ForcedClockRate>,
@@ -4342,7 +4291,7 @@ async fn cancel_manual_recording(
     if let Some((pw, _)) = active_pw.take() {
         pw.stop().await;
     }
-    maybe_restore_clock_rate(forced_clock_rate).await;
+    maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4541,7 +4490,7 @@ pub async fn run_manual_record_cli(
             let (pw, rx) = match PwRecorderProcess::spawn(&node, spec.clone()).await {
                 Ok(v) => v,
                 Err(err) => {
-                    maybe_restore_clock_rate(&mut forced_clock_rate).await;
+                    maybe_restore_clock_rate(&mut clock, &mut forced_clock_rate).await;
                     return Err(err);
                 }
             };
@@ -4694,7 +4643,7 @@ pub async fn run_manual_record_cli(
     }
 
     capture.stop().await;
-    maybe_restore_clock_rate(&mut forced_clock_rate).await;
+    maybe_restore_clock_rate(&mut clock, &mut forced_clock_rate).await;
 
     let captured_ms = pcm.duration_ms();
     if pcm.is_empty() || captured_ms == 0 {
@@ -5225,18 +5174,19 @@ mod tests {
         // In "auto" sample_rate mode, rate is None (follows graph clock) and channels follow node
         assert_eq!(
             desired_loopback_params(&cfg, Some(&node_6ch), None),
-            (None, 6)
+            (None, 6, vec![])
         );
-        // When node disappears while loopback is alive, keep existing channel count (do not revert to 2)
+        // When node disappears while loopback is alive, keep existing channel count and positions
+        let existing_3_1 = vec!["FL".to_string(), "FR".into(), "FC".into(), "LFE".into()];
         assert_eq!(
-            desired_loopback_params(&cfg, None, Some((None, 6))),
-            (None, 6)
+            desired_loopback_params(&cfg, None, Some((4, Some(&existing_3_1)))),
+            (None, 4, existing_3_1.clone())
         );
         // Explicit sample_rate is passed through
         cfg.stream.sample_rate = crate::config::AutoOr::Value(96_000);
         assert_eq!(
             desired_loopback_params(&cfg, Some(&node_6ch), None),
-            (Some(96_000), 6)
+            (Some(96_000), 6, vec![])
         );
 
         let quad = vec!["FL".into(), "FR".into(), "RL".into(), "RR".into()];
@@ -5588,13 +5538,18 @@ mod tests {
 
     #[tokio::test]
     async fn restore_clock_rate_retries_after_failure_and_restores_previous_value() {
+        let mut clock = PipeWireClockInfo {
+            rate: Some(48_000),
+            allowed_rates: vec![48_000],
+            force_rate: Some(96_000),
+        };
         let mut forced = Some(ForcedClockRate {
             applied: 96_000,
             previous: 48_000,
         });
 
-        // Transient error must keep forced_clock_rate set so later ticks/shutdown retry
-        restore_clock_rate_with(&mut forced, |_rate| async {
+        // Transient error must keep forced_clock_rate and clock.force_rate intact so later ticks/shutdown retry
+        restore_clock_rate_with(&mut clock, &mut forced, |_rate| async {
             anyhow::bail!("pipewire busy");
         })
         .await;
@@ -5605,16 +5560,29 @@ mod tests {
                 previous: 48_000,
             })
         );
+        assert_eq!(clock.force_rate, Some(96_000));
 
-        // Retry succeeds and restores the prior 48000 Hz value (not hardcoded 0)
+        // Retry succeeds and restores the prior 48000 Hz value (not hardcoded 0) on both PipeWire and cached clock
         let mut restored_to = None;
-        restore_clock_rate_with(&mut forced, |rate| {
+        restore_clock_rate_with(&mut clock, &mut forced, |rate| {
             restored_to = Some(rate);
             async { Ok(()) }
         })
         .await;
         assert_eq!(restored_to, Some(48_000));
         assert_eq!(forced, None);
+        assert_eq!(clock.force_rate, Some(48_000));
+
+        // Restoring to previous == 0 clears cached clock.force_rate to None so future allows_rate checks stay accurate
+        clock.force_rate = Some(44_100);
+        let mut forced_zero = Some(ForcedClockRate {
+            applied: 44_100,
+            previous: 0,
+        });
+        restore_clock_rate_with(&mut clock, &mut forced_zero, |_rate| async { Ok(()) }).await;
+        assert_eq!(forced_zero, None);
+        assert_eq!(clock.force_rate, None);
+        assert!(!clock.allows_rate(44_100));
     }
 
     fn test_pw_node(state: NodeState) -> PipeWireNode {
