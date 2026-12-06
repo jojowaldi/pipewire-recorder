@@ -1354,22 +1354,26 @@ pub async fn clear_stream_route(node_id: u32) -> Result<()> {
     Ok(())
 }
 
+fn explicit_channel_positions(channels: u16, positions: &[String]) -> Option<Vec<String>> {
+    let expected = channels.max(1) as usize;
+    if positions.len() != expected || positions.iter().any(|p| is_unknown_channel_label(p)) {
+        return None;
+    }
+    Some(
+        positions
+            .iter()
+            .map(|p| p.trim().to_ascii_uppercase())
+            .collect(),
+    )
+}
+
 pub fn loopback_channel_positions(
     channels: u16,
     explicit_positions: &[String],
 ) -> Option<Vec<String>> {
-    let expected = channels.max(1) as usize;
-    if explicit_positions.len() == expected
-        && !explicit_positions
-            .iter()
-            .any(|p| is_unknown_channel_label(p))
-    {
-        return Some(
-            explicit_positions
-                .iter()
-                .map(|p| p.trim().to_ascii_uppercase())
-                .collect(),
-        );
+    let channels = channels.max(1);
+    if let Some(positions) = explicit_channel_positions(channels, explicit_positions) {
+        return Some(positions);
     }
     let std_positions: &[&str] = match channels {
         1 => &["MONO"],
@@ -1474,14 +1478,13 @@ pub fn build_loopback_args(
     channel_positions: &[String],
 ) -> Vec<String> {
     let channels = channels.max(1);
-    let channels_arg = channels.to_string();
     let (capture_props, playback_props) =
         build_loopback_props(cfg, sample_rate, channels, channel_positions);
     let mut args = vec![
         "--name".to_string(),
         cfg.playback_name.clone(),
         "--channels".to_string(),
-        channels_arg,
+        channels.to_string(),
     ];
     if let Some(positions) = loopback_channel_positions(channels, channel_positions) {
         args.push("--channel-map".to_string());
@@ -1641,19 +1644,7 @@ fn build_pw_record_props(node: &PipeWireNode, spec: &PcmSpec) -> String {
 }
 
 fn valid_single_channel_map(spec: &PcmSpec) -> Option<String> {
-    let expected = spec.channels.max(1) as usize;
-    if spec.channel_positions.len() != expected {
-        return None;
-    }
-    let normalized: Vec<String> = spec
-        .channel_positions
-        .iter()
-        .map(|pos| pos.trim().to_ascii_uppercase())
-        .collect();
-    if normalized.iter().any(|pos| is_unknown_channel_label(pos)) {
-        return None;
-    }
-    Some(normalized.join(","))
+    explicit_channel_positions(spec.channels, &spec.channel_positions).map(|p| p.join(","))
 }
 
 pub fn build_pw_record_args(node: &PipeWireNode, spec: &PcmSpec) -> Vec<String> {

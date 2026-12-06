@@ -895,6 +895,12 @@ fn apply_bit_exact_strict_update(
     false
 }
 
+fn same_single_capture_spec(a: &PcmSpec, b: &PcmSpec) -> bool {
+    a.same_capture_format(b)
+        && loopback_channel_positions(a.channels, &a.channel_positions)
+            == loopback_channel_positions(b.channels, &b.channel_positions)
+}
+
 enum ActivePwCapture {
     Single(PwRecorderProcess),
     Multi(PwMultiRecorderProcess),
@@ -909,7 +915,7 @@ impl ActivePwCapture {
     }
 
     fn matches_single(&self, serial: u32, spec: &PcmSpec) -> bool {
-        matches!(self, Self::Single(pw) if pw.target_serial == serial && pw.spec.same_capture_format(spec))
+        matches!(self, Self::Single(pw) if pw.target_serial == serial && same_single_capture_spec(&pw.spec, spec))
     }
 
     async fn stop(self) {
@@ -2620,11 +2626,10 @@ async fn run_daemon_inner(
                                                     st_opt.unwrap_or(BitExactStatus::Unverified);
                                                 let mut strict_invalidated = false;
                                                 if let Some(ref mut session) = active_session {
-                                                    if !session
-                                                        .pcm
-                                                        .spec
-                                                        .same_capture_format(&capture_spec)
-                                                    {
+                                                    if !same_single_capture_spec(
+                                                        &session.pcm.spec,
+                                                        &capture_spec,
+                                                    ) {
                                                         info!(
                                                             title = %session.meta.title,
                                                             old_rate = session.pcm.spec.sample_rate,
@@ -3227,7 +3232,7 @@ async fn handle_snapshot(
             // when actively recording so we avoid up to 1s intro dropout waiting for the next tick.
             let spec_changed = active_pw
                 .as_ref()
-                .is_some_and(|(pw, _)| !pw.spec().same_capture_format(&spec));
+                .is_some_and(|(pw, _)| !same_single_capture_spec(pw.spec(), &spec));
             if spec_changed && let Some((old_pw, _)) = active_pw.take() {
                 info!(
                     old_rate = old_pw.spec().sample_rate,
@@ -3365,10 +3370,20 @@ fn classify_paused_or_stopped_session(
     match validate_completeness(session, config) {
         Ok(()) => PausedOrStoppedAction::Finalize,
         Err(
-            reason @ (InvalidationReason::StreamSilent { .. }
-            | InvalidationReason::MissingMetadata
-            | InvalidationReason::Advertisement),
+            reason @ (InvalidationReason::StreamSilent { .. } | InvalidationReason::Advertisement),
         ) => PausedOrStoppedAction::Invalidate(reason),
+        Err(reason @ InvalidationReason::MissingMetadata) => {
+            if *status == PlaybackStatus::Stopped && session.just_started() {
+                PausedOrStoppedAction::RestartTake
+            } else if *status == PlaybackStatus::Paused
+                && config.completeness.allow_pause
+                && !session.is_track_end(config.completeness.duration_tolerance_ms)
+            {
+                PausedOrStoppedAction::KeepPaused
+            } else {
+                PausedOrStoppedAction::Invalidate(reason)
+            }
+        }
         Err(reason @ InvalidationReason::NotBitExact { .. }) => {
             if *status == PlaybackStatus::Stopped
                 && session.just_started()
@@ -5507,7 +5522,8 @@ mod tests {
         assert_eq!(verified_session.bit_exact, BitExactStatus::Verified);
         assert!(verified_session.invalidated.is_none());
 
-        // Channel positions changing alone must not trigger PCM reset or pw-record respawn
+        // Standard positions arriving late must not trigger PCM reset or pw-record respawn,
+        // while an actual channel layout change (e.g. 4ch Quad vs 3.1) must trigger respawn.
         let spec_no_pos = PcmSpec {
             sample_rate: 48_000,
             channels: 6,
@@ -5529,11 +5545,30 @@ mod tests {
         };
         assert_ne!(spec_no_pos, spec_with_pos);
         assert!(spec_no_pos.same_capture_format(&spec_with_pos));
+        assert!(same_single_capture_spec(&spec_no_pos, &spec_with_pos));
+        let spec_4ch_quad = PcmSpec {
+            sample_rate: 48_000,
+            channels: 4,
+            format: crate::audio::SampleFormat::S24,
+            channel_positions: vec!["FL".into(), "FR".into(), "RL".into(), "RR".into()],
+        };
+        let spec_4ch_empty = PcmSpec {
+            channel_positions: vec![],
+            ..spec_4ch_quad.clone()
+        };
+        let spec_4ch_3_1 = PcmSpec {
+            channel_positions: vec!["FL".into(), "FR".into(), "FC".into(), "LFE".into()],
+            ..spec_4ch_quad.clone()
+        };
+        assert!(same_single_capture_spec(&spec_4ch_empty, &spec_4ch_quad));
+        assert!(!same_single_capture_spec(&spec_4ch_quad, &spec_4ch_3_1));
+        assert!(!same_single_capture_spec(&spec_4ch_empty, &spec_4ch_3_1));
         let spec_diff_rate = PcmSpec {
             sample_rate: 96_000,
             ..spec_with_pos
         };
         assert!(!spec_no_pos.same_capture_format(&spec_diff_rate));
+        assert!(!same_single_capture_spec(&spec_no_pos, &spec_diff_rate));
     }
 
     #[tokio::test]
@@ -6829,7 +6864,8 @@ mod tests {
             PausedOrStoppedAction::Invalidate(InvalidationReason::NotBitExact { .. })
         ));
 
-        // 2. MissingMetadata preserved
+        // 2. MissingMetadata preserved on stop/disallowed pause, while transient skip-Stopped
+        //    and allowed early pause keep waiting for late metadata
         let mut missing_meta = make_session_with_duration(test_meta(180_000), 10_000, 0);
         missing_meta.meta.title.clear();
         assert_eq!(
@@ -6839,6 +6875,22 @@ mod tests {
         assert_eq!(
             classify_paused_or_stopped_session(&missing_meta, &cfg, &PlaybackStatus::Stopped),
             PausedOrStoppedAction::Invalidate(InvalidationReason::MissingMetadata)
+        );
+        let mut late_meta = make_session_with_duration(test_meta(0), 500, 0);
+        late_meta.meta.length_us = 0;
+        assert_eq!(
+            classify_paused_or_stopped_session(&late_meta, &cfg, &PlaybackStatus::Stopped),
+            PausedOrStoppedAction::RestartTake
+        );
+        let mut allow_pause_cfg = cfg.clone();
+        allow_pause_cfg.completeness.allow_pause = true;
+        assert_eq!(
+            classify_paused_or_stopped_session(
+                &late_meta,
+                &allow_pause_cfg,
+                &PlaybackStatus::Paused
+            ),
+            PausedOrStoppedAction::KeepPaused
         );
 
         // 3. Advertisement preserved
