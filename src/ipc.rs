@@ -10,7 +10,12 @@ use crate::mpris::{PlaybackStatus, PlayerSnapshot};
 use crate::pipewire::{ChannelSource, PipeWireNode};
 use crate::recorder::{InvalidationReason, RecordingSession};
 
-pub const IPC_CAPABILITIES: &[&str] = &["bit_exact", "silence_detection", "multi_stream"];
+pub const IPC_CAPABILITIES: &[&str] = &[
+    "bit_exact",
+    "silence_detection",
+    "multi_stream",
+    "split_recording",
+];
 
 fn default_recent_limit() -> usize {
     20
@@ -102,6 +107,13 @@ pub enum IpcCommand {
         targets: Vec<String>,
         #[serde(default)]
         layout: Option<MultiStreamLayout>,
+    },
+    /// Split a recording inside the output directory into per-source stems (or a stereo
+    /// mixdown); answered with `recording_split` or `error`.
+    SplitRecording {
+        file_path: String,
+        #[serde(default)]
+        mixdown: bool,
     },
     Shutdown,
 }
@@ -388,6 +400,10 @@ pub enum IpcEvent {
     IndexVerified {
         removed: usize,
         remaining: usize,
+    },
+    RecordingSplit {
+        source_path: String,
+        outputs: Vec<String>,
     },
     Error {
         message: String,
@@ -916,7 +932,12 @@ mod tests {
         assert_eq!(val["type"], "snapshot");
         assert_eq!(
             val["capabilities"],
-            serde_json::json!(["bit_exact", "silence_detection", "multi_stream"])
+            serde_json::json!([
+                "bit_exact",
+                "silence_detection",
+                "multi_stream",
+                "split_recording"
+            ])
         );
         assert_eq!(
             val["manual_targets"],
@@ -954,5 +975,42 @@ mod tests {
         assert_eq!(ipc_node["sample_rate"], 96_000);
         assert_eq!(ipc_node["channels"], 2);
         assert_eq!(ipc_node["native_format"], "S24LE");
+    }
+
+    #[test]
+    fn split_recording_command_and_event_shapes() {
+        let cmd: IpcCommand = serde_json::from_str(
+            r#"{"cmd":"split_recording","file_path":"/r/a.flac","mixdown":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cmd,
+            IpcCommand::SplitRecording {
+                file_path: "/r/a.flac".into(),
+                mixdown: true
+            }
+        );
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"split_recording","file_path":"/r/a.flac"}"#).unwrap();
+        assert!(matches!(
+            cmd,
+            IpcCommand::SplitRecording { mixdown: false, .. }
+        ));
+        assert!(serde_json::from_str::<IpcCommand>(r#"{"cmd":"split_recording"}"#).is_err());
+
+        let ev = serde_json::to_value(IpcEvent::RecordingSplit {
+            source_path: "/r/a.flac".into(),
+            outputs: vec!["/r/a - Mic.flac".into()],
+        })
+        .unwrap();
+        assert_eq!(
+            ev,
+            serde_json::json!({
+                "type": "recording_split",
+                "source_path": "/r/a.flac",
+                "outputs": ["/r/a - Mic.flac"]
+            })
+        );
+        assert!(IPC_CAPABILITIES.contains(&"split_recording"));
     }
 }

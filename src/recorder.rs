@@ -45,6 +45,7 @@ use crate::pipewire::{
     loopback_channel_positions, query_pipewire_snapshot, resolve_source_ports,
     route_stream_to_sink, set_clock_force_rate, wait_for_virtual_sink,
 };
+use crate::split_cmd;
 use crate::tagger::{
     CoverArtCache, MultiStreamEncodingPlan, check_multi_stream_plan_requirements,
     encode_and_tag_audio_with_plan, fetch_cover_art, has_ffmpeg_in_path, resolve_multi_stream_plan,
@@ -1942,6 +1943,47 @@ async fn run_daemon_inner(
                             em.emit(IpcEvent::IndexVerified { removed, remaining });
                             emit_recent_tracks(em, &index, 15).await;
                         }
+                    }
+                    IpcCommand::SplitRecording { file_path, mixdown } => {
+                        // ffprobe/ffmpeg are blocking and can run for minutes: keep them off the
+                        // event loop, tracked in save_tasks so shutdown waits for the temp-file cleanup.
+                        let root = config.resolved_output_dir();
+                        let bitrate_kbps = config.audio.bitrate_kbps;
+                        let em = emitter.clone();
+                        reap_finished_save_tasks(&mut save_tasks);
+                        save_tasks.spawn(async move {
+                            // One split at a time: concurrent runs on the same file would pick the same
+                            // free output name. Queued requests wait here, not on a blocking-pool thread.
+                            static SPLIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+                            let _guard = SPLIT_LOCK.lock().await;
+                            let path = file_path.clone();
+                            let res = tokio::task::spawn_blocking(move || {
+                                split_cmd::split_for_ipc(&file_path, &root, mixdown, bitrate_kbps)
+                            })
+                            .await
+                            .unwrap_or_else(|err| Err(anyhow::anyhow!("split task failed: {err}")));
+                            let Some(em) = em else { return };
+                            match res {
+                                Ok((source, outputs)) => {
+                                    info!(source = %source.display(), outputs = outputs.len(), "Split recording via IPC");
+                                    em.emit(IpcEvent::RecordingSplit {
+                                        source_path: source.to_string_lossy().into_owned(),
+                                        outputs: outputs
+                                            .iter()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .collect(),
+                                    });
+                                }
+                                Err(err) => {
+                                    warn!(path = %path, error = %format!("{err:#}"), "IPC split_recording failed");
+                                    em.emit_error(t!(
+                                        "error.split_recording",
+                                        path = path,
+                                        err = format!("{err:#}")
+                                    ));
+                                }
+                            }
+                        });
                     }
                     IpcCommand::StartManualRecording {
                         targets,

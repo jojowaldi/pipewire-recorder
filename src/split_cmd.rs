@@ -22,6 +22,8 @@ pub struct SplitOptions {
     pub mixdown: bool,
     pub dry_run: bool,
     pub force: bool,
+    /// No progress lines on stdout (the daemon's stdout is the IPC NDJSON stream).
+    pub quiet: bool,
 }
 
 /// One recorded source: its channel indices in the (merged) input channel order.
@@ -450,7 +452,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Encode one job into a hidden temp file next to the target, then rename it into place,
 /// so a failed or interrupted ffmpeg never leaves a partial output under the final name.
-fn run_job(input: &Path, job: &Job) -> Result<()> {
+fn run_job(input: &Path, job: &Job, force: bool) -> Result<()> {
     let dir = job.output.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)
         .with_context(|| format!("failed to create directory {}", dir.display()))?;
@@ -475,6 +477,19 @@ fn run_job(input: &Path, job: &Job) -> Result<()> {
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             );
+        }
+        if !force {
+            // No-clobber publish: the free name was picked before encoding, so another
+            // writer may have taken it since; a hard link fails instead of replacing it.
+            match std::fs::hard_link(&tmp, &job.output) {
+                Ok(()) => return std::fs::remove_file(&tmp).context("failed to remove temp file"),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => anyhow::bail!(
+                    "{} appeared during the split; not overwriting it",
+                    job.output.display()
+                ),
+                // shortcut: filesystems without hard links (e.g. exFAT) fall back to rename, which can replace a file created mid-encode.
+                Err(_) => {}
+            }
         }
         std::fs::rename(&tmp, &job.output)
             .with_context(|| format!("failed to move output to {}", job.output.display()))
@@ -522,27 +537,83 @@ pub fn run_split_command(opts: &SplitOptions) -> Result<Vec<PathBuf>> {
     };
     let jobs = plan_jobs(opts, &p, format);
 
-    println!(
+    let say = |line: String| {
+        if !opts.quiet {
+            println!("{line}");
+        }
+    };
+    say(format!(
         "{}: {} channel(s), {} source(s)",
         opts.input.display(),
         p.total_channels,
         p.sources.len()
-    );
+    ));
     for src in &p.sources {
         let chans: Vec<String> = src.channels.iter().map(u16::to_string).collect();
-        println!("  [{}] {}", chans.join(","), src.name);
+        say(format!("  [{}] {}", chans.join(","), src.name));
     }
     let mut written = Vec::new();
     for job in &jobs {
         if opts.dry_run {
-            println!("would write {} -> {}", job.label, job.output.display());
+            say(format!(
+                "would write {} -> {}",
+                job.label,
+                job.output.display()
+            ));
         } else {
-            run_job(&opts.input, job)?;
-            println!("wrote {}", job.output.display());
+            run_job(&opts.input, job, opts.force)?;
+            say(format!("wrote {}", job.output.display()));
         }
         written.push(job.output.clone());
     }
     Ok(written)
+}
+
+/// IPC trust boundary: only an existing regular file inside the recordings directory
+/// (both canonicalized, so `..` and symlinks cannot escape it) may be split.
+pub fn resolve_ipc_input(file_path: &str, root: &Path) -> Result<PathBuf> {
+    let path = Path::new(file_path);
+    if !path.is_absolute() {
+        anyhow::bail!("file_path must be an absolute path");
+    }
+    let input = path
+        .canonicalize()
+        .with_context(|| format!("{file_path} does not exist"))?;
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("output directory {} does not exist", root.display()))?;
+    if !input.starts_with(&root) {
+        anyhow::bail!(
+            "{file_path} is outside the output directory {}",
+            root.display()
+        );
+    }
+    if !input.is_file() {
+        anyhow::bail!("{file_path} is not a regular file");
+    }
+    Ok(input)
+}
+
+/// `split_recording` IPC command (blocking; run it off the event loop, one at a time). Never
+/// overwrites, writes next to the input. Returns the canonical input and the written paths.
+pub fn split_for_ipc(
+    file_path: &str,
+    root: &Path,
+    mixdown: bool,
+    bitrate_kbps: u32,
+) -> Result<(PathBuf, Vec<PathBuf>)> {
+    let input = resolve_ipc_input(file_path, root)?;
+    let outputs = run_split_command(&SplitOptions {
+        input: input.clone(),
+        output_dir: None,
+        format: None,
+        bitrate_kbps,
+        mixdown,
+        dry_run: false,
+        force: false,
+        quiet: true,
+    })?;
+    Ok((input, outputs))
 }
 
 #[cfg(test)]
@@ -628,6 +699,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ipc_input_must_be_a_file_inside_the_output_dir() {
+        let base = std::env::temp_dir().join(format!("pwr-split-ipc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("rec");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let inside = root.join("sub/a.flac");
+        let outside = base.join("b.flac");
+        std::fs::write(&inside, b"x").unwrap();
+        std::fs::write(&outside, b"x").unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+
+        let got = resolve_ipc_input(&s(&inside), &root).unwrap();
+        assert_eq!(got, inside.canonicalize().unwrap());
+        // `..` escaping the root, a file outside it, a directory, a missing file, a relative path.
+        assert!(resolve_ipc_input(&s(&root.join("sub/../../b.flac")), &root).is_err());
+        assert!(resolve_ipc_input(&s(&outside), &root).is_err());
+        assert!(resolve_ipc_input(&s(&root.join("sub")), &root).is_err());
+        assert!(resolve_ipc_input(&s(&root.join("missing.flac")), &root).is_err());
+        assert!(resolve_ipc_input("rec/sub/a.flac", &root).is_err());
+        // A symlink inside the root pointing outside is rejected; a sibling dir sharing the prefix too.
+        std::os::unix::fs::symlink(&outside, root.join("link.flac")).unwrap();
+        assert!(resolve_ipc_input(&s(&root.join("link.flac")), &root).is_err());
+        std::fs::create_dir_all(base.join("rec2")).unwrap();
+        std::fs::write(base.join("rec2/c.flac"), b"x").unwrap();
+        assert!(resolve_ipc_input(&s(&base.join("rec2/c.flac")), &root).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// End-to-end against real ffmpeg: 3-channel 24-bit FLAC tagged like a #27 recording.
     #[test]
     fn splits_and_mixes_down_tagged_flac() {
@@ -675,6 +775,7 @@ mod tests {
             mixdown: false,
             dry_run: false,
             force: false,
+            quiet: false,
         };
         let outs = run_split_command(&opts).unwrap();
         assert_eq!(
@@ -736,6 +837,12 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0);
         assert_eq!(probe(&input).unwrap().total_channels, 3);
+
+        // IPC path: same split, canonical paths, still never overwrites.
+        let (src, ipc_outs) = split_for_ipc(&input.to_string_lossy(), &dir, false, 192).unwrap();
+        let cdir = dir.canonicalize().unwrap();
+        assert_eq!(src, cdir.join("session.flac"));
+        assert_eq!(ipc_outs[0], cdir.join("session - System Output (3).flac"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

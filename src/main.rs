@@ -445,6 +445,7 @@ async fn main() -> Result<()> {
                 mixdown,
                 dry_run,
                 force,
+                quiet: false,
             };
             split_cmd::run_split_command(&opts).map(|_| ())
         }

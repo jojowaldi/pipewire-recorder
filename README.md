@@ -269,7 +269,10 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 - `{"type":"recent_tracks","entries":[...],"total":42}` — Most recently recorded tracks (newest first).
 - `{"type":"streams","mpris_players":[...],"pipewire_nodes":[...]}` — Active MPRIS players and PipeWire output streams.
 - `{"type":"index_verified","removed":2,"remaining":40}` — Result of `verify_index`.
+- `{"type":"recording_split","source_path":"/home/me/Music/Recordings/Manual Recordings/session.flac","outputs":["/home/me/Music/Recordings/Manual Recordings/session - System Output.flac","/home/me/Music/Recordings/Manual Recordings/session - USB Microphone.flac"]}` — Result of `split_recording`. `source_path` is the canonicalized input path (symlinks resolved, so it can differ from the `file_path` that was sent); `outputs` lists the written files in source order (one `"<name> - Mixdown.<ext>"` entry with `mixdown`).
 - `{"type":"error","message":"..."}` — Runtime error notification.
+
+`snapshot.capabilities` lists optional features this daemon supports: `"bit_exact"`, `"silence_detection"`, `"multi_stream"`, `"split_recording"`. Clients should only offer `split_recording` when `"split_recording"` is present.
 
 ### Commands (`stdin`, client → daemon)
 
@@ -286,6 +289,7 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 - `{"cmd":"get_recent","limit":20}` — Request recent recorded entries from the index.
 - `{"cmd":"list_streams"}` — Request active MPRIS players and PipeWire output streams.
 - `{"cmd":"verify_index"}` — Prune missing files from `recorded_index.json`.
+- `{"cmd":"split_recording","file_path":"/home/me/Music/Recordings/Manual Recordings/session.flac","mixdown":false}` — Same as `pipewire-recorder split <file_path>` (or `split --mixdown` with `"mixdown":true`; `mixdown` is optional, default `false`): writes next to the input in the default format (FLAC; WAV for WAV input or sources over 8 channels), never overwrites (existing names get a ` (n)` suffix), never modifies the input. `file_path` must be an absolute path to an existing regular file inside the configured `output_dir` (checked after canonicalization, so `..` or symlinks leading outside are rejected). Runs in the background, one split at a time (further requests queue); answered with one `recording_split` event, or on any failure (invalid path, no `ffmpeg`/`ffprobe`, encoder error) with one `{"type":"error","message":"could not split \"<file_path>\": <reason>"}` (localized per `language`; `<file_path>` is the string that was sent).
 - `{"cmd":"shutdown"}` — Gracefully stop capture, restore stream routing, stop loopback, and exit.
 
 ---

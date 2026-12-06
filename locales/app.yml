@@ -61,6 +61,9 @@ error:
   invalid_output_dir:
     en: "output directory cannot be empty"
     de: "Ausgabeordner darf nicht leer sein"
+  split_recording:
+    en: "could not split \"%{path}\": %{err}"
+    de: "„%{path}“ konnte nicht aufgeteilt werden: %{err}"
   no_pipewire_target:
     en: "no PipeWire target selected"
     de: "kein PipeWire-Ziel ausgewählt"
