@@ -462,6 +462,9 @@ impl RecordingSession {
         }
         if let Err(reason) = validate_completeness(self, config) {
             self.invalidate(reason);
+        } else {
+            // Stream is still delivering audio; keep silence timeout from wiping the complete take.
+            self.last_pcm_at = Some(Instant::now());
         }
         true
     }
@@ -782,22 +785,39 @@ fn clear_forced_clock_state() {
     }
 }
 
-/// State files whose writing process is gone; each holds the rate to restore.
-fn orphaned_forced_clock_states(dir: &Path, is_alive: impl Fn(u32) -> bool) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_prefix("forced_clock_rate.")?.strip_suffix(".json"))
-                .and_then(|pid| pid.parse::<u32>().ok())
-                .is_some_and(|pid| !is_alive(pid))
-        })
-        .collect()
+/// Inspect all `forced_clock_rate.<pid>.json` files in `dir`.
+/// Returns `(oldest_dead_rate, dead_files)` only when no live process currently holds
+/// an override, so recovery never overwrites an active recorder's clock rate.
+fn plan_forced_clock_recovery(
+    dir: &Path,
+    is_alive: impl Fn(u32) -> bool,
+) -> Option<(Option<u32>, Vec<PathBuf>)> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut dead: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for path in entries.flatten().map(|e| e.path()) {
+        let Some(pid) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("forced_clock_rate.")?.strip_suffix(".json"))
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if is_alive(pid) {
+            return None;
+        }
+        let mtime = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        dead.push((mtime, path));
+    }
+    if dead.is_empty() {
+        return None;
+    }
+    dead.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let rate = dead.iter().find_map(|(_, p)| load_forced_clock_state(p));
+    let paths = dead.into_iter().map(|(_, p)| p).collect();
+    Some((rate, paths))
 }
 
 async fn restore_clock_rate_left_by_crash() {
@@ -805,23 +825,21 @@ async fn restore_clock_rate_left_by_crash() {
         return;
     };
     let alive = |pid: u32| Path::new(&format!("/proc/{pid}")).exists();
-    for path in orphaned_forced_clock_states(&dir, alive) {
-        let Some(previous) = load_forced_clock_state(&path) else {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        };
-        match set_clock_force_rate(previous).await {
-            Ok(()) => {
-                info!(
-                    restored_rate = previous,
-                    "Restored PipeWire clock.force-rate left by previous run"
-                );
-                let _ = std::fs::remove_file(&path);
-            }
-            Err(err) => {
-                warn!(error = %err, "Failed restoring PipeWire clock.force-rate left by previous run")
-            }
+    let Some((rate, dead_paths)) = plan_forced_clock_recovery(&dir, alive) else {
+        return;
+    };
+    if let Some(previous) = rate {
+        if let Err(err) = set_clock_force_rate(previous).await {
+            warn!(error = %err, "Failed restoring PipeWire clock.force-rate left by previous run");
+            return;
         }
+        info!(
+            restored_rate = previous,
+            "Restored PipeWire clock.force-rate left by previous run"
+        );
+    }
+    for path in dead_paths {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -3862,7 +3880,15 @@ fn spawn_save_session(
                     }
                 );
                 if session.manual {
-                    write_manual_wav_fallback(&session, pcm_slice, &cfg, &output_path).await;
+                    write_manual_wav_fallback(
+                        pcm_slice,
+                        &session.pcm.spec,
+                        &session.meta,
+                        &session.sources,
+                        &cfg,
+                        &output_path,
+                    )
+                    .await;
                 }
                 if let Some(ref em) = emitter {
                     em.emit_error(t!(
@@ -3878,30 +3904,38 @@ fn spawn_save_session(
 
 /// A manual take cannot be replayed, so keep the raw audio when the configured encoder fails.
 async fn write_manual_wav_fallback(
-    session: &RecordingSession,
     pcm: &[u8],
+    spec: &PcmSpec,
+    meta: &TrackMetadata,
+    sources: &[ChannelSource],
     cfg: &Config,
     output_path: &Path,
-) {
+) -> Option<PathBuf> {
     let mut wav_path = output_path.with_extension("wav");
     if wav_path == output_path || wav_path.exists() {
         wav_path = output_path.with_extension("fallback.wav");
     }
     match encode_and_tag_audio_with_plan(
         pcm,
-        &session.pcm.spec,
-        &session.meta,
+        spec,
+        meta,
         cfg,
         &wav_path,
         None,
         None,
-        &session.sources,
+        sources,
         MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Wav),
     )
     .await
     {
-        Ok(()) => warn!(path = %wav_path.display(), "Saved manual recording as WAV fallback"),
-        Err(err) => error!(path = %wav_path.display(), error = %err, "Failed writing WAV fallback"),
+        Ok(()) => {
+            warn!(path = %wav_path.display(), "Saved manual recording as WAV fallback");
+            Some(wav_path)
+        }
+        Err(err) => {
+            error!(path = %wav_path.display(), error = %err, "Failed writing WAV fallback");
+            None
+        }
     }
 }
 
@@ -4573,6 +4607,7 @@ pub async fn run_manual_record_cli(
     let layout = requested_layout.unwrap_or(config.manual.layout);
     let custom_title = normalize_custom_title(requested_title.as_deref());
 
+    restore_clock_rate_left_by_crash().await;
     let pw_snap = query_pipewire_snapshot().await?;
     let mut clock = pw_snap.clock.clone();
     let mut forced_clock_rate: Option<ForcedClockRate> = None;
@@ -4799,7 +4834,7 @@ pub async fn run_manual_record_cli(
     meta.length_us = captured_ms.saturating_mul(1000);
     let pcm_slice = select_pcm_bytes_for_encoding(&pcm, &config);
 
-    encode_and_tag_audio_with_plan(
+    if let Err(err) = encode_and_tag_audio_with_plan(
         pcm_slice,
         &pcm.spec,
         &meta,
@@ -4810,7 +4845,19 @@ pub async fn run_manual_record_cli(
         &sources,
         plan,
     )
-    .await?;
+    .await
+    {
+        if let Some(wav_path) =
+            write_manual_wav_fallback(pcm_slice, &pcm.spec, &meta, &sources, &config, &output_path)
+                .await
+        {
+            return Err(err.context(format!(
+                "encoding failed; raw audio saved to {}",
+                wav_path.display()
+            )));
+        }
+        return Err(err);
+    }
 
     println!(
         "Saved {:.1} s ({} ch) -> {}",
@@ -4888,9 +4935,20 @@ mod tests {
     #[test]
     fn auto_buffer_is_capped() {
         let cfg = Config::default();
-        // repeat-one: complete take is kept, further audio dropped
+        // repeat-one: complete take is kept, further audio dropped without tripping silence timeout
         let mut looped = make_session_with_duration(test_meta(10_000), 47_000, 0);
+        looped.last_pcm_at = Some(Instant::now() - Duration::from_secs(20));
         assert!(looped.exceeds_buffer_limit(&cfg));
+        assert!(looped.invalidated.is_none());
+        assert!(!check_no_audio_stream_timeout(
+            &mut looped,
+            &cfg,
+            true,
+            false,
+            None,
+            true,
+            Instant::now(),
+        ));
         assert!(looped.invalidated.is_none());
         // no length yet: keep buffering so a late mpris:length can still save the take
         let mut no_length = make_session_with_duration(test_meta(0), 37_000, 0);
@@ -4911,10 +4969,44 @@ mod tests {
         assert_eq!(load_forced_clock_state(&path), Some(0));
 
         let dir = dir.path().join("sub");
-        save_forced_clock_state(&forced_clock_state_file(&dir, 111), 44_100).unwrap();
-        save_forced_clock_state(&forced_clock_state_file(&dir, 222), 48_000).unwrap();
-        let orphans = orphaned_forced_clock_states(&dir, |pid| pid == 222);
-        assert_eq!(orphans, vec![forced_clock_state_file(&dir, 111)]);
+        let older = forced_clock_state_file(&dir, 111);
+        let newer = forced_clock_state_file(&dir, 222);
+        save_forced_clock_state(&older, 0).unwrap();
+        save_forced_clock_state(&newer, 44_100).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        // A live process holding a clock override prevents clobbering the clock.
+        assert!(plan_forced_clock_recovery(&dir, |pid| pid == 222).is_none());
+        // When all writers are dead, the oldest file's previous rate wins and all dead files are listed.
+        let (rate, paths) = plan_forced_clock_recovery(&dir, |_| false).unwrap();
+        assert_eq!(rate, Some(0));
+        assert_eq!(paths, vec![older, newer]);
+    }
+
+    #[tokio::test]
+    async fn manual_wav_fallback_rescues_raw_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("take.flac");
+        let spec = PcmSpec::new(44_100, 2, crate::audio::SampleFormat::S16);
+        let pcm = vec![0u8; spec.bytes_per_frame() * 100];
+        let meta = test_meta(100);
+        let cfg = Config::default();
+
+        let first = write_manual_wav_fallback(&pcm, &spec, &meta, &[], &cfg, &out)
+            .await
+            .unwrap();
+        assert_eq!(first, dir.path().join("take.wav"));
+        assert!(std::fs::metadata(&first).unwrap().len() > 44);
+
+        let second = write_manual_wav_fallback(&pcm, &spec, &meta, &[], &cfg, &out)
+            .await
+            .unwrap();
+        assert_eq!(second, dir.path().join("take.fallback.wav"));
+        assert!(std::fs::metadata(&second).unwrap().len() > 44);
     }
 
     #[test]

@@ -425,30 +425,33 @@ pub async fn find_active_player_bus(
     if candidates.len() <= 1 {
         return Ok(candidates.into_iter().next());
     }
-    let mut with_status = Vec::with_capacity(candidates.len());
-    for name in candidates {
+    Ok(pick_prefix_match(candidates, |name| async move {
         // a hung player must not stall player discovery; errors count as not playing
-        let playing = matches!(
+        matches!(
             tokio::time::timeout(
                 std::time::Duration::from_millis(500),
                 query_player_snapshot(conn, &name)
             )
             .await,
             Ok(Ok(snap)) if snap.status == PlaybackStatus::Playing
-        );
-        with_status.push((name, playing));
-    }
-    Ok(pick_prefix_match(with_status))
+        )
+    })
+    .await)
 }
 
-/// First playing candidate, else the first candidate.
-fn pick_prefix_match(candidates: Vec<(String, bool)>) -> Option<String> {
-    let first = candidates.first().map(|(name, _)| name.clone());
-    candidates
-        .into_iter()
-        .find(|(_, playing)| *playing)
-        .map(|(name, _)| name)
-        .or(first)
+/// First candidate for which `is_playing` returns true, else the first candidate.
+async fn pick_prefix_match<F, Fut>(candidates: Vec<String>, mut is_playing: F) -> Option<String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let first = candidates.first().cloned();
+    for name in candidates {
+        if is_playing(name.clone()).await {
+            return Some(name);
+        }
+    }
+    first
 }
 
 pub async fn resolve_name_owner(conn: &Connection, bus_name: &str) -> Result<String> {
@@ -537,18 +540,35 @@ pub async fn set_mpris_volume(conn: &Connection, bus_name: &str, volume: f64) ->
 mod tests {
     use super::*;
 
-    #[test]
-    fn prefix_match_prefers_playing_player() {
-        let c = |v: &[(&str, bool)]| v.iter().map(|(n, p)| (n.to_string(), *p)).collect();
+    #[tokio::test]
+    async fn prefix_match_prefers_playing_player() {
+        let names = |v: &[&str]| v.iter().map(|n| n.to_string()).collect();
         assert_eq!(
-            pick_prefix_match(c(&[("a.1", false), ("a.2", true)])).as_deref(),
+            pick_prefix_match(names(&["a.1", "a.2"]), |n| async move { n == "a.2" })
+                .await
+                .as_deref(),
             Some("a.2")
         );
+        // Short-circuits once a playing player is found instead of querying remaining candidates.
+        let mut queried = Vec::new();
+        let chosen = pick_prefix_match(names(&["a.1", "a.2"]), |n| {
+            queried.push(n.clone());
+            async move { n == "a.1" }
+        })
+        .await;
+        assert_eq!(chosen.as_deref(), Some("a.1"));
+        assert_eq!(queried, vec!["a.1"]);
+
         assert_eq!(
-            pick_prefix_match(c(&[("a.1", false), ("a.2", false)])).as_deref(),
+            pick_prefix_match(names(&["a.1", "a.2"]), |_| async { false })
+                .await
+                .as_deref(),
             Some("a.1")
         );
-        assert_eq!(pick_prefix_match(Vec::new()), None);
+        assert_eq!(
+            pick_prefix_match(Vec::new(), |_| async { true }).await,
+            None
+        );
     }
 
     #[test]

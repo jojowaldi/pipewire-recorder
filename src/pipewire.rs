@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1071,8 +1071,29 @@ pub fn parse_pw_dump_snapshot(json_str_raw: &str) -> Result<PipeWireSnapshot> {
     })
 }
 
-/// Audio sinks with the `application.process.id` of the process that owns them.
+/// `client.id -> pid` from `PipeWire:Interface:Client` objects (nodes like `pw-loopback`
+/// carry `client.id` rather than `application.process.id` directly).
+fn client_pids(objects: &[RawPwObject]) -> HashMap<u32, u32> {
+    objects
+        .iter()
+        .filter(|obj| obj.obj_type.as_deref() == Some("PipeWire:Interface:Client"))
+        .filter_map(|obj| {
+            let props = obj.info.as_ref()?.props.as_ref()?;
+            let pid = json_u32(props, "application.process.id")
+                .or_else(|| json_u32(props, "pipewire.sec.pid"))?;
+            Some((obj.id, pid))
+        })
+        .collect()
+}
+
+fn node_owner_pid(props: &serde_json::Value, clients: &HashMap<u32, u32>) -> Option<u32> {
+    json_u32(props, "application.process.id")
+        .or_else(|| json_u32(props, "client.id").and_then(|cid| clients.get(&cid).copied()))
+}
+
+/// Audio sinks with the PID of the process that owns them.
 fn parse_sinks_with_pid(objects: &[RawPwObject]) -> Vec<(PipeWireSink, Option<u32>)> {
+    let clients = client_pids(objects);
     node_objects(objects)
         .filter(|(_, _, props)| json_str(props, "media.class") == "Audio/Sink")
         .map(|(id, info, props)| {
@@ -1087,7 +1108,7 @@ fn parse_sinks_with_pid(objects: &[RawPwObject]) -> Vec<(PipeWireSink, Option<u3
                 mute,
                 recorder_role: if role.is_empty() { None } else { Some(role) },
             };
-            (sink, json_u32(props, "application.process.id"))
+            (sink, node_owner_pid(props, &clients))
         })
         .collect()
 }
@@ -1279,12 +1300,13 @@ fn proc_parent_pid(pid: u32) -> Option<u32> {
 
 /// Owner pids of nodes with our capture-sink role or named `sink_name` (sink and its playback).
 fn capture_sink_owner_pids(objects: &[RawPwObject], sink_name: &str) -> Vec<u32> {
+    let clients = client_pids(objects);
     let mut pids: Vec<u32> = node_objects(objects)
         .filter(|(_, _, props)| {
             json_str(props, RECORDER_ROLE_PROP) == CAPTURE_SINK_ROLE
                 || json_str(props, "node.name") == sink_name
         })
-        .filter_map(|(_, _, props)| json_u32(props, "application.process.id"))
+        .filter_map(|(_, _, props)| node_owner_pid(props, &clients))
         .collect();
     pids.sort_unstable();
     pids.dedup();
@@ -2523,12 +2545,16 @@ mod tests {
     #[test]
     fn capture_sink_owner_pids_match_role_or_name() {
         let raw = r#"[
+            {"id": 10, "type": "PipeWire:Interface:Client", "info": {"props": {
+                "application.process.id": 300}}},
+            {"id": 11, "type": "PipeWire:Interface:Client", "info": {"props": {
+                "pipewire.sec.pid": 200}}},
             {"id": 1, "type": "PipeWire:Interface:Node", "info": {"props": {
                 "media.class": "Audio/Sink", "node.name": "old_name",
-                "pipewire_recorder.role": "capture-sink", "application.process.id": 300}}},
+                "pipewire_recorder.role": "capture-sink", "client.id": 10}}},
             {"id": 2, "type": "PipeWire:Interface:Node", "info": {"props": {
                 "media.class": "Audio/Sink", "node.name": "my_sink",
-                "application.process.id": "200"}}},
+                "client.id": 11}}},
             {"id": 3, "type": "PipeWire:Interface:Node", "info": {"props": {
                 "media.class": "Audio/Sink", "node.name": "other",
                 "application.process.id": 100}}},
@@ -2539,6 +2565,7 @@ mod tests {
         let objects: Vec<RawPwObject> = serde_json::from_str(raw).unwrap();
         assert_eq!(capture_sink_owner_pids(&objects, "my_sink"), vec![200, 300]);
         let sinks = parse_sinks_with_pid(&objects);
+        assert_eq!(sinks[0].1, Some(300));
         assert_eq!(sinks[1].1, Some(200));
         assert_eq!(
             proc_parent_pid(std::process::id()),

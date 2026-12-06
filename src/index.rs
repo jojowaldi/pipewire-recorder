@@ -257,6 +257,19 @@ pub fn file_exists_non_empty(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Cap a path segment to `MAX_COMPONENT_BYTES` on a UTF-8 boundary, leaving room for a
+/// collision suffix and file extension within Linux's 255-byte per-segment limit.
+fn cap_component_bytes(s: &str) -> &str {
+    if s.len() <= MAX_COMPONENT_BYTES {
+        return s;
+    }
+    let mut cut = MAX_COMPONENT_BYTES;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s[..cut].trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+}
+
 pub fn sanitize_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut last_space = false;
@@ -278,15 +291,7 @@ pub fn sanitize_component(raw: &str) -> String {
         }
     }
 
-    let mut trimmed = out.trim().trim_matches('.');
-    // Most filesystems cap a name at 255 bytes; leave room for collision suffix and extension.
-    if trimmed.len() > MAX_COMPONENT_BYTES {
-        let mut cut = MAX_COMPONENT_BYTES;
-        while !trimmed.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        trimmed = trimmed[..cut].trim_end_matches(|c: char| c.is_whitespace() || c == '.');
-    }
+    let trimmed = cap_component_bytes(out.trim().trim_matches('.'));
     if trimmed.is_empty() {
         "Unknown".to_string()
     } else {
@@ -373,7 +378,7 @@ pub fn render_track_path_with_ext(config: &Config, meta: &TrackMetadata, ext: &s
 
     let mut path = config.resolved_output_dir();
     for segment in rendered.split(['/', '\\']) {
-        let clean_seg = segment.trim();
+        let clean_seg = cap_component_bytes(segment.trim());
         if clean_seg.is_empty() || clean_seg == "." || clean_seg == ".." {
             continue;
         }
@@ -704,6 +709,23 @@ mod tests {
 
         let dotted = format!("{}. .x", "a".repeat(197));
         assert_eq!(sanitize_component(&dotted), "a".repeat(197));
+
+        let cfg = Config {
+            output_dir: "/music/out".to_string(),
+            path_template: "{artist} - {title}.flac".to_string(),
+            ..Default::default()
+        };
+        let mut meta = sample_meta();
+        meta.artists = vec!["a".repeat(150)];
+        meta.title = "b".repeat(150);
+        let rendered = render_track_path(&cfg, &meta);
+        let file_name = rendered.file_name().unwrap().to_str().unwrap();
+        assert!(file_name.ends_with(".flac"), "{file_name}");
+        assert!(
+            file_name.len() <= MAX_COMPONENT_BYTES + ".flac".len(),
+            "filename too long: {} bytes",
+            file_name.len()
+        );
     }
 
     #[test]

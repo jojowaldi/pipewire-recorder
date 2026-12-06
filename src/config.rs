@@ -716,6 +716,10 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        let link_ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
         // Symlinked config (stow/chezmoi): write through to the target so the link survives.
         // A Nix store or read-only target (Home Manager) is managed elsewhere: refuse.
         let resolved;
@@ -741,10 +745,11 @@ impl Config {
             })?;
         }
 
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase());
+        let ext = link_ext.or_else(|| {
+            path.extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+        });
 
         let mut content = match ext.as_deref() {
             Some("json") => serde_json::to_string_pretty(self)?,
@@ -1076,6 +1081,15 @@ mod tests {
         let err = Config::default().save(&link).unwrap_err();
         assert!(err.to_string().contains("read-only"), "{err}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+
+        // JSON symlink pointing to an extensionless dotfiles target must still save as JSON
+        let json_target = dir.path().join("dotfiles-config");
+        std::fs::write(&json_target, "{}\n").unwrap();
+        let json_link = dir.path().join("config.json");
+        std::os::unix::fs::symlink(&json_target, &json_link).unwrap();
+        Config::default().save(&json_link).unwrap();
+        let reloaded = Config::load_from_path(&json_link).unwrap();
+        assert_eq!(reloaded, Config::default());
     }
 
     #[test]
