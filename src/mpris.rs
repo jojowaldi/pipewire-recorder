@@ -418,9 +418,37 @@ pub async fn find_active_player_bus(
         return Ok(Some(exact.clone()));
     }
 
-    Ok(players
+    let candidates: Vec<String> = players
         .into_iter()
-        .find(|name| matches_mpris_bus_name(name, target_player)))
+        .filter(|name| matches_mpris_bus_name(name, target_player))
+        .collect();
+    if candidates.len() <= 1 {
+        return Ok(candidates.into_iter().next());
+    }
+    let mut with_status = Vec::with_capacity(candidates.len());
+    for name in candidates {
+        // a hung player must not stall player discovery; errors count as not playing
+        let playing = matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                query_player_snapshot(conn, &name)
+            )
+            .await,
+            Ok(Ok(snap)) if snap.status == PlaybackStatus::Playing
+        );
+        with_status.push((name, playing));
+    }
+    Ok(pick_prefix_match(with_status))
+}
+
+/// First playing candidate, else the first candidate.
+fn pick_prefix_match(candidates: Vec<(String, bool)>) -> Option<String> {
+    let first = candidates.first().map(|(name, _)| name.clone());
+    candidates
+        .into_iter()
+        .find(|(_, playing)| *playing)
+        .map(|(name, _)| name)
+        .or(first)
 }
 
 pub async fn resolve_name_owner(conn: &Connection, bus_name: &str) -> Result<String> {
@@ -508,6 +536,20 @@ pub async fn set_mpris_volume(conn: &Connection, bus_name: &str, volume: f64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_match_prefers_playing_player() {
+        let c = |v: &[(&str, bool)]| v.iter().map(|(n, p)| (n.to_string(), *p)).collect();
+        assert_eq!(
+            pick_prefix_match(c(&[("a.1", false), ("a.2", true)])).as_deref(),
+            Some("a.2")
+        );
+        assert_eq!(
+            pick_prefix_match(c(&[("a.1", false), ("a.2", false)])).as_deref(),
+            Some("a.1")
+        );
+        assert_eq!(pick_prefix_match(Vec::new()), None);
+    }
 
     #[test]
     fn matches_exact_and_instance_mpris_bus_names() {

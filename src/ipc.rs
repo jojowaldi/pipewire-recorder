@@ -1,5 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
@@ -411,6 +411,84 @@ impl IpcEmitter {
     }
 }
 
+const MAX_COMMAND_LINE_BYTES: u64 = 1024 * 1024;
+
+/// Reads NDJSON commands until EOF, a read error, a Shutdown command, or a closed receiver.
+async fn read_commands<R: AsyncBufRead + Unpin>(
+    mut reader: R,
+    cmd_tx: &mpsc::UnboundedSender<IpcCommand>,
+    emitter: &IpcEmitter,
+) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match (&mut reader)
+            .take(MAX_COMMAND_LINE_BYTES + 1)
+            .read_until(b'\n', &mut buf)
+            .await
+        {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(err) => {
+                debug!(error = %err, "IPC stdin read failed; stopping reader");
+                return;
+            }
+        }
+        if buf.len() as u64 > MAX_COMMAND_LINE_BYTES && buf.last() != Some(&b'\n') {
+            // Drop the rest of the oversized line without buffering it.
+            loop {
+                let chunk = match reader.fill_buf().await {
+                    Ok(chunk) => chunk,
+                    Err(err) => {
+                        debug!(error = %err, "IPC stdin read failed; stopping reader");
+                        return;
+                    }
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                let (n, done) = match chunk.iter().position(|&b| b == b'\n') {
+                    Some(pos) => (pos + 1, true),
+                    None => (chunk.len(), false),
+                };
+                reader.consume(n);
+                if done {
+                    break;
+                }
+            }
+            warn!("Discarded oversized IPC command line");
+            emitter.emit_error(format!(
+                "invalid command: line exceeds {MAX_COMMAND_LINE_BYTES} bytes"
+            ));
+            continue;
+        }
+        let line = match String::from_utf8(std::mem::take(&mut buf)) {
+            Ok(line) => line,
+            Err(err) => {
+                warn!(error = %err, "Invalid UTF-8 in IPC command");
+                emitter.emit_error(format!("invalid command: {err}"));
+                continue;
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<IpcCommand>(trimmed) {
+            Ok(cmd) => {
+                let is_shutdown = matches!(cmd, IpcCommand::Shutdown);
+                if cmd_tx.send(cmd).is_err() || is_shutdown {
+                    return;
+                }
+            }
+            Err(err) => {
+                warn!(raw = %trimmed, error = %err, "Invalid IPC command JSON");
+                emitter.emit_error(format!("invalid command: {err}"));
+            }
+        }
+    }
+}
+
 pub fn spawn_ipc_io() -> (IpcEmitter, mpsc::UnboundedReceiver<IpcCommand>) {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<IpcEvent>();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<IpcCommand>();
@@ -439,25 +517,7 @@ pub fn spawn_ipc_io() -> (IpcEmitter, mpsc::UnboundedReceiver<IpcCommand>) {
 
     let err_emitter = IpcEmitter { tx: ev_tx.clone() };
     tokio::spawn(async move {
-        let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<IpcCommand>(trimmed) {
-                Ok(cmd) => {
-                    let is_shutdown = matches!(cmd, IpcCommand::Shutdown);
-                    if cmd_tx.send(cmd).is_err() || is_shutdown {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    warn!(raw = %trimmed, error = %err, "Invalid IPC command JSON");
-                    err_emitter.emit_error(format!("invalid command: {err}"));
-                }
-            }
-        }
+        read_commands(BufReader::new(tokio::io::stdin()), &cmd_tx, &err_emitter).await;
         // Stdin closed (parent exited) -> ensure graceful cleanup
         let _ = cmd_tx.send(IpcCommand::Shutdown);
     });
@@ -468,6 +528,26 @@ pub fn spawn_ipc_io() -> (IpcEmitter, mpsc::UnboundedReceiver<IpcCommand>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reader_survives_invalid_utf8_and_oversized_lines() {
+        let mut input = b"\xff\xfe\n".to_vec();
+        input.extend(vec![b'x'; MAX_COMMAND_LINE_BYTES as usize + 10]);
+        input.extend_from_slice(b"\n{\"cmd\":\"get_recent\"}\n");
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        read_commands(&input[..], &cmd_tx, &IpcEmitter { tx: ev_tx }).await;
+
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            IpcCommand::GetRecent { limit: 20 }
+        );
+        assert!(cmd_rx.try_recv().is_err());
+        for _ in 0..2 {
+            assert!(matches!(ev_rx.try_recv().unwrap(), IpcEvent::Error { .. }));
+        }
+        assert!(ev_rx.try_recv().is_err());
+    }
 
     #[test]
     fn parses_ipc_commands() {

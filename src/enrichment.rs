@@ -157,6 +157,8 @@ impl EnrichmentClient {
                 "--location",
                 "--max-time",
                 &timeout,
+                "--max-filesize",
+                "5M",
                 "--header",
                 "Accept: application/json",
                 "--user-agent",
@@ -313,14 +315,7 @@ impl EnrichmentClient {
     ) -> Result<EnrichedMetadata> {
         self.wait_musicbrainz_rate_limit().await;
 
-        let mut lucene = format!("recording:\"{}\"", escape_lucene(&query.title));
-        if has_query_artist(query) {
-            lucene.push_str(&format!(" AND artist:\"{}\"", escape_lucene(&query.artist)));
-        }
-        if !query.album.is_empty() {
-            lucene.push_str(&format!(" AND release:\"{}\"", escape_lucene(&query.album)));
-        }
-
+        let lucene = musicbrainz_lucene_query(query);
         let url = format!(
             "https://musicbrainz.org/ws/2/recording/?query={}&fmt=json&limit=5",
             percent_encode(&lucene)
@@ -375,7 +370,7 @@ impl EnrichmentClient {
         timeout_secs: u64,
     ) -> Result<(EnrichedMetadata, bool)> {
         let mut parts = vec![format!("track:\"{}\"", query.title.replace('"', ""))];
-        if !query.artist.is_empty() && query.artist != "Unknown Artist" {
+        if has_query_artist(query) {
             parts.push(format!("artist:\"{}\"", query.artist.replace('"', "")));
         }
         let q = parts.join(" ");
@@ -421,7 +416,7 @@ impl EnrichmentClient {
         query: &TrackLookupQuery,
         timeout_secs: u64,
     ) -> Result<EnrichedMetadata> {
-        let term = if !query.artist.is_empty() && query.artist != "Unknown Artist" {
+        let term = if has_query_artist(query) {
             format!("{} {}", query.artist, query.title)
         } else {
             query.title.clone()
@@ -516,6 +511,20 @@ fn is_http_url(url: &str) -> bool {
 
 fn non_empty_http_url(val: Option<&Value>) -> Option<String> {
     non_empty_str(val).filter(|u| is_http_url(u))
+}
+
+/// Title/artist are required; the album only boosts ranking so edition suffixes
+/// like "(Remastered 2009)" cannot zero out the result.
+fn musicbrainz_lucene_query(query: &TrackLookupQuery) -> String {
+    let mut lucene = format!("recording:\"{}\"", escape_lucene(&query.title));
+    if has_query_artist(query) {
+        lucene.push_str(&format!(" AND artist:\"{}\"", escape_lucene(&query.artist)));
+    }
+    if !query.album.is_empty() {
+        // Lucene's default operator is OR: `+` keeps the group required, the release clause optional.
+        lucene = format!("+({lucene}) release:\"{}\"", escape_lucene(&query.album));
+    }
+    lucene
 }
 
 fn has_query_artist(query: &TrackLookupQuery) -> bool {
@@ -1056,6 +1065,20 @@ mod tests {
             album: "Discovery".to_string(),
             duration_ms: 298_000,
         }
+    }
+
+    #[test]
+    fn musicbrainz_query_keeps_title_artist_required_and_album_optional() {
+        assert_eq!(
+            musicbrainz_lucene_query(&sample_query()),
+            r#"+(recording:"Digital Love" AND artist:"Daft Punk") release:"Discovery""#
+        );
+        let mut q = sample_query();
+        q.album.clear();
+        assert_eq!(
+            musicbrainz_lucene_query(&q),
+            r#"recording:"Digital Love" AND artist:"Daft Punk""#
+        );
     }
 
     #[test]
