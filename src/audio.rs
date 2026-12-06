@@ -642,6 +642,81 @@ impl PcmBuffer {
     }
 }
 
+/// Fixed-capacity, frame-aligned ring holding the most recent capture audio.
+/// Storage is allocated once in `new`; `push` only copies.
+#[derive(Debug)]
+pub struct PcmRingBuffer {
+    spec: PcmSpec,
+    data: Vec<u8>,
+    start: usize,
+    len: usize,
+}
+
+impl PcmRingBuffer {
+    pub fn new(spec: PcmSpec, max_ms: u64) -> Self {
+        let frames = (spec.sample_rate as u64).saturating_mul(max_ms) / 1000;
+        let cap = usize::try_from(frames)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(spec.bytes_per_frame());
+        Self {
+            spec,
+            data: vec![0; cap],
+            start: 0,
+            len: 0,
+        }
+    }
+
+    pub fn spec(&self) -> &PcmSpec {
+        &self.spec
+    }
+
+    pub fn clear(&mut self) {
+        self.start = 0;
+        self.len = 0;
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        let cap = self.data.len();
+        let usable = bytes.len() - (bytes.len() % self.spec.bytes_per_frame());
+        if cap == 0 || usable == 0 {
+            return;
+        }
+        // only the newest `cap` bytes can survive; cap is a whole number of frames
+        let bytes = &bytes[usable - usable.min(cap)..usable];
+        let write = (self.start + self.len) % cap;
+        let first = bytes.len().min(cap - write);
+        self.data[write..write + first].copy_from_slice(&bytes[..first]);
+        self.data[..bytes.len() - first].copy_from_slice(&bytes[first..]);
+        let total = self.len + bytes.len();
+        if total > cap {
+            self.start = (self.start + total - cap) % cap;
+            self.len = cap;
+        } else {
+            self.len = total;
+        }
+    }
+
+    /// The newest `ms` of audio (whole frames, at most what is buffered), oldest part first.
+    pub fn tail(&self, ms: u64) -> (&[u8], &[u8]) {
+        let cap = self.data.len();
+        let frame_bytes = self.spec.bytes_per_frame();
+        let frames = (self.spec.sample_rate as u64).saturating_mul(ms) / 1000;
+        let n = usize::try_from(frames)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(frame_bytes)
+            .min(self.len);
+        if n == 0 {
+            return (&[], &[]);
+        }
+        let begin = (self.start + self.len - n) % cap;
+        if begin + n <= cap {
+            (&self.data[begin..begin + n], &[])
+        } else {
+            (&self.data[begin..], &self.data[..begin + n - cap])
+        }
+    }
+}
+
 fn frame_exceeds_threshold(frame: &[u8], format: SampleFormat, threshold_linear: f64) -> bool {
     match format {
         SampleFormat::S16 => frame.as_chunks::<2>().0.iter().any(|&chunk| {
@@ -973,6 +1048,34 @@ mod tests {
     fn encode_s24_le(val: i32) -> [u8; 3] {
         let b = val.to_le_bytes();
         [b[0], b[1], b[2]]
+    }
+
+    #[test]
+    fn pcm_ring_buffer_keeps_newest_whole_frames_across_wrap() {
+        // 1 kHz so 1 frame == 1 ms; S24 stereo = 6 bytes per frame, capacity 4 frames
+        let spec = PcmSpec::new(1000, 2, SampleFormat::S24);
+        let mut ring = PcmRingBuffer::new(spec, 4);
+        let frames = |r: std::ops::Range<u8>| -> Vec<u8> { r.flat_map(|f| [f; 6]).collect() };
+        let joined = |(a, b): (&[u8], &[u8])| [a, b].concat();
+
+        assert_eq!(joined(ring.tail(10)), Vec::<u8>::new());
+        ring.push(&frames(0..3));
+        assert_eq!(joined(ring.tail(2)), frames(1..3));
+        // partial trailing frame is dropped, write wraps past the end
+        let mut chunk = frames(3..6);
+        chunk.push(0xff);
+        ring.push(&chunk);
+        assert_eq!(joined(ring.tail(10)), frames(2..6));
+        assert_eq!(joined(ring.tail(3)), frames(3..6));
+        // chunk larger than capacity keeps only its newest frames
+        ring.push(&frames(10..20));
+        assert_eq!(joined(ring.tail(4)), frames(16..20));
+        ring.clear();
+        assert_eq!(joined(ring.tail(4)), Vec::<u8>::new());
+
+        let mut f32_ring = PcmRingBuffer::new(PcmSpec::new(1000, 2, SampleFormat::F32), 0);
+        f32_ring.push(&[1; 8]);
+        assert_eq!(joined(f32_ring.tail(1)), Vec::<u8>::new());
     }
 
     #[test]

@@ -264,6 +264,11 @@ in
               default = 15;
               description = "Seconds to keep pw-record alive while playback is paused/stopped.";
             };
+            pre_roll_ms = lib.mkOption {
+              type = lib.types.ints.unsigned;
+              default = 0;
+              description = "Recent capture audio (ms, max 5000) prepended to a track whose player reports Playing late (0 = disabled).";
+            };
           };
 
           enrichment = {

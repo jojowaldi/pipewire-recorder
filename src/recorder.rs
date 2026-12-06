@@ -13,8 +13,8 @@ use zbus::message::Type;
 use zbus::{Connection, MatchRule, MessageStream};
 
 use crate::audio::{
-    BitExactStatus, DEFAULT_FALLBACK_CHANNELS, LevelMeter, PcmBuffer, PcmSpec, SilenceTracker,
-    negotiate_multi_pcm_spec, negotiate_pcm_spec,
+    BitExactStatus, DEFAULT_FALLBACK_CHANNELS, LevelMeter, PcmBuffer, PcmRingBuffer, PcmSpec,
+    SilenceTracker, negotiate_multi_pcm_spec, negotiate_pcm_spec,
 };
 use crate::config::{
     Config, MultiStreamLayout, OutputFormat, expand_path, normalize_manual_targets,
@@ -76,6 +76,13 @@ const MAX_MANUAL_PCM_BYTES: usize = 512 * 1024 * 1024;
 
 /// Auto takes with no track length buffer at most this long (~230 MB at 48 kHz f32 stereo).
 const NO_LENGTH_BUFFER_LIMIT_MS: u64 = 10 * 60 * 1000;
+
+/// Upper bounds for the pre-roll ring: `audio.pre_roll_ms` and its size in bytes.
+const MAX_PRE_ROLL_MS: u64 = 5_000;
+const MAX_PRE_ROLL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A longer stall in the capture stream means the pre-roll no longer ends at "now".
+const PRE_ROLL_MAX_GAP: Duration = Duration::from_millis(500);
 
 /// Set once the daemon begins shutting down; pending saves skip network enrichment to finish in time.
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
@@ -1076,6 +1083,13 @@ impl ActivePwCapture {
         }
     }
 
+    fn single_capture(&self) -> Option<(u32, &PcmSpec)> {
+        match self {
+            Self::Single(pw) => Some((pw.pid()?, &pw.spec)),
+            Self::Multi(_) => None,
+        }
+    }
+
     fn matches_single(&self, serial: u32, spec: &PcmSpec) -> bool {
         matches!(self, Self::Single(pw) if pw.target_serial == serial && same_single_capture_spec(&pw.spec, spec))
     }
@@ -1177,6 +1191,121 @@ impl LiveLevelMeter {
         } else {
             None
         }
+    }
+}
+
+/// Most recent audio of the running single-node capture, kept so a track whose `Playing`
+/// arrives late can get back the intro that was already captured.
+struct PreRoll {
+    ring: PcmRingBuffer,
+    /// pw-record pid: a respawn (even same node and format) must not splice old and new audio
+    capture_id: u32,
+    last_push: Instant,
+    /// Audio clock of the current run: frames pushed since the last clear, and the earliest
+    /// `push time - pushed duration` seen. Chunks handled late (event loop busy) do not move
+    /// it, so `anchor + frames` estimates when the newest buffered audio was captured.
+    frames: u64,
+    anchor: Instant,
+}
+
+impl PreRoll {
+    fn audio_duration(&self, frames: u64) -> Duration {
+        Duration::from_micros(
+            frames.saturating_mul(1_000_000) / self.ring.spec().sample_rate.max(1) as u64,
+        )
+    }
+}
+
+/// `capture` is the running single-node capture as (pw-record pid, spec); `None` for multi-stream.
+fn feed_pre_roll(
+    pre_roll: &mut Option<PreRoll>,
+    pre_roll_ms: u64,
+    capture: Option<(u32, &PcmSpec)>,
+    bytes: &[u8],
+) {
+    let Some((capture_id, spec)) = capture else {
+        *pre_roll = None;
+        return;
+    };
+    if pre_roll_ms == 0 {
+        return;
+    }
+    let now = Instant::now();
+    let p = match pre_roll {
+        // other process or a stall: buffered audio is not the lead-in of what plays now
+        Some(p) if same_single_capture_spec(p.ring.spec(), spec) => {
+            if p.capture_id != capture_id
+                || now.saturating_duration_since(p.last_push) > PRE_ROLL_MAX_GAP
+            {
+                p.ring.clear();
+                p.frames = 0;
+                p.anchor = now;
+            }
+            p
+        }
+        _ => {
+            let bytes_per_sec = (spec.sample_rate as u64)
+                .saturating_mul(spec.bytes_per_frame() as u64)
+                .max(1);
+            let max_ms = pre_roll_ms
+                .min(MAX_PRE_ROLL_MS)
+                .min(MAX_PRE_ROLL_BYTES.saturating_mul(1000) / bytes_per_sec);
+            pre_roll.insert(PreRoll {
+                ring: PcmRingBuffer::new(spec.clone(), max_ms),
+                capture_id,
+                last_push: now,
+                frames: 0,
+                anchor: now,
+            })
+        }
+    };
+    p.ring.push(bytes);
+    p.capture_id = capture_id;
+    p.last_push = now;
+    p.frames += (bytes.len() / spec.bytes_per_frame().max(1)) as u64;
+    if let Some(candidate) = now.checked_sub(p.audio_duration(p.frames)) {
+        p.anchor = p.anchor.min(candidate);
+    }
+}
+
+/// Prepends the part of the track that played before its late `Playing` announcement.
+fn apply_pre_roll(
+    session: &mut RecordingSession,
+    pre_roll: Option<&PreRoll>,
+    capture: Option<(u32, &PcmSpec)>,
+    pre_roll_ms: u64,
+) {
+    let (Some(p), Some((capture_id, spec))) = (pre_roll, capture) else {
+        return;
+    };
+    if p.capture_id != capture_id
+        || p.last_push.elapsed() > PRE_ROLL_MAX_GAP
+        || !same_single_capture_spec(p.ring.spec(), spec)
+        || !same_single_capture_spec(p.ring.spec(), &session.pcm.spec)
+    {
+        return;
+    }
+    // audio captured after the ring's newest frame is still queued and reaches the session next
+    let in_flight_ms = (p.anchor + p.audio_duration(p.frames))
+        .elapsed()
+        .as_millis() as u64;
+    let want_ms = session
+        .started_at_offset_ms
+        .saturating_sub(in_flight_ms)
+        .min(pre_roll_ms);
+    let (older, newer) = p.ring.tail(want_ms);
+    session.push_bytes(older);
+    session.push_bytes(newer);
+    let recovered_ms = session.captured_ms();
+    if recovered_ms > 0 {
+        session.started_at_offset_ms = session
+            .started_at_offset_ms
+            .saturating_sub(recovered_ms + in_flight_ms);
+        info!(
+            title = %session.meta.title,
+            recovered_ms,
+            "Prepended pre-roll audio to late-announced track"
+        );
     }
 }
 
@@ -1468,6 +1597,7 @@ async fn run_daemon_inner(
     let mut last_player: Option<PlayerSnapshot> = None;
     let mut active_session: Option<RecordingSession> = None;
     let mut active_pw: Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)> = None;
+    let mut pre_roll: Option<PreRoll> = None;
     let mut current_pw_node: Option<PipeWireNode> = None;
     let mut multi_any_source_running: Option<bool> = None;
     let mut current_clock = PipeWireClockInfo::default();
@@ -1537,6 +1667,7 @@ async fn run_daemon_inner(
                 &mut bit_exact_detail,
                 &mut forced_clock_rate,
                 &mut active_pw,
+                pre_roll.as_ref(),
                 snap,
                 &mut active_session,
                 &mut paused_since,
@@ -1641,6 +1772,7 @@ async fn run_daemon_inner(
                                         &mut bit_exact_detail,
                                         &mut forced_clock_rate,
                                         &mut active_pw,
+                                        pre_roll.as_ref(),
                                         snap,
                                         &mut active_session,
                                         &mut paused_since,
@@ -1949,6 +2081,7 @@ async fn run_daemon_inner(
                                     &mut bit_exact_detail,
                                     &mut forced_clock_rate,
                                     &mut active_pw,
+                                    pre_roll.as_ref(),
                                     snap,
                                     &mut active_session,
                                     &mut paused_since,
@@ -2286,6 +2419,14 @@ async fn run_daemon_inner(
                         {
                             em.emit(ev);
                         }
+                        if let Some((pw, _)) = active_pw.as_ref() {
+                            feed_pre_roll(
+                                &mut pre_roll,
+                                config.audio.pre_roll_ms,
+                                pw.single_capture(),
+                                &bytes,
+                            );
+                        }
                         let mut hit_manual_limit = false;
                         let mut invalidated_by_silence = false;
                         if let Some(ref mut session) = active_session
@@ -2498,6 +2639,7 @@ async fn run_daemon_inner(
                                 &mut bit_exact_detail,
                                 &mut forced_clock_rate,
                                 &mut active_pw,
+                                pre_roll.as_ref(),
                                 snap,
                                 &mut active_session,
                                 &mut paused_since,
@@ -2557,6 +2699,7 @@ async fn run_daemon_inner(
                                         &mut bit_exact_detail,
                                         &mut forced_clock_rate,
                                         &mut active_pw,
+                                        pre_roll.as_ref(),
                                         snap,
                                         &mut active_session,
                                         &mut paused_since,
@@ -2643,6 +2786,7 @@ async fn run_daemon_inner(
                                 &mut bit_exact_detail,
                                 &mut forced_clock_rate,
                                 &mut active_pw,
+                                pre_roll.as_ref(),
                                 snap,
                                 &mut active_session,
                                 &mut paused_since,
@@ -3371,6 +3515,7 @@ async fn handle_snapshot(
     bit_exact_detail: &mut Option<String>,
     forced_clock_rate: &mut Option<ForcedClockRate>,
     active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
+    pre_roll: Option<&PreRoll>,
     mut snap: PlayerSnapshot,
     active_session: &mut Option<RecordingSession>,
     paused_since: &mut Option<Instant>,
@@ -3631,6 +3776,12 @@ async fn handle_snapshot(
             if !recording_enabled {
                 session.skip_buffering = true;
             }
+            apply_pre_roll(
+                &mut session,
+                pre_roll,
+                active_pw.as_ref().and_then(|(pw, _)| pw.single_capture()),
+                config.audio.pre_roll_ms,
+            );
             *active_session = Some(session);
         }
 
@@ -5142,6 +5293,57 @@ mod tests {
             length_us: length_ms * 1000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn pre_roll_recovers_late_announced_intro_up_to_limit() {
+        // 1 kHz mono S16: 1 frame == 1 ms == 2 bytes
+        let spec = PcmSpec::new(1000, 1, crate::audio::SampleFormat::S16);
+        let new_session = |offset_ms: u64| {
+            RecordingSession::new(
+                test_meta(60_000),
+                spec.clone(),
+                BitExactStatus::Verified,
+                offset_ms,
+                (offset_ms as i64) * 1000,
+                None,
+                crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+            )
+        };
+        let mut pre_roll = None;
+        feed_pre_roll(&mut pre_roll, 1500, Some((7, &spec)), &vec![1u8; 2000 * 2]);
+
+        // announced 400 ms in: ~400 ms recovered (minus time since the last push), offset reduced
+        let mut s = new_session(400);
+        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500);
+        assert!(
+            (350..=400).contains(&s.captured_ms()),
+            "{}",
+            s.captured_ms()
+        );
+        assert!(s.started_at_offset_ms <= 400 - s.captured_ms());
+
+        // never more than pre_roll_ms
+        let mut s = new_session(2000);
+        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500);
+        assert_eq!(s.captured_ms(), 1500);
+
+        // other pw-record process, multi-stream capture or offset 0: nothing prepended
+        for (offset, capture) in [(400, Some((8, &spec))), (400, None), (0, Some((7, &spec)))] {
+            let mut s = new_session(offset);
+            apply_pre_roll(&mut s, pre_roll.as_ref(), capture, 1500);
+            assert_eq!(s.captured_ms(), 0);
+        }
+
+        // a new pw-record process clears the ring before new audio lands in it
+        feed_pre_roll(&mut pre_roll, 1500, Some((8, &spec)), &[1u8; 20]);
+        let mut s = new_session(400);
+        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((8, &spec)), 1500);
+        assert_eq!(s.captured_ms(), 10);
+
+        // multi-stream capture drops the ring
+        feed_pre_roll(&mut pre_roll, 1500, None, &[1u8; 20]);
+        assert!(pre_roll.is_none());
     }
 
     fn make_session_with_duration(

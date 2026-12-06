@@ -109,6 +109,9 @@ audio:
   silence_threshold_db: -60.0
   max_trim_ms: 1500
   idle_timeout_secs: 15
+  # Recent capture audio (ms, max 5000) kept while pw-record runs; prepended to a track whose
+  # player reports Playing late (position > 0). 0 = disabled.
+  pre_roll_ms: 0
 
 # Optional external metadata enrichment (disabled by default; toggle with `pipewire-recorder enrichment on|off|toggle`)
 enrichment:
@@ -523,6 +526,7 @@ pub struct AudioConfig {
     pub silence_threshold_db: f32,
     pub max_trim_ms: u64,
     pub idle_timeout_secs: u64,
+    pub pre_roll_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -635,6 +639,7 @@ impl Default for AudioConfig {
             silence_threshold_db: -60.0,
             max_trim_ms: 1500,
             idle_timeout_secs: 15,
+            pre_roll_ms: 0,
         }
     }
 }

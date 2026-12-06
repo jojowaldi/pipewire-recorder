@@ -2273,6 +2273,10 @@ impl PwMultiRecorderProcess {
 }
 
 impl PwRecorderProcess {
+    pub fn pid(&self) -> Option<u32> {
+        self.proc.child.id()
+    }
+
     pub async fn spawn(
         node: &PipeWireNode,
         spec: PcmSpec,
