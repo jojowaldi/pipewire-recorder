@@ -49,6 +49,7 @@ use crate::split_cmd;
 use crate::tagger::{
     CoverArtCache, MultiStreamEncodingPlan, check_multi_stream_plan_requirements,
     encode_and_tag_audio_with_plan, fetch_cover_art, has_ffmpeg_in_path, resolve_multi_stream_plan,
+    source_display_name,
 };
 
 /// A take with at most this much audio has just started: position resets and stops here are not user actions.
@@ -3763,6 +3764,23 @@ async fn finalize_active_session(
     }
 }
 
+/// Source names (channel order) of a take that keeps its streams apart; empty for one source
+/// or a mixdown, so recent entries offer `split` only where it applies.
+fn multi_stream_source_names(
+    sources: &[ChannelSource],
+    plan: MultiStreamEncodingPlan,
+) -> Vec<String> {
+    let mut kept: Vec<_> = sources
+        .iter()
+        .filter(|s| !s.channel_indices.is_empty())
+        .collect();
+    if kept.len() < 2 || matches!(plan, MultiStreamEncodingPlan::MixDown(_)) {
+        return Vec::new();
+    }
+    kept.sort_by_key(|s| s.channel_indices[0]);
+    kept.into_iter().map(source_display_name).collect()
+}
+
 fn select_pcm_bytes_for_encoding<'a>(pcm: &'a PcmBuffer, config: &Config) -> &'a [u8] {
     if !config.audio.trim_silence {
         return pcm.as_bytes();
@@ -3889,6 +3907,7 @@ fn spawn_save_session(
                             output_path.clone(),
                             captured_ms,
                             enrichment_record,
+                            multi_stream_source_names(&session.sources, plan),
                         );
                     } else {
                         guard.record_entry(
@@ -4926,6 +4945,38 @@ pub async fn run_manual_record_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_entry_sources_only_for_kept_apart_multi_stream_takes() {
+        let src = |name: &str, channels: Vec<u16>| ChannelSource {
+            target: format!("{name}-target"),
+            node_id: 1,
+            serial: 1,
+            display_name: name.into(),
+            media_class: "Audio/Sink".into(),
+            channel_indices: channels,
+            channel_names: Vec::new(),
+        };
+        // Listed out of channel order on purpose: names come back in channel order.
+        let two = [
+            src("USB Microphone", vec![2]),
+            src("System Output", vec![0, 1]),
+        ];
+        let flac = MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Flac);
+        assert_eq!(
+            multi_stream_source_names(&two, flac),
+            vec!["System Output", "USB Microphone"]
+        );
+        assert_eq!(
+            multi_stream_source_names(&two, MultiStreamEncodingPlan::MultiTrackMka).len(),
+            2
+        );
+        assert!(
+            multi_stream_source_names(&two, MultiStreamEncodingPlan::MixDown(OutputFormat::Flac))
+                .is_empty()
+        );
+        assert!(multi_stream_source_names(&two[..1], flac).is_empty());
+    }
 
     fn test_meta(length_ms: u64) -> TrackMetadata {
         TrackMetadata {

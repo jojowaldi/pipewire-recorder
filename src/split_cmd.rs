@@ -48,6 +48,8 @@ struct Probe {
     /// Sources came from a valid `STREAM_LAYOUT` tag or `.mka` tracks, not the per-channel fallback.
     tagged: bool,
     sources: Vec<Source>,
+    /// ffprobe `codec_name` of each audio stream, in stream order.
+    codecs: Vec<String>,
     total_channels: u16,
     sample_rate: u32,
     depth: Depth,
@@ -205,6 +207,15 @@ fn probe(input: &Path) -> Result<Probe> {
         _ => 0,
     };
     let tags = json.get("format").map(tag_list).unwrap_or_default();
+    let codecs = streams
+        .iter()
+        .map(|s| {
+            s.get("codec_name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
 
     let multitrack = streams.len() > 1;
     let mut tagged = multitrack;
@@ -249,6 +260,7 @@ fn probe(input: &Path) -> Result<Probe> {
         multitrack,
         tagged,
         sources,
+        codecs,
         total_channels,
         sample_rate,
         depth,
@@ -351,7 +363,8 @@ fn plan_jobs(opts: &SplitOptions, p: &Probe, format: OutputFormat) -> Vec<Job> {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "recording".to_string());
-    let common = |channels: u16| {
+    // `copy`: stream copy instead of encoding (an `.mka` track already in the target codec).
+    let common = |channels: u16, copy: bool| {
         let mut a = vec![
             "-map_metadata".to_string(),
             "0".to_string(),
@@ -360,14 +373,26 @@ fn plan_jobs(opts: &SplitOptions, p: &Probe, format: OutputFormat) -> Vec<Job> {
             "-1".to_string(),
         ];
         a.extend(strip_layout_tag_args(&p.tags));
-        a.extend(codec_args(
-            format,
-            p.depth,
-            channels,
-            p.sample_rate,
-            opts.bitrate_kbps,
-        ));
+        if copy {
+            a.extend(["-c:a".to_string(), "copy".to_string()]);
+        } else {
+            a.extend(codec_args(
+                format,
+                p.depth,
+                channels,
+                p.sample_rate,
+                opts.bitrate_kbps,
+            ));
+        }
         a
+    };
+    // Encoder for `format` (`-c:a <enc>`), e.g. `flac`, `pcm_s24le`, `libopus`.
+    let encoder = codec_args(format, p.depth, 2, p.sample_rate, opts.bitrate_kbps)
+        .get(1)
+        .cloned()
+        .unwrap_or_default();
+    let copyable = |codec: &str| {
+        !codec.is_empty() && (codec == encoder || encoder.strip_prefix("lib") == Some(codec))
     };
     let inputs = if p.multitrack {
         let labels: String = (0..p.sources.len()).map(|i| format!("[0:a:{i}]")).collect();
@@ -376,7 +401,7 @@ fn plan_jobs(opts: &SplitOptions, p: &Probe, format: OutputFormat) -> Vec<Job> {
         "[0:a:0]".to_string()
     };
 
-    let mut planned: Vec<(String, Vec<String>, u16)> = Vec::new();
+    let mut planned: Vec<(String, Vec<String>, u16, bool)> = Vec::new();
     if opts.mixdown {
         // Untagged file: keep its own stereo image instead of summing per-channel "sources".
         let whole = [Source {
@@ -393,6 +418,7 @@ fn plan_jobs(opts: &SplitOptions, p: &Probe, format: OutputFormat) -> Vec<Job> {
                 "[o]".to_string(),
             ],
             2,
+            false,
         ));
     } else {
         for (i, src) in p.sources.iter().enumerate() {
@@ -418,13 +444,14 @@ fn plan_jobs(opts: &SplitOptions, p: &Probe, format: OutputFormat) -> Vec<Job> {
             } else {
                 src.name.clone()
             };
-            planned.push((label, args, n as u16));
+            let copy = p.multitrack && p.codecs.get(i).is_some_and(|c| copyable(c));
+            planned.push((label, args, n as u16, copy));
         }
     }
 
     let mut reserved = HashSet::new();
     let mut jobs = Vec::new();
-    for (label, mut args, channels) in planned {
+    for (label, mut args, channels, copy) in planned {
         let base = out_dir.join(format!(
             "{}.{}",
             sanitize_component(&format!("{stem} - {label}")),
@@ -436,7 +463,7 @@ fn plan_jobs(opts: &SplitOptions, p: &Probe, format: OutputFormat) -> Vec<Job> {
             next_free_path(base, &reserved)
         };
         reserved.insert(output.clone());
-        args.extend(common(channels));
+        args.extend(common(channels, copy));
         jobs.push(Job {
             label,
             output,
@@ -500,6 +527,31 @@ fn run_job(input: &Path, job: &Job, force: bool) -> Result<()> {
     res
 }
 
+/// Remove `.tmp-split-*` leftovers older than an hour in `dir` (e.g. an earlier split killed by
+/// Ctrl+C), matching the daemon's startup temp sweep. Not recursive, never follows symlinks.
+fn sweep_stale_split_temps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp-split-")
+            && entry.metadata().is_ok_and(|md| {
+                md.is_file()
+                    && md
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|age| age > std::time::Duration::from_secs(3600))
+            });
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Split (or mix down) `opts.input`; returns the written (or, with `dry_run`, planned) paths.
 pub fn run_split_command(opts: &SplitOptions) -> Result<Vec<PathBuf>> {
     check_tool_in_path("ffprobe")?;
@@ -536,6 +588,11 @@ pub fn run_split_command(opts: &SplitOptions) -> Result<Vec<PathBuf>> {
         None => OutputFormat::Flac,
     };
     let jobs = plan_jobs(opts, &p, format);
+    if !opts.dry_run
+        && let Some(dir) = jobs.first().and_then(|j| j.output.parent())
+    {
+        sweep_stale_split_temps(dir);
+    }
 
     let say = |line: String| {
         if !opts.quiet {
@@ -728,6 +785,170 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Mean level (dB) of `freq` Hz in output channel `ch`, via a narrow bandpass.
+    fn band_db(file: &Path, ch: u8, freq: u32) -> f64 {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "info", "-nostdin", "-i"])
+            .arg(file)
+            .args([
+                "-af",
+                &format!("pan=mono|c0=c{ch},bandpass=f={freq}:t=q:w=20,volumedetect"),
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let log = String::from_utf8_lossy(&out.stderr);
+        let db = log
+            .split("mean_volume:")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .unwrap_or_else(|| panic!("no mean_volume in {log}"));
+        db.parse().unwrap()
+    }
+
+    /// Sources are sines: System Output 440 Hz (L) / 880 Hz (R), USB Microphone 1200 Hz (mono).
+    /// The stereo mixdown must carry the mic on both sides and each system side only on its own.
+    fn assert_mixdown_has_both_sources(mix: &Path) {
+        let p = probe(mix).unwrap();
+        assert_eq!(p.total_channels, 2);
+        let (l440, l880, l1200) = (
+            band_db(mix, 0, 440),
+            band_db(mix, 0, 880),
+            band_db(mix, 0, 1200),
+        );
+        let (r440, r880, r1200) = (
+            band_db(mix, 1, 440),
+            band_db(mix, 1, 880),
+            band_db(mix, 1, 1200),
+        );
+        assert!(
+            l440 > l880 + 15.0 && l1200 > l880 + 15.0,
+            "left: {l440} {l880} {l1200}"
+        );
+        assert!(
+            r880 > r440 + 15.0 && r1200 > r440 + 15.0,
+            "right: {r440} {r880} {r1200}"
+        );
+    }
+
+    /// End-to-end: multi-track `.mka` like a #27 MultiTrack take (FLAC tracks with titles).
+    /// FLAC stems are stream copies; another format is re-encoded; the mixdown has both sources.
+    #[test]
+    fn splits_and_mixes_down_multitrack_mka() {
+        if check_tool_in_path("ffmpeg").is_err() || check_tool_in_path("ffprobe").is_err() {
+            eprintln!("skipping: ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pwr-split-mka-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("take.mka");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(["-f", "lavfi", "-i", "sine=440:d=0.5:sample_rate=48000"])
+            .args(["-f", "lavfi", "-i", "sine=880:d=0.5:sample_rate=48000"])
+            .args(["-f", "lavfi", "-i", "sine=1200:d=0.5:sample_rate=48000"])
+            .args([
+                "-filter_complex",
+                "[0][1]join=inputs=2:channel_layout=stereo:map=0.0-FL|1.0-FR[sys]",
+            ])
+            .args(["-map", "[sys]", "-map", "2:a"])
+            .args(["-c:a", "flac", "-sample_fmt", "s16"])
+            .args(["-metadata", "ARTIST=Me"])
+            .args(["-metadata:s:a:0", "title=System Output"])
+            .args(["-metadata:s:a:1", "title=USB Microphone"])
+            .arg(&input)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let mut opts = SplitOptions {
+            input: input.clone(),
+            output_dir: None,
+            format: None,
+            bitrate_kbps: 192,
+            mixdown: false,
+            dry_run: false,
+            force: false,
+            quiet: true,
+        };
+        let p = probe(&input).unwrap();
+        let is_copy = |j: &Job| j.args.windows(2).any(|w| w == ["-c:a", "copy"]);
+        assert!(plan_jobs(&opts, &p, OutputFormat::Flac).iter().all(is_copy));
+        assert!(!plan_jobs(&opts, &p, OutputFormat::Wav).iter().any(is_copy));
+        assert!(!plan_jobs(&opts, &p, OutputFormat::Opus).iter().any(is_copy));
+
+        let outs = run_split_command(&opts).unwrap();
+        assert_eq!(
+            outs,
+            vec![
+                dir.join("take - System Output.flac"),
+                dir.join("take - USB Microphone.flac")
+            ]
+        );
+        for (i, (out, channels)) in outs.iter().zip([2, 1]).enumerate() {
+            let got = probe(out).unwrap();
+            assert_eq!((got.total_channels, got.depth), (channels, Depth::S16));
+            assert!(
+                got.tags
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("artist") && v == "Me")
+            );
+            // Track title must not replace the recording's tags.
+            assert!(
+                !got.tags
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("title"))
+            );
+            let hash = |f: &Path, map: &str| {
+                let out = Command::new("ffmpeg")
+                    .args(["-v", "error", "-nostdin", "-i"])
+                    .arg(f)
+                    .args(["-map", map, "-c:a", "pcm_s16le", "-f", "hash", "-"])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                out.stdout
+            };
+            assert_eq!(hash(out, "0:a:0"), hash(&input, &format!("0:a:{i}")));
+        }
+
+        opts.mixdown = true;
+        let mix = run_split_command(&opts).unwrap();
+        assert_eq!(mix, vec![dir.join("take - Mixdown.flac")]);
+        assert_mixdown_has_both_sources(&mix[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_sweeps_only_stale_split_temps() {
+        let dir = std::env::temp_dir().join(format!("pwr-split-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let stale = dir.join(".tmp-split-1.flac");
+        let fresh = dir.join(".tmp-split-2.flac");
+        let other = dir.join(".tmp-other.flac");
+        for f in [&stale, &fresh, &other] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        for f in [&stale, &other] {
+            std::fs::File::options()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        sweep_stale_split_temps(&dir);
+        assert!(!stale.exists());
+        assert!(fresh.exists() && other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// End-to-end against real ffmpeg: 3-channel 24-bit FLAC tagged like a #27 recording.
     #[test]
     fn splits_and_mixes_down_tagged_flac() {
@@ -746,7 +967,7 @@ mod tests {
             .args(["-f", "lavfi", "-i", "sine=1200:d=0.5:sample_rate=48000"])
             .args([
                 "-filter_complex",
-                "[0][1][2]join=inputs=3:channel_layout=3.0",
+                "[0][1][2]join=inputs=3:channel_layout=3.0:map=0.0-FL|1.0-FR|2.0-FC",
             ])
             .args([
                 "-c:a",
@@ -823,6 +1044,7 @@ mod tests {
         assert_eq!(mix, vec![dir.join("session - Mixdown.wav")]);
         let p = probe(&mix[0]).unwrap();
         assert_eq!((p.total_channels, p.depth), (2, Depth::S24));
+        assert_mixdown_has_both_sources(&mix[0]);
 
         // No temp leftovers; input untouched.
         let leftovers = std::fs::read_dir(&dir)

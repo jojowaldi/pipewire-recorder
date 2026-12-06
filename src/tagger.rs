@@ -418,7 +418,7 @@ fn format_channel_range(indices: &[u16]) -> String {
     }
 }
 
-fn source_display_name(src: &ChannelSource) -> String {
+pub fn source_display_name(src: &ChannelSource) -> String {
     let name = sanitize_tag_value(&src.display_name);
     if name.is_empty() {
         sanitize_tag_value(&src.target)

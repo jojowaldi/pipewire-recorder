@@ -328,6 +328,9 @@ pub struct IpcRecordedEntry {
     pub file_path: String,
     pub recorded_at_unix: u64,
     pub duration_ms: u64,
+    /// Source names in channel order for a multi-stream take; omitted otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
 }
 
 impl From<&RecordedEntry> for IpcRecordedEntry {
@@ -340,6 +343,7 @@ impl From<&RecordedEntry> for IpcRecordedEntry {
             file_path: entry.file_path.to_string_lossy().to_string(),
             recorded_at_unix: entry.recorded_at_unix,
             duration_ms: entry.duration_ms,
+            sources: entry.sources.clone(),
         }
     }
 }
@@ -1012,5 +1016,27 @@ mod tests {
             })
         );
         assert!(IPC_CAPABILITIES.contains(&"split_recording"));
+
+        // Recent entries carry `sources` only for multi-stream takes.
+        let mut entry = RecordedEntry {
+            track_id: "t".into(),
+            canonical_key: "k".into(),
+            title: "Session".into(),
+            artist: String::new(),
+            album: String::new(),
+            file_path: "/r/a.flac".into(),
+            recorded_at_unix: 1,
+            duration_ms: 2,
+            enrichment: None,
+            sources: Vec::new(),
+        };
+        let single = serde_json::to_value(IpcRecordedEntry::from(&entry)).unwrap();
+        assert!(single.get("sources").is_none());
+        entry.sources = vec!["System Output".into(), "USB Microphone".into()];
+        let multi = serde_json::to_value(IpcRecordedEntry::from(&entry)).unwrap();
+        assert_eq!(
+            multi["sources"],
+            serde_json::json!(["System Output", "USB Microphone"])
+        );
     }
 }
