@@ -34,7 +34,7 @@ pub struct Source {
 }
 
 /// Sample depth of the input, so lossless outputs keep it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Depth {
     S16,
     S24,
@@ -50,10 +50,14 @@ struct Probe {
     sources: Vec<Source>,
     /// ffprobe `codec_name` of each audio stream, in stream order.
     codecs: Vec<String>,
+    /// `(depth, sample_rate)` of each audio stream, in stream order.
+    stream_formats: Vec<(Depth, u32)>,
     total_channels: u16,
     sample_rate: u32,
     depth: Depth,
     tags: Vec<(String, String)>,
+    /// Tags were read from `streams[0].tags` (Ogg/Opus) rather than container `format.tags`.
+    tags_from_stream: bool,
 }
 
 /// Parse `0-1:System Output (FL,FR);2:USB Microphone (MONO)` into sources. `None` when the
@@ -132,6 +136,49 @@ fn strip_layout_tag_args(tags: &[(String, String)]) -> Vec<String> {
     args
 }
 
+/// Prepend `./` to bare relative paths so ffmpeg/ffprobe never parse a leading `-` as an
+/// option or a colon in the first segment (`2026:12/a.flac`) as a URL protocol.
+fn safe_ffmpeg_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if matches!(
+        path.components().next(),
+        Some(std::path::Component::Normal(_))
+    ) {
+        std::borrow::Cow::Owned(Path::new(".").join(path))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
+fn stream_format(stream: &Value) -> (Depth, u32) {
+    let int_field = |key: &str| -> u64 {
+        match stream.get(key) {
+            Some(Value::String(s)) => s.parse().unwrap_or(0),
+            Some(v) => v.as_u64().unwrap_or(0),
+            None => 0,
+        }
+    };
+    let sample_fmt = stream
+        .get("sample_fmt")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let depth = if sample_fmt.starts_with("flt") || sample_fmt.starts_with("dbl") {
+        Depth::Float
+    } else if sample_fmt.starts_with("s32") || sample_fmt.starts_with("s64") {
+        let bits = match int_field("bits_per_raw_sample") {
+            0 => int_field("bits_per_sample"),
+            b => b,
+        };
+        if (1..=24).contains(&bits) {
+            Depth::S24
+        } else {
+            Depth::S32
+        }
+    } else {
+        Depth::S16
+    };
+    (depth, int_field("sample_rate") as u32)
+}
+
 fn probe(input: &Path) -> Result<Probe> {
     let out = Command::new("ffprobe")
         .args([
@@ -142,7 +189,7 @@ fn probe(input: &Path) -> Result<Probe> {
             "-show_format",
             "-show_streams",
         ])
-        .arg(input)
+        .arg(safe_ffmpeg_path(input).as_ref())
         .output()
         .context("failed to spawn ffprobe")?;
     if !out.status.success() {
@@ -176,37 +223,21 @@ fn probe(input: &Path) -> Result<Probe> {
         .first()
         .with_context(|| format!("{} has no audio stream", input.display()))?;
     let channels_of = |s: &Value| s.get("channels").and_then(Value::as_u64).unwrap_or(0) as u16;
-    let int_field = |key: &str| -> u64 {
-        match first.get(key) {
-            Some(Value::String(s)) => s.parse().unwrap_or(0),
-            Some(v) => v.as_u64().unwrap_or(0),
-            None => 0,
-        }
-    };
-    let sample_fmt = first
-        .get("sample_fmt")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let depth = if sample_fmt.starts_with("flt") || sample_fmt.starts_with("dbl") {
-        Depth::Float
-    } else if sample_fmt.starts_with("s32") || sample_fmt.starts_with("s64") {
-        let bits = match int_field("bits_per_raw_sample") {
-            0 => int_field("bits_per_sample"),
-            b => b,
-        };
-        if (1..=24).contains(&bits) {
-            Depth::S24
-        } else {
-            Depth::S32
-        }
+    let stream_formats: Vec<(Depth, u32)> = streams.iter().map(|s| stream_format(s)).collect();
+    let depth = stream_formats
+        .iter()
+        .map(|(d, _)| *d)
+        .max()
+        .unwrap_or(Depth::S16);
+    let sample_rate = stream_formats.iter().map(|(_, r)| *r).max().unwrap_or(0);
+    let format_tags = json.get("format").map(tag_list).unwrap_or_default();
+    let (tags, tags_from_stream) = if streams.len() == 1 && format_tags.is_empty() {
+        let stream_tags = tag_list(first);
+        let from_stream = !stream_tags.is_empty();
+        (stream_tags, from_stream)
     } else {
-        Depth::S16
+        (format_tags, false)
     };
-    let sample_rate = match first.get("sample_rate") {
-        Some(Value::String(s)) => s.parse().unwrap_or(0),
-        _ => 0,
-    };
-    let tags = json.get("format").map(tag_list).unwrap_or_default();
     let codecs = streams
         .iter()
         .map(|s| {
@@ -261,10 +292,12 @@ fn probe(input: &Path) -> Result<Probe> {
         tagged,
         sources,
         codecs,
+        stream_formats,
         total_channels,
         sample_rate,
         depth,
         tags,
+        tags_from_stream,
     })
 }
 
@@ -272,7 +305,8 @@ fn pan_layout(channels: usize) -> String {
     match channels {
         1 => "mono".to_string(),
         2 => "stereo".to_string(),
-        n => format!("{n}c"),
+        n @ 3..=8 => format!("{n}c"),
+        n => format!("{n}C"),
     }
 }
 
@@ -363,11 +397,12 @@ fn plan_jobs(opts: &SplitOptions, p: &Probe, format: OutputFormat) -> Vec<Job> {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "recording".to_string());
-    // `copy`: stream copy instead of encoding (an `.mka` track already in the target codec).
-    let common = |channels: u16, copy: bool| {
+    let meta_src = if p.tags_from_stream { "0:s:a:0" } else { "0" };
+    // `copy`: stream copy instead of encoding (an `.mka` track already in the target lossless codec).
+    let common = |channels: u16, depth: Depth, rate: u32, copy: bool| {
         let mut a = vec![
             "-map_metadata".to_string(),
-            "0".to_string(),
+            meta_src.to_string(),
             // Drop per-stream tags (an .mka track title would replace the recording's title).
             "-map_metadata:s:a".to_string(),
             "-1".to_string(),
@@ -376,33 +411,19 @@ fn plan_jobs(opts: &SplitOptions, p: &Probe, format: OutputFormat) -> Vec<Job> {
         if copy {
             a.extend(["-c:a".to_string(), "copy".to_string()]);
         } else {
-            a.extend(codec_args(
-                format,
-                p.depth,
-                channels,
-                p.sample_rate,
-                opts.bitrate_kbps,
-            ));
+            a.extend(codec_args(format, depth, channels, rate, opts.bitrate_kbps));
         }
         a
     };
-    // Encoder for `format` (`-c:a <enc>`), e.g. `flac`, `pcm_s24le`, `libopus`.
-    let encoder = codec_args(format, p.depth, 2, p.sample_rate, opts.bitrate_kbps)
-        .get(1)
-        .cloned()
-        .unwrap_or_default();
-    let copyable = |codec: &str| {
-        !codec.is_empty() && (codec == encoder || encoder.strip_prefix("lib") == Some(codec))
-    };
-    let inputs = if p.multitrack {
-        let labels: String = (0..p.sources.len()).map(|i| format!("[0:a:{i}]")).collect();
-        format!("{labels}amerge=inputs={},", p.sources.len())
-    } else {
-        "[0:a:0]".to_string()
-    };
 
-    let mut planned: Vec<(String, Vec<String>, u16, bool)> = Vec::new();
+    let mut planned: Vec<(String, Vec<String>, u16, Depth, u32, bool)> = Vec::new();
     if opts.mixdown {
+        let inputs = if p.multitrack {
+            let labels: String = (0..p.sources.len()).map(|i| format!("[0:a:{i}]")).collect();
+            format!("{labels}amerge=inputs={},", p.sources.len())
+        } else {
+            "[0:a:0]".to_string()
+        };
         // Untagged file: keep its own stereo image instead of summing per-channel "sources".
         let whole = [Source {
             name: String::new(),
@@ -418,6 +439,8 @@ fn plan_jobs(opts: &SplitOptions, p: &Probe, format: OutputFormat) -> Vec<Job> {
                 "[o]".to_string(),
             ],
             2,
+            p.depth,
+            p.sample_rate,
             false,
         ));
     } else {
@@ -444,14 +467,26 @@ fn plan_jobs(opts: &SplitOptions, p: &Probe, format: OutputFormat) -> Vec<Job> {
             } else {
                 src.name.clone()
             };
-            let copy = p.multitrack && p.codecs.get(i).is_some_and(|c| copyable(c));
-            planned.push((label, args, n as u16, copy));
+            let (depth, rate) = p
+                .stream_formats
+                .get(i)
+                .copied()
+                .unwrap_or((p.depth, p.sample_rate));
+            let copy = p.multitrack
+                && matches!(format, OutputFormat::Flac | OutputFormat::Wav)
+                && p.codecs.get(i).is_some_and(|c| {
+                    !c.is_empty()
+                        && codec_args(format, depth, n as u16, rate, opts.bitrate_kbps)
+                            .get(1)
+                            .is_some_and(|enc| enc == c)
+                });
+            planned.push((label, args, n as u16, depth, rate, copy));
         }
     }
 
     let mut reserved = HashSet::new();
     let mut jobs = Vec::new();
-    for (label, mut args, channels, copy) in planned {
+    for (label, mut args, channels, depth, rate, copy) in planned {
         let base = out_dir.join(format!(
             "{}.{}",
             sanitize_component(&format!("{stem} - {label}")),
@@ -463,7 +498,7 @@ fn plan_jobs(opts: &SplitOptions, p: &Probe, format: OutputFormat) -> Vec<Job> {
             next_free_path(base, &reserved)
         };
         reserved.insert(output.clone());
-        args.extend(common(channels, copy));
+        args.extend(common(channels, depth, rate, copy));
         jobs.push(Job {
             label,
             output,
@@ -492,9 +527,9 @@ fn run_job(input: &Path, job: &Job, force: bool) -> Result<()> {
     let res = (|| {
         let out = Command::new("ffmpeg")
             .args(["-nostdin", "-y", "-v", "error", "-i"])
-            .arg(input)
+            .arg(safe_ffmpeg_path(input).as_ref())
             .args(&job.args)
-            .arg(&tmp)
+            .arg(safe_ffmpeg_path(&tmp).as_ref())
             .output()
             .context("failed to spawn ffmpeg")?;
         if !out.status.success() {
@@ -657,14 +692,13 @@ pub fn split_for_ipc(
     file_path: &str,
     root: &Path,
     mixdown: bool,
-    bitrate_kbps: u32,
 ) -> Result<(PathBuf, Vec<PathBuf>)> {
     let input = resolve_ipc_input(file_path, root)?;
     let outputs = run_split_command(&SplitOptions {
         input: input.clone(),
         output_dir: None,
         format: None,
-        bitrate_kbps,
+        bitrate_kbps: 0,
         mixdown,
         dry_run: false,
         force: false,
@@ -1061,10 +1095,321 @@ mod tests {
         assert_eq!(probe(&input).unwrap().total_channels, 3);
 
         // IPC path: same split, canonical paths, still never overwrites.
-        let (src, ipc_outs) = split_for_ipc(&input.to_string_lossy(), &dir, false, 192).unwrap();
+        let (src, ipc_outs) = split_for_ipc(&input.to_string_lossy(), &dir, false).unwrap();
         let cdir = dir.canonicalize().unwrap();
         assert_eq!(src, cdir.join("session.flac"));
         assert_eq!(ipc_outs[0], cdir.join("session - System Output (3).flac"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pan_layout_and_safe_ffmpeg_path_handle_edge_cases() {
+        assert_eq!(pan_layout(1), "mono");
+        assert_eq!(pan_layout(2), "stereo");
+        assert_eq!(pan_layout(3), "3c");
+        assert_eq!(pan_layout(8), "8c");
+        assert_eq!(pan_layout(9), "9C");
+        assert_eq!(pan_layout(16), "16C");
+
+        assert_eq!(
+            safe_ffmpeg_path(Path::new("take:1.flac")).as_ref(),
+            Path::new("./take:1.flac")
+        );
+        assert_eq!(
+            safe_ffmpeg_path(Path::new("2026:12/.tmp-split-1.flac")).as_ref(),
+            Path::new("./2026:12/.tmp-split-1.flac")
+        );
+        assert_eq!(
+            safe_ffmpeg_path(Path::new("-rec.flac")).as_ref(),
+            Path::new("./-rec.flac")
+        );
+        assert_eq!(
+            safe_ffmpeg_path(Path::new("./take:1.flac")).as_ref(),
+            Path::new("./take:1.flac")
+        );
+        assert_eq!(
+            safe_ffmpeg_path(Path::new("../take:1.flac")).as_ref(),
+            Path::new("../take:1.flac")
+        );
+        assert_eq!(
+            safe_ffmpeg_path(Path::new("/tmp/take:1.flac")).as_ref(),
+            Path::new("/tmp/take:1.flac")
+        );
+    }
+
+    #[test]
+    fn splits_9ch_source_to_wav_and_rejects_flac() {
+        if check_tool_in_path("ffmpeg").is_err() || check_tool_in_path("ffprobe").is_err() {
+            eprintln!("skipping: ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pwr-split-9ch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("nine.wav");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(["-f", "lavfi", "-i", "sine=440:d=0.2:sample_rate=48000"])
+            .args([
+                "-af",
+                "pan=9C|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0|c6=c0|c7=c0|c8=c0",
+            ])
+            .args(["-c:a", "pcm_s24le"])
+            .args([
+                "-metadata",
+                "comment=STREAM_LAYOUT=0-8:NineBus (AUX0,AUX1,AUX2,AUX3,AUX4,AUX5,AUX6,AUX7,AUX8)",
+            ])
+            .arg(&input)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let mut opts = SplitOptions {
+            input: input.clone(),
+            output_dir: None,
+            format: Some(OutputFormat::Flac),
+            bitrate_kbps: 192,
+            mixdown: false,
+            dry_run: false,
+            force: false,
+            quiet: true,
+        };
+        let err = run_split_command(&opts).unwrap_err();
+        assert!(err.to_string().contains("at most 8 channels"), "{err}");
+
+        opts.format = None;
+        let outs = run_split_command(&opts).unwrap();
+        assert_eq!(outs, vec![dir.join("nine - NineBus.wav")]);
+        let got = probe(&outs[0]).unwrap();
+        assert_eq!((got.total_channels, got.depth), (9, Depth::S24));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splits_multichannel_opus_preserving_layout_and_tags() {
+        if check_tool_in_path("ffmpeg").is_err() || check_tool_in_path("ffprobe").is_err() {
+            eprintln!("skipping: ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pwr-split-opus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = dir.join("meta.txt");
+        std::fs::write(
+            &meta,
+            ";FFMETADATA1\nartist=OpusArtist\ntitle=OpusShow\nSTREAM_LAYOUT=0-1:System (FL,FR);2:Mic (MONO)\nCHANNEL_2_SOURCE=Mic (MONO)\n",
+        )
+        .unwrap();
+        let input = dir.join("multi.opus");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(["-f", "lavfi", "-i", "sine=440:d=0.2:sample_rate=48000"])
+            .args(["-f", "lavfi", "-i", "sine=880:d=0.2:sample_rate=48000"])
+            .args(["-f", "lavfi", "-i", "sine=1200:d=0.2:sample_rate=48000"])
+            .args(["-f", "ffmetadata", "-i"])
+            .arg(&meta)
+            .args([
+                "-filter_complex",
+                "[0][1][2]join=inputs=3:channel_layout=3.0:map=0.0-FL|1.0-FR|2.0-FC[a]",
+            ])
+            .args(["-map", "[a]", "-map_metadata:s:a:0", "3"])
+            .args(["-c:a", "libopus", "-b:a", "192k", "-mapping_family", "255"])
+            .arg(&input)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let outs = run_split_command(&SplitOptions {
+            input: input.clone(),
+            output_dir: None,
+            format: None,
+            bitrate_kbps: 192,
+            mixdown: false,
+            dry_run: false,
+            force: false,
+            quiet: true,
+        })
+        .unwrap();
+        assert_eq!(
+            outs,
+            vec![
+                dir.join("multi - System.flac"),
+                dir.join("multi - Mic.flac")
+            ]
+        );
+        for (out, channels) in outs.iter().zip([2, 1]) {
+            let got = probe(out).unwrap();
+            assert_eq!(got.total_channels, channels);
+            assert!(
+                got.tags
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("artist") && v == "OpusArtist")
+            );
+            assert!(
+                got.tags
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("title") && v == "OpusShow")
+            );
+            assert!(find_stream_layout(&got.tags).is_none());
+            assert!(
+                !got.tags
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("CHANNEL_2_SOURCE"))
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splits_untagged_file_and_respects_force_without_clobbering_input() {
+        if check_tool_in_path("ffmpeg").is_err() || check_tool_in_path("ffprobe").is_err() {
+            eprintln!("skipping: ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pwr-split-untagged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("stereo.flac");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(["-f", "lavfi", "-i", "sine=440:d=0.4:sample_rate=48000"])
+            .args(["-f", "lavfi", "-i", "sine=880:d=0.4:sample_rate=48000"])
+            .args([
+                "-filter_complex",
+                "[0][1]join=inputs=2:channel_layout=stereo:map=0.0-FL|1.0-FR",
+            ])
+            .args(["-c:a", "flac", "-sample_fmt", "s16"])
+            .arg(&input)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // Untagged split -> ch1, ch2.
+        let mut opts = SplitOptions {
+            input: input.clone(),
+            output_dir: None,
+            format: None,
+            bitrate_kbps: 192,
+            mixdown: false,
+            dry_run: false,
+            force: false,
+            quiet: true,
+        };
+        let outs = run_split_command(&opts).unwrap();
+        assert_eq!(
+            outs,
+            vec![dir.join("stereo - ch1.flac"), dir.join("stereo - ch2.flac")]
+        );
+
+        // --force overwrites existing stem instead of creating (2).
+        std::fs::write(&outs[0], b"sentinel").unwrap();
+        opts.force = true;
+        let forced = run_split_command(&opts).unwrap();
+        assert_eq!(forced, outs);
+        assert_eq!(probe(&forced[0]).unwrap().total_channels, 1);
+
+        // --force must still refuse to overwrite the input when sanitized base == input.
+        let long_stem = "a".repeat(180);
+        let long_input = dir.join(format!("{long_stem}.flac"));
+        std::fs::copy(&input, &long_input).unwrap();
+        let long_probe = probe(&long_input).unwrap();
+        let jobs = plan_jobs(
+            &SplitOptions {
+                input: long_input.clone(),
+                output_dir: None,
+                format: None,
+                bitrate_kbps: 192,
+                mixdown: false,
+                dry_run: true,
+                force: true,
+                quiet: true,
+            },
+            &long_probe,
+            OutputFormat::Flac,
+        );
+        assert!(jobs.iter().all(|j| j.output != long_input));
+
+        // Untagged --mixdown keeps stereo separation (440 Hz left, 880 Hz right).
+        opts.mixdown = true;
+        let mix = run_split_command(&opts).unwrap();
+        assert_eq!(mix, vec![dir.join("stereo - Mixdown.flac")]);
+        assert!(band_db(&mix[0], 0, 440) > band_db(&mix[0], 0, 880) + 15.0);
+        assert!(band_db(&mix[0], 1, 880) > band_db(&mix[0], 1, 440) + 15.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_depth_mka_keeps_per_track_depth_and_reencodes_lossy() {
+        if check_tool_in_path("ffmpeg").is_err() || check_tool_in_path("ffprobe").is_err() {
+            eprintln!("skipping: ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pwr-split-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mixed = dir.join("mixed.mka");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(["-f", "lavfi", "-i", "sine=440:d=0.2:sample_rate=48000"])
+            .args(["-f", "lavfi", "-i", "sine=880:d=0.2:sample_rate=48000"])
+            .args(["-map", "0:a", "-map", "1:a"])
+            .args(["-c:a:0", "flac", "-sample_fmt:a:0", "s16"])
+            .args(["-c:a:1", "pcm_s24le"])
+            .args(["-metadata:s:a:0", "title=Sixteen"])
+            .args(["-metadata:s:a:1", "title=TwentyFour"])
+            .arg(&mixed)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let outs = run_split_command(&SplitOptions {
+            input: mixed,
+            output_dir: None,
+            format: Some(OutputFormat::Wav),
+            bitrate_kbps: 192,
+            mixdown: false,
+            dry_run: false,
+            force: false,
+            quiet: true,
+        })
+        .unwrap();
+        assert_eq!(probe(&outs[0]).unwrap().depth, Depth::S16);
+        assert_eq!(probe(&outs[1]).unwrap().depth, Depth::S24);
+
+        // Lossy `.mka` tracks must re-encode (never `-c:a copy`), so `--bitrate` is honored.
+        let opus_mka = dir.join("lossy.mka");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(["-f", "lavfi", "-i", "sine=440:d=0.2:sample_rate=48000"])
+            .args(["-f", "lavfi", "-i", "sine=880:d=0.2:sample_rate=48000"])
+            .args([
+                "-map", "0:a", "-map", "1:a", "-c:a", "libopus", "-b:a", "192k",
+            ])
+            .arg(&opus_mka)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let p = probe(&opus_mka).unwrap();
+        let jobs = plan_jobs(
+            &SplitOptions {
+                input: opus_mka,
+                output_dir: None,
+                format: Some(OutputFormat::Opus),
+                bitrate_kbps: 64,
+                mixdown: false,
+                dry_run: true,
+                force: false,
+                quiet: true,
+            },
+            &p,
+            OutputFormat::Opus,
+        );
+        let is_copy = |j: &Job| j.args.windows(2).any(|w| w == ["-c:a", "copy"]);
+        assert!(!jobs.iter().any(is_copy));
+        assert!(
+            jobs.iter()
+                .all(|j| j.args.windows(2).any(|w| w == ["-b:a", "64k"]))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

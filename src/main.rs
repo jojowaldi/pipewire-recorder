@@ -440,7 +440,7 @@ async fn main() -> Result<()> {
             let opts = split_cmd::SplitOptions {
                 input,
                 output_dir: cli.output_dir.is_some().then(|| cfg.resolved_output_dir()),
-                format,
+                format: format.or(cli.output_format),
                 bitrate_kbps: bitrate.unwrap_or(cfg.audio.bitrate_kbps),
                 mixdown,
                 dry_run,
@@ -992,6 +992,20 @@ mod tests {
                 force: false,
                 ..
             })
+        ));
+
+        let split_global_fmt = Cli::try_parse_from([
+            "pipewire-recorder",
+            "split",
+            "/tmp/session.flac",
+            "--output-format",
+            "mp3",
+        ])
+        .expect("split with global --output-format");
+        assert_eq!(split_global_fmt.output_format, Some(OutputFormat::Mp3));
+        assert!(matches!(
+            split_global_fmt.command,
+            Some(Commands::Split { format: None, .. })
         ));
 
         let record_multi = Cli::try_parse_from([

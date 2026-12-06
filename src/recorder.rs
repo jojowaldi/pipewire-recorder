@@ -1949,7 +1949,6 @@ async fn run_daemon_inner(
                         // ffprobe/ffmpeg are blocking and can run for minutes: keep them off the
                         // event loop, tracked in save_tasks so shutdown waits for the temp-file cleanup.
                         let root = config.resolved_output_dir();
-                        let bitrate_kbps = config.audio.bitrate_kbps;
                         let em = emitter.clone();
                         reap_finished_save_tasks(&mut save_tasks);
                         save_tasks.spawn(async move {
@@ -1959,7 +1958,7 @@ async fn run_daemon_inner(
                             let _guard = SPLIT_LOCK.lock().await;
                             let path = file_path.clone();
                             let res = tokio::task::spawn_blocking(move || {
-                                split_cmd::split_for_ipc(&file_path, &root, mixdown, bitrate_kbps)
+                                split_cmd::split_for_ipc(&file_path, &root, mixdown)
                             })
                             .await
                             .unwrap_or_else(|err| Err(anyhow::anyhow!("split task failed: {err}")));
@@ -3774,7 +3773,13 @@ fn multi_stream_source_names(
         .iter()
         .filter(|s| !s.channel_indices.is_empty())
         .collect();
-    if kept.len() < 2 || matches!(plan, MultiStreamEncodingPlan::MixDown(_)) {
+    if kept.len() < 2
+        || matches!(
+            plan,
+            MultiStreamEncodingPlan::MixDown(_)
+                | MultiStreamEncodingPlan::SeparateChannels(OutputFormat::M4a)
+        )
+    {
         return Vec::new();
     }
     kept.sort_by_key(|s| s.channel_indices[0]);
@@ -4974,6 +4979,13 @@ mod tests {
         assert!(
             multi_stream_source_names(&two, MultiStreamEncodingPlan::MixDown(OutputFormat::Flac))
                 .is_empty()
+        );
+        assert!(
+            multi_stream_source_names(
+                &two,
+                MultiStreamEncodingPlan::SeparateChannels(OutputFormat::M4a)
+            )
+            .is_empty()
         );
         assert!(multi_stream_source_names(&two[..1], flac).is_empty());
     }
