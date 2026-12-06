@@ -867,30 +867,17 @@ fn apply_bit_exact_strict_update(
     *bit_exact_status = st_opt.clone();
     *bit_exact_detail = detail_opt.clone();
 
-    if let Some(session) = active_session {
-        if let Some(ref st) = st_opt
-            && !(current_pw_node.is_some_and(|node| should_defer_strict_unverified(node, st))
-                && session.bit_exact.is_verified())
-        {
-            session.bit_exact = st.clone();
-        }
-        if enabled
-            && recording_enabled
-            && let Some(node) = current_pw_node
-            && !session.manual
-            && !session.skip_buffering
-            && !session.bit_exact.is_verified()
-            && !should_defer_strict_unverified(node, &session.bit_exact)
-        {
-            let detail = bit_exact_invalidation_detail(&session.bit_exact, detail_opt.as_deref());
-            warn!(
-                title = %session.meta.title,
-                detail = %detail,
-                "Invalidating active take after enabling strict bit-exact mode"
-            );
-            session.invalidate(InvalidationReason::NotBitExact { detail });
-            return true;
-        }
+    if let (Some(session), Some(node), Some(st)) =
+        (active_session, current_pw_node, st_opt.as_ref())
+    {
+        return update_session_bit_exact_on_poll(
+            session,
+            node,
+            st,
+            detail_opt.as_deref(),
+            config,
+            recording_enabled,
+        );
     }
     false
 }
@@ -5523,7 +5510,8 @@ mod tests {
         assert!(verified_session.invalidated.is_none());
 
         // Standard positions arriving late must not trigger PCM reset or pw-record respawn,
-        // while an actual channel layout change (e.g. 4ch Quad vs 3.1) must trigger respawn.
+        // while an actual channel layout change (e.g. 5.1 SL/SR vs 5.1R RL/RR, or 4ch Quad vs 3.1)
+        // must trigger respawn.
         let spec_no_pos = PcmSpec {
             sample_rate: 48_000,
             channels: 6,
@@ -5539,13 +5527,26 @@ mod tests {
                 "FR".to_string(),
                 "FC".to_string(),
                 "LFE".to_string(),
+                "SL".to_string(),
+                "SR".to_string(),
+            ],
+        };
+        let spec_6ch_rear = PcmSpec {
+            channel_positions: vec![
+                "FL".to_string(),
+                "FR".to_string(),
+                "FC".to_string(),
+                "LFE".to_string(),
                 "RL".to_string(),
                 "RR".to_string(),
             ],
+            ..spec_with_pos.clone()
         };
         assert_ne!(spec_no_pos, spec_with_pos);
         assert!(spec_no_pos.same_capture_format(&spec_with_pos));
         assert!(same_single_capture_spec(&spec_no_pos, &spec_with_pos));
+        assert!(!same_single_capture_spec(&spec_no_pos, &spec_6ch_rear));
+        assert!(!same_single_capture_spec(&spec_with_pos, &spec_6ch_rear));
         let spec_4ch_quad = PcmSpec {
             sample_rate: 48_000,
             channels: 4,

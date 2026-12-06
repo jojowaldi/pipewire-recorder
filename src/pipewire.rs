@@ -1379,7 +1379,7 @@ pub fn loopback_channel_positions(
         1 => &["MONO"],
         2 => &["FL", "FR"],
         4 => &["FL", "FR", "RL", "RR"],
-        6 => &["FL", "FR", "FC", "LFE", "RL", "RR"],
+        6 => &["FL", "FR", "FC", "LFE", "SL", "SR"],
         8 => &["FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR"],
         _ => return None,
     };
@@ -1482,7 +1482,8 @@ pub fn build_loopback_args(
         build_loopback_props(cfg, sample_rate, channels, channel_positions);
     let mut args = vec![
         "--name".to_string(),
-        cfg.playback_name.clone(),
+        // pw-loopback embeds --name raw into SPA-JSON; quote it so names with spaces stay one token
+        serde_json::json!(cfg.playback_name).to_string(),
         "--channels".to_string(),
         channels.to_string(),
     ];
@@ -3386,19 +3387,36 @@ mod tests {
     fn loopback_args_and_props_include_surround_and_explicit_channel_maps() {
         let cfg = VirtualSinkConfig::default();
 
-        // Standard 6ch (5.1)
+        // Standard 6ch (5.1) matches PipeWire's default SL/SR layout and quotes --name for SPA-JSON
         let args_6ch = build_loopback_args(&cfg, None, 6, &[]);
         assert!(
             args_6ch
                 .windows(2)
-                .any(|w| w == ["--channel-map", "[ FL, FR, FC, LFE, RL, RR ]"])
+                .any(|w| w == ["--name", "\"PipeWire Recorder Playback\""])
+        );
+        assert!(
+            args_6ch
+                .windows(2)
+                .any(|w| w == ["--channel-map", "[ FL, FR, FC, LFE, SL, SR ]"])
         );
         let (cap6_raw, play6_raw) = build_loopback_props(&cfg, None, 6, &[]);
         let cap6: serde_json::Value = serde_json::from_str(&cap6_raw).unwrap();
         let play6: serde_json::Value = serde_json::from_str(&play6_raw).unwrap();
-        let expected_6 = serde_json::json!(["FL", "FR", "FC", "LFE", "RL", "RR"]);
+        let expected_6 = serde_json::json!(["FL", "FR", "FC", "LFE", "SL", "SR"]);
         assert_eq!(cap6["audio.position"], expected_6);
         assert_eq!(play6["audio.position"], expected_6);
+
+        // Two-word playback_name stays quoted so pw-loopback does not swallow capture/playback props
+        let two_word_cfg = VirtualSinkConfig {
+            playback_name: "Recorder Playback".to_string(),
+            ..cfg.clone()
+        };
+        let args_two_word = build_loopback_args(&two_word_cfg, None, 2, &[]);
+        assert!(
+            args_two_word
+                .windows(2)
+                .any(|w| w == ["--name", "\"Recorder Playback\""])
+        );
 
         // Standard 8ch (7.1)
         let args_8ch = build_loopback_args(&cfg, None, 8, &[]);
