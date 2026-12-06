@@ -406,7 +406,11 @@ pub fn unique_track_path_with_ext(
     ext: &str,
     reserved: &HashSet<PathBuf>,
 ) -> PathBuf {
-    let base = render_track_path_with_ext(config, meta, ext);
+    next_free_path(render_track_path_with_ext(config, meta, ext), reserved)
+}
+
+/// `base` if free, else the first free `stem (n).ext` sibling (n >= 2).
+pub fn next_free_path(base: PathBuf, reserved: &HashSet<PathBuf>) -> PathBuf {
     if !base.exists() && !reserved.contains(&base) {
         return base;
     }

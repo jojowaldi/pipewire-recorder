@@ -1,0 +1,741 @@
+//! `pipewire-recorder split`: per-source stems or a stereo mixdown from multi-channel
+//! (`STREAM_LAYOUT`-tagged FLAC/WAV) and multi-track (`.mka`) recordings, via ffprobe + ffmpeg.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+use tracing::warn;
+
+use crate::config::OutputFormat;
+use crate::index::{next_free_path, sanitize_component};
+use crate::tagger::{check_tool_in_path, lossy_codec_args};
+
+#[derive(Debug)]
+pub struct SplitOptions {
+    pub input: PathBuf,
+    pub output_dir: Option<PathBuf>,
+    pub format: Option<OutputFormat>,
+    pub bitrate_kbps: u32,
+    pub mixdown: bool,
+    pub dry_run: bool,
+    pub force: bool,
+}
+
+/// One recorded source: its channel indices in the (merged) input channel order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub name: String,
+    pub channels: Vec<u16>,
+}
+
+/// Sample depth of the input, so lossless outputs keep it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Depth {
+    S16,
+    S24,
+    S32,
+    Float,
+}
+
+struct Probe {
+    /// One audio stream per source (`.mka`) instead of channel groups in one stream.
+    multitrack: bool,
+    /// Sources came from a valid `STREAM_LAYOUT` tag or `.mka` tracks, not the per-channel fallback.
+    tagged: bool,
+    sources: Vec<Source>,
+    total_channels: u16,
+    sample_rate: u32,
+    depth: Depth,
+    tags: Vec<(String, String)>,
+}
+
+/// Parse `0-1:System Output (FL,FR);2:USB Microphone (MONO)` into sources. `None` when the
+/// tag is malformed or does not cover exactly the file's channels (no channel silently dropped).
+pub fn parse_stream_layout(layout: &str, channels: u16) -> Option<Vec<Source>> {
+    let mut sources = Vec::new();
+    for entry in layout.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        let (range, rest) = entry.split_once(':')?;
+        let indices: Vec<u16> = if let Some((a, b)) = range.split_once('-') {
+            let (a, b) = (a.trim().parse::<u16>().ok()?, b.trim().parse::<u16>().ok()?);
+            if a > b {
+                return None;
+            }
+            (a..=b).collect()
+        } else {
+            range
+                .split(',')
+                .map(|c| c.trim().parse::<u16>().ok())
+                .collect::<Option<_>>()?
+        };
+        if indices.is_empty() || indices.iter().any(|&c| c >= channels) {
+            return None;
+        }
+        let rest = rest.trim();
+        let name = match rest.rfind(" (") {
+            Some(i) if rest.ends_with(')') => &rest[..i],
+            _ => rest,
+        };
+        sources.push(Source {
+            name: name.trim().to_string(),
+            channels: indices,
+        });
+    }
+    let mut covered: Vec<u16> = sources.iter().flat_map(|s| s.channels.clone()).collect();
+    covered.sort_unstable();
+    covered.dedup();
+    (covered.len() == usize::from(channels)).then_some(sources)
+}
+
+/// `STREAM_LAYOUT` from a dedicated tag (FLAC/MKA) or a `KEY=value | ...` comment (WAV ICMT).
+fn find_stream_layout(tags: &[(String, String)]) -> Option<&str> {
+    tags.iter().find_map(|(k, v)| {
+        if k.eq_ignore_ascii_case("STREAM_LAYOUT") {
+            return Some(v.as_str());
+        }
+        v.split(" | ")
+            .find_map(|p| p.strip_prefix("STREAM_LAYOUT="))
+    })
+}
+
+/// Channel-layout and ReplayGain tags, which no longer describe a stem or mixdown.
+fn is_stale_tag_part(s: &str) -> bool {
+    let key = s.split('=').next().unwrap_or_default().to_ascii_uppercase();
+    key == "STREAM_LAYOUT"
+        || key.starts_with("REPLAYGAIN_")
+        || (key.starts_with("CHANNEL_") && key.ends_with("_SOURCE"))
+}
+
+/// `-metadata` overrides that drop the stale tags (see `is_stale_tag_part`).
+fn strip_layout_tag_args(tags: &[(String, String)]) -> Vec<String> {
+    let mut args = Vec::new();
+    for (k, v) in tags {
+        let new_val = if is_stale_tag_part(k) {
+            String::new()
+        } else if v.split(" | ").any(is_stale_tag_part) {
+            v.split(" | ")
+                .filter(|p| !is_stale_tag_part(p))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        } else {
+            continue;
+        };
+        args.push("-metadata".to_string());
+        args.push(format!("{k}={new_val}"));
+    }
+    args
+}
+
+fn probe(input: &Path) -> Result<Probe> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(input)
+        .output()
+        .context("failed to spawn ffprobe")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "ffprobe failed on {}: {}",
+            input.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let json: Value = serde_json::from_slice(&out.stdout).context("invalid ffprobe JSON")?;
+    let tag_list = |v: &Value| -> Vec<(String, String)> {
+        v.get("tags")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let streams: Vec<&Value> = json
+        .get("streams")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter(|s| s.get("codec_type").and_then(Value::as_str) == Some("audio"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let first = *streams
+        .first()
+        .with_context(|| format!("{} has no audio stream", input.display()))?;
+    let channels_of = |s: &Value| s.get("channels").and_then(Value::as_u64).unwrap_or(0) as u16;
+    let int_field = |key: &str| -> u64 {
+        match first.get(key) {
+            Some(Value::String(s)) => s.parse().unwrap_or(0),
+            Some(v) => v.as_u64().unwrap_or(0),
+            None => 0,
+        }
+    };
+    let sample_fmt = first
+        .get("sample_fmt")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let depth = if sample_fmt.starts_with("flt") || sample_fmt.starts_with("dbl") {
+        Depth::Float
+    } else if sample_fmt.starts_with("s32") || sample_fmt.starts_with("s64") {
+        let bits = match int_field("bits_per_raw_sample") {
+            0 => int_field("bits_per_sample"),
+            b => b,
+        };
+        if (1..=24).contains(&bits) {
+            Depth::S24
+        } else {
+            Depth::S32
+        }
+    } else {
+        Depth::S16
+    };
+    let sample_rate = match first.get("sample_rate") {
+        Some(Value::String(s)) => s.parse().unwrap_or(0),
+        _ => 0,
+    };
+    let tags = json.get("format").map(tag_list).unwrap_or_default();
+
+    let multitrack = streams.len() > 1;
+    let mut tagged = multitrack;
+    let mut sources = Vec::new();
+    let mut total_channels = 0u16;
+    if multitrack {
+        for (i, s) in streams.iter().enumerate() {
+            let n = channels_of(s).max(1);
+            let title = tag_list(s)
+                .into_iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("title"))
+                .map(|(_, v)| v)
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| format!("Track {}", i + 1));
+            sources.push(Source {
+                name: title,
+                channels: (total_channels..total_channels + n).collect(),
+            });
+            total_channels += n;
+        }
+    } else {
+        total_channels = channels_of(first).max(1);
+        let layout = find_stream_layout(&tags);
+        let parsed = layout.and_then(|l| parse_stream_layout(l, total_channels));
+        if let (Some(l), None) = (layout, &parsed) {
+            warn!(
+                "ignoring STREAM_LAYOUT {l:?} that does not match the file's {total_channels} channel(s)"
+            );
+        }
+        tagged = parsed.is_some();
+        sources = parsed.unwrap_or_else(|| {
+            // No (valid) layout tag: one mono file per channel.
+            (0..total_channels)
+                .map(|c| Source {
+                    name: format!("ch{}", c + 1),
+                    channels: vec![c],
+                })
+                .collect()
+        });
+    }
+    Ok(Probe {
+        multitrack,
+        tagged,
+        sources,
+        total_channels,
+        sample_rate,
+        depth,
+        tags,
+    })
+}
+
+fn pan_layout(channels: usize) -> String {
+    match channels {
+        1 => "mono".to_string(),
+        2 => "stereo".to_string(),
+        n => format!("{n}c"),
+    }
+}
+
+/// Stereo `pan` expression summing every source (like `amix normalize=0`): mono sources go to
+/// both sides, multi-channel sources send even-position channels left and odd ones right.
+pub fn mixdown_pan(sources: &[Source]) -> String {
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    for src in sources {
+        if let [only] = src.channels[..] {
+            left.push(format!("c{only}"));
+            right.push(format!("c{only}"));
+            continue;
+        }
+        let side = |parity: usize| -> Vec<u16> {
+            src.channels
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == parity)
+                .map(|(_, &c)| c)
+                .collect()
+        };
+        for (out, chans) in [(&mut left, side(0)), (&mut right, side(1))] {
+            let gain = 1.0 / chans.len() as f64;
+            for c in chans {
+                out.push(if gain == 1.0 {
+                    format!("c{c}")
+                } else {
+                    format!("{gain}*c{c}")
+                });
+            }
+        }
+    }
+    format!("pan=stereo|c0={}|c1={}", left.join("+"), right.join("+"))
+}
+
+fn codec_args(
+    format: OutputFormat,
+    depth: Depth,
+    channels: u16,
+    rate: u32,
+    kbps: u32,
+) -> Vec<String> {
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    match (format, depth) {
+        (OutputFormat::Flac, Depth::S16) => v(&["-c:a", "flac", "-sample_fmt", "s16"]),
+        (OutputFormat::Flac, Depth::S32) => v(&[
+            "-c:a",
+            "flac",
+            "-sample_fmt",
+            "s32",
+            "-strict",
+            "experimental",
+        ]),
+        // FLAC has no float; 24-bit matches what the recorder writes for float captures.
+        (OutputFormat::Flac, Depth::S24 | Depth::Float) => v(&[
+            "-c:a",
+            "flac",
+            "-sample_fmt",
+            "s32",
+            "-bits_per_raw_sample",
+            "24",
+        ]),
+        (OutputFormat::Wav, Depth::S16) => v(&["-c:a", "pcm_s16le"]),
+        (OutputFormat::Wav, Depth::S24) => v(&["-c:a", "pcm_s24le"]),
+        (OutputFormat::Wav, Depth::S32) => v(&["-c:a", "pcm_s32le"]),
+        (OutputFormat::Wav, Depth::Float) => v(&["-c:a", "pcm_f32le"]),
+        _ => lossy_codec_args(format, channels, rate, kbps),
+    }
+}
+
+struct Job {
+    label: String,
+    output: PathBuf,
+    /// ffmpeg arguments between the input and the output file.
+    args: Vec<String>,
+}
+
+fn plan_jobs(opts: &SplitOptions, p: &Probe, format: OutputFormat) -> Vec<Job> {
+    let out_dir = match &opts.output_dir {
+        Some(d) => d.clone(),
+        None => match opts.input.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        },
+    };
+    let stem = opts
+        .input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "recording".to_string());
+    let common = |channels: u16| {
+        let mut a = vec![
+            "-map_metadata".to_string(),
+            "0".to_string(),
+            // Drop per-stream tags (an .mka track title would replace the recording's title).
+            "-map_metadata:s:a".to_string(),
+            "-1".to_string(),
+        ];
+        a.extend(strip_layout_tag_args(&p.tags));
+        a.extend(codec_args(
+            format,
+            p.depth,
+            channels,
+            p.sample_rate,
+            opts.bitrate_kbps,
+        ));
+        a
+    };
+    let inputs = if p.multitrack {
+        let labels: String = (0..p.sources.len()).map(|i| format!("[0:a:{i}]")).collect();
+        format!("{labels}amerge=inputs={},", p.sources.len())
+    } else {
+        "[0:a:0]".to_string()
+    };
+
+    let mut planned: Vec<(String, Vec<String>, u16)> = Vec::new();
+    if opts.mixdown {
+        // Untagged file: keep its own stereo image instead of summing per-channel "sources".
+        let whole = [Source {
+            name: String::new(),
+            channels: (0..p.total_channels).collect(),
+        }];
+        let sources = if p.tagged { &p.sources[..] } else { &whole };
+        planned.push((
+            "Mixdown".to_string(),
+            vec![
+                "-filter_complex".to_string(),
+                format!("{inputs}{}[o]", mixdown_pan(sources)),
+                "-map".to_string(),
+                "[o]".to_string(),
+            ],
+            2,
+        ));
+    } else {
+        for (i, src) in p.sources.iter().enumerate() {
+            let n = src.channels.len();
+            let args = if p.multitrack {
+                vec!["-map".to_string(), format!("0:a:{i}")]
+            } else {
+                let map: Vec<String> = src
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .map(|(o, c)| format!("c{o}=c{c}"))
+                    .collect();
+                vec![
+                    "-filter_complex".to_string(),
+                    format!("[0:a:0]pan={}|{}[o]", pan_layout(n), map.join("|")),
+                    "-map".to_string(),
+                    "[o]".to_string(),
+                ]
+            };
+            let label = if src.name.is_empty() {
+                format!("ch{}", src.channels[0] + 1)
+            } else {
+                src.name.clone()
+            };
+            planned.push((label, args, n as u16));
+        }
+    }
+
+    let mut reserved = HashSet::new();
+    let mut jobs = Vec::new();
+    for (label, mut args, channels) in planned {
+        let base = out_dir.join(format!(
+            "{}.{}",
+            sanitize_component(&format!("{stem} - {label}")),
+            format.extension()
+        ));
+        let output = if opts.force && !reserved.contains(&base) && !same_file(&base, &opts.input) {
+            base
+        } else {
+            next_free_path(base, &reserved)
+        };
+        reserved.insert(output.clone());
+        args.extend(common(channels));
+        jobs.push(Job {
+            label,
+            output,
+            args,
+        });
+    }
+    jobs
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Encode one job into a hidden temp file next to the target, then rename it into place,
+/// so a failed or interrupted ffmpeg never leaves a partial output under the final name.
+fn run_job(input: &Path, job: &Job) -> Result<()> {
+    let dir = job.output.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create directory {}", dir.display()))?;
+    let ext = job
+        .output
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".tmp-split-{}.{ext}", std::process::id()));
+    let res = (|| {
+        let out = Command::new("ffmpeg")
+            .args(["-nostdin", "-y", "-v", "error", "-i"])
+            .arg(input)
+            .args(&job.args)
+            .arg(&tmp)
+            .output()
+            .context("failed to spawn ffmpeg")?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "ffmpeg failed for {} ({}): {}",
+                job.output.display(),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        std::fs::rename(&tmp, &job.output)
+            .with_context(|| format!("failed to move output to {}", job.output.display()))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Split (or mix down) `opts.input`; returns the written (or, with `dry_run`, planned) paths.
+pub fn run_split_command(opts: &SplitOptions) -> Result<Vec<PathBuf>> {
+    check_tool_in_path("ffprobe")?;
+    check_tool_in_path("ffmpeg")?;
+    if !opts.input.is_file() {
+        anyhow::bail!("{} is not a file", opts.input.display());
+    }
+    let p = probe(&opts.input)?;
+    let widest = if opts.mixdown {
+        2
+    } else {
+        p.sources
+            .iter()
+            .map(|s| s.channels.len())
+            .max()
+            .unwrap_or(1) as u16
+    };
+    // Checked before anything is written, so an encoder channel limit never fails mid-run.
+    let format = match opts.format {
+        Some(f) if widest > f.max_channels() => anyhow::bail!(
+            "{} supports at most {} channels but a source has {widest}; use --format wav",
+            f.extension(),
+            f.max_channels()
+        ),
+        Some(f) => f,
+        None if widest > OutputFormat::Flac.max_channels()
+            || opts
+                .input
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav")) =>
+        {
+            OutputFormat::Wav
+        }
+        None => OutputFormat::Flac,
+    };
+    let jobs = plan_jobs(opts, &p, format);
+
+    println!(
+        "{}: {} channel(s), {} source(s)",
+        opts.input.display(),
+        p.total_channels,
+        p.sources.len()
+    );
+    for src in &p.sources {
+        let chans: Vec<String> = src.channels.iter().map(u16::to_string).collect();
+        println!("  [{}] {}", chans.join(","), src.name);
+    }
+    let mut written = Vec::new();
+    for job in &jobs {
+        if opts.dry_run {
+            println!("would write {} -> {}", job.label, job.output.display());
+        } else {
+            run_job(&opts.input, job)?;
+            println!("wrote {}", job.output.display());
+        }
+        written.push(job.output.clone());
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn src(name: &str, channels: &[u16]) -> Source {
+        Source {
+            name: name.to_string(),
+            channels: channels.to_vec(),
+        }
+    }
+
+    #[test]
+    fn parses_stream_layout_tags() {
+        assert_eq!(
+            parse_stream_layout("0-1:System Output (FL,FR);2:USB Microphone (MONO)", 3),
+            Some(vec![
+                src("System Output", &[0, 1]),
+                src("USB Microphone", &[2])
+            ])
+        );
+        assert_eq!(
+            parse_stream_layout("0-1:A (FL,FR);2-3:Mic (x) (FL,FR);4,5:C (AUX4,AUX5)", 6),
+            Some(vec![
+                src("A", &[0, 1]),
+                src("Mic (x)", &[2, 3]),
+                src("C", &[4, 5])
+            ])
+        );
+        assert_eq!(
+            parse_stream_layout("0:Mono (MONO)", 1),
+            Some(vec![src("Mono", &[0])])
+        );
+        // Channel beyond the file, garbage, empty: fall back to per-channel split.
+        assert_eq!(parse_stream_layout("0-2:A (FL,FR,FC)", 2), None);
+        assert_eq!(parse_stream_layout("x:A", 2), None);
+        assert_eq!(parse_stream_layout("", 2), None);
+        // Uncovered channel 1 would be silently dropped.
+        assert_eq!(parse_stream_layout("0:A (FL)", 2), None);
+    }
+
+    #[test]
+    fn finds_layout_in_wav_comment_and_strips_it() {
+        let tags = vec![
+            ("artist".to_string(), "Me".to_string()),
+            (
+                "comment".to_string(),
+                "hello | STREAM_LAYOUT=0-1:A (FL,FR) | CHANNEL_0_SOURCE=A (FL)".to_string(),
+            ),
+        ];
+        assert_eq!(find_stream_layout(&tags), Some("0-1:A (FL,FR)"));
+        assert_eq!(
+            strip_layout_tag_args(&tags),
+            vec!["-metadata", "comment=hello"]
+        );
+        let flac = vec![
+            ("STREAM_LAYOUT".to_string(), "0:A (MONO)".to_string()),
+            ("REPLAYGAIN_TRACK_GAIN".to_string(), "-3 dB".to_string()),
+        ];
+        assert_eq!(find_stream_layout(&flac), Some("0:A (MONO)"));
+        assert_eq!(
+            strip_layout_tag_args(&flac),
+            vec![
+                "-metadata",
+                "STREAM_LAYOUT=",
+                "-metadata",
+                "REPLAYGAIN_TRACK_GAIN="
+            ]
+        );
+    }
+
+    #[test]
+    fn mixdown_pan_routes_mono_to_both_sides() {
+        assert_eq!(
+            mixdown_pan(&[src("Out", &[0, 1]), src("Mic", &[2])]),
+            "pan=stereo|c0=c0+c2|c1=c1+c2"
+        );
+        assert_eq!(mixdown_pan(&[src("", &[0, 1])]), "pan=stereo|c0=c0|c1=c1");
+        assert_eq!(
+            mixdown_pan(&[src("Quad", &[0, 1, 2, 3])]),
+            "pan=stereo|c0=0.5*c0+0.5*c2|c1=0.5*c1+0.5*c3"
+        );
+    }
+
+    /// End-to-end against real ffmpeg: 3-channel 24-bit FLAC tagged like a #27 recording.
+    #[test]
+    fn splits_and_mixes_down_tagged_flac() {
+        if check_tool_in_path("ffmpeg").is_err() || check_tool_in_path("ffprobe").is_err() {
+            eprintln!("skipping: ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pwr-split-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("session.flac");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(["-f", "lavfi", "-i", "sine=440:d=0.5:sample_rate=48000"])
+            .args(["-f", "lavfi", "-i", "sine=880:d=0.5:sample_rate=48000"])
+            .args(["-f", "lavfi", "-i", "sine=1200:d=0.5:sample_rate=48000"])
+            .args([
+                "-filter_complex",
+                "[0][1][2]join=inputs=3:channel_layout=3.0",
+            ])
+            .args([
+                "-c:a",
+                "flac",
+                "-sample_fmt",
+                "s32",
+                "-bits_per_raw_sample",
+                "24",
+            ])
+            .args(["-metadata", "ARTIST=Me"])
+            .args([
+                "-metadata",
+                "STREAM_LAYOUT=0-1:System Output (FL,FR);2:USB Microphone (MONO)",
+            ])
+            .args(["-metadata", "CHANNEL_2_SOURCE=USB Microphone (MONO)"])
+            .arg(&input)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let mut opts = SplitOptions {
+            input: input.clone(),
+            output_dir: None,
+            format: None,
+            bitrate_kbps: 192,
+            mixdown: false,
+            dry_run: false,
+            force: false,
+        };
+        let outs = run_split_command(&opts).unwrap();
+        assert_eq!(
+            outs,
+            vec![
+                dir.join("session - System Output.flac"),
+                dir.join("session - USB Microphone.flac")
+            ]
+        );
+        for (out, channels) in outs.iter().zip([2, 1]) {
+            let p = probe(out).unwrap();
+            assert_eq!(p.total_channels, channels);
+            assert_eq!(p.sample_rate, 48000);
+            assert_eq!(p.depth, Depth::S24);
+            assert!(p.tags.iter().any(|(k, v)| k == "ARTIST" && v == "Me"));
+            assert!(find_stream_layout(&p.tags).is_none());
+        }
+
+        // Stems are bit-identical to the input's channels (no 24-bit scaling loss).
+        let pcm_hash = |input: &Path, pan: Option<&str>| {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-v", "error", "-nostdin", "-i"]).arg(input);
+            if let Some(pan) = pan {
+                cmd.args(["-af", pan]);
+            }
+            let out = cmd
+                .args(["-c:a", "pcm_s32le", "-f", "hash", "-"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+        assert_eq!(
+            pcm_hash(&outs[1], None),
+            pcm_hash(&input, Some("pan=mono|c0=c2"))
+        );
+
+        // Second run never overwrites: collision suffix.
+        let again = run_split_command(&opts).unwrap();
+        assert_eq!(again[0], dir.join("session - System Output (2).flac"));
+
+        opts.mixdown = true;
+        opts.format = Some(OutputFormat::Wav);
+        let mix = run_split_command(&opts).unwrap();
+        assert_eq!(mix, vec![dir.join("session - Mixdown.wav")]);
+        let p = probe(&mix[0]).unwrap();
+        assert_eq!((p.total_channels, p.depth), (2, Depth::S24));
+
+        // No temp leftovers; input untouched.
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+        assert_eq!(probe(&input).unwrap().total_channels, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

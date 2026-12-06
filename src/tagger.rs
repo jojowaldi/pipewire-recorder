@@ -366,12 +366,7 @@ pub fn resolve_multi_stream_plan(
             }
         }
         MultiStreamLayout::SeparateChannels => {
-            let max_channels: u16 = match format {
-                OutputFormat::Wav => u16::MAX,
-                OutputFormat::Opus => 255,
-                OutputFormat::Flac | OutputFormat::M4a => 8,
-                OutputFormat::Mp3 | OutputFormat::Ogg => 2,
-            };
+            let max_channels = format.max_channels();
             if total_channels <= max_channels {
                 (MultiStreamEncodingPlan::SeparateChannels(format), None)
             } else if can_mka && all_sources_fit_flac {
@@ -1400,6 +1395,75 @@ fn build_ffmetadata_content(
     out
 }
 
+/// ffmpeg codec arguments for the lossy formats; FLAC/WAV yield none (callers pick the codec).
+pub fn lossy_codec_args(
+    format: OutputFormat,
+    channels: u16,
+    sample_rate: u32,
+    kbps: u32,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    match format {
+        OutputFormat::Mp3 => {
+            args.extend([
+                "-c:a".to_string(),
+                "libmp3lame".to_string(),
+                "-b:a".to_string(),
+                format!("{}k", format.clamp_bitrate(kbps)),
+                "-id3v2_version".to_string(),
+                "3".to_string(),
+            ]);
+        }
+        OutputFormat::Opus => {
+            let effective_kbps = if channels <= 1 {
+                format.clamp_bitrate(kbps).min(256)
+            } else {
+                format.clamp_bitrate(kbps)
+            };
+            args.extend([
+                "-c:a".to_string(),
+                "libopus".to_string(),
+                "-b:a".to_string(),
+                format!("{effective_kbps}k"),
+            ]);
+            if channels > 2 {
+                // Opus mapping family 255 supports arbitrary discrete unmapped channels (3..255ch)
+                args.extend(["-mapping_family".to_string(), "255".to_string()]);
+            }
+        }
+        OutputFormat::Ogg => {
+            let effective_kbps = if channels <= 1 {
+                format.clamp_bitrate(kbps).min(240)
+            } else {
+                format.clamp_bitrate(kbps)
+            };
+            args.extend([
+                "-c:a".to_string(),
+                "libvorbis".to_string(),
+                "-b:a".to_string(),
+                format!("{effective_kbps}k"),
+            ]);
+            if sample_rate > 48_000 {
+                args.extend(["-ar".to_string(), "48000".to_string()]);
+            } else if sample_rate < 44_100 {
+                args.extend(["-ar".to_string(), "44100".to_string()]);
+            }
+        }
+        OutputFormat::M4a => {
+            args.extend([
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                format!("{}k", format.clamp_bitrate(kbps)),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+            ]);
+        }
+        OutputFormat::Flac | OutputFormat::Wav => {}
+    }
+    args
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_ffmpeg_args(
     spec: &PcmSpec,
@@ -1414,7 +1478,6 @@ fn build_ffmpeg_args(
 ) -> Vec<String> {
     let rate = spec.sample_rate.max(1).to_string();
     let channels = spec.channels.max(1).to_string();
-    let bitrate = format!("{}k", format.clamp_bitrate(config.audio.bitrate_kbps));
 
     let mut args = vec![
         "-y".to_string(),
@@ -1468,64 +1531,12 @@ fn build_ffmpeg_args(
         ]);
     }
 
-    match format {
-        OutputFormat::Mp3 => {
-            args.extend([
-                "-c:a".to_string(),
-                "libmp3lame".to_string(),
-                "-b:a".to_string(),
-                bitrate,
-                "-id3v2_version".to_string(),
-                "3".to_string(),
-            ]);
-        }
-        OutputFormat::Opus => {
-            let effective_kbps = if spec.channels <= 1 {
-                format.clamp_bitrate(config.audio.bitrate_kbps).min(256)
-            } else {
-                format.clamp_bitrate(config.audio.bitrate_kbps)
-            };
-            args.extend([
-                "-c:a".to_string(),
-                "libopus".to_string(),
-                "-b:a".to_string(),
-                format!("{effective_kbps}k"),
-            ]);
-            if spec.channels > 2 {
-                // Opus mapping family 255 supports arbitrary discrete unmapped channels (3..255ch)
-                args.extend(["-mapping_family".to_string(), "255".to_string()]);
-            }
-        }
-        OutputFormat::Ogg => {
-            let effective_kbps = if spec.channels <= 1 {
-                format.clamp_bitrate(config.audio.bitrate_kbps).min(240)
-            } else {
-                format.clamp_bitrate(config.audio.bitrate_kbps)
-            };
-            args.extend([
-                "-c:a".to_string(),
-                "libvorbis".to_string(),
-                "-b:a".to_string(),
-                format!("{effective_kbps}k"),
-            ]);
-            if spec.sample_rate > 48_000 {
-                args.extend(["-ar".to_string(), "48000".to_string()]);
-            } else if spec.sample_rate < 44_100 {
-                args.extend(["-ar".to_string(), "44100".to_string()]);
-            }
-        }
-        OutputFormat::M4a => {
-            args.extend([
-                "-c:a".to_string(),
-                "aac".to_string(),
-                "-b:a".to_string(),
-                bitrate,
-                "-movflags".to_string(),
-                "+faststart".to_string(),
-            ]);
-        }
-        OutputFormat::Flac | OutputFormat::Wav => {}
-    }
+    args.extend(lossy_codec_args(
+        format,
+        spec.channels,
+        spec.sample_rate,
+        config.audio.bitrate_kbps,
+    ));
 
     // Opus/Ogg receive all tags (including large METADATA_BLOCK_PICTURE) via ffmetadata file to avoid Linux argv limits.
     if !matches!(format, OutputFormat::Opus | OutputFormat::Ogg) {

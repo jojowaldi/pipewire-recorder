@@ -222,12 +222,20 @@ pipewire-recorder enrich --dry-run     # Preview retroactive enrichment for inde
 pipewire-recorder enrich --recheck     # Re-query indexed tracks for missing fields regardless of cached checks
 pipewire-recorder enrich --replay-gain # Add ReplayGain tags offline to already recorded FLAC files
 pipewire-recorder enrich --path ~/Music --lyrics --cover --limit 25  # Re-tag a directory losslessly
+pipewire-recorder split session.flac   # One lossless file per source of a multi-channel/multi-track recording
+pipewire-recorder split session.mka --output-dir ./stems --format wav  # Stems into another directory/format
+pipewire-recorder split session.flac --mixdown --format opus --bitrate 192  # Stereo mixdown of all sources
+pipewire-recorder split session.flac --dry-run  # Show detected sources & planned output paths only
 pipewire-recorder list-streams         # List active MPRIS players & PipeWire output streams
 pipewire-recorder init-config          # Write a default config file (--format yaml|json)
 pipewire-recorder status               # Show loaded config, matched streams & index stats
 pipewire-recorder list                 # List all recorded tracks in the index
 pipewire-recorder verify-index         # Prune entries whose FLAC files no longer exist on disk
 ```
+
+### Splitting multi-stream recordings
+
+`split` reads the `STREAM_LAYOUT` tag written into multi-channel FLAC/WAV recordings (Vorbis comment, or the WAV `ICMT` comment) and the track titles of multi-track `.mka` recordings, and writes `<name> - <source>.<ext>` next to the input (or into `--output-dir`). Files without a (matching) layout tag are split into one mono file per channel (`ch1`, `ch2`, ...). `--mixdown` instead writes a single stereo `<name> - Mixdown.<ext>`: all sources are summed without normalization, mono sources go to both sides, and multi-channel sources send their odd channels (1st, 3rd, ...) left and even ones right. Output defaults to FLAC (WAV for WAV input or sources over 8 channels) at the input's bit depth; base tags are kept, the channel-layout and ReplayGain tags are dropped, embedded cover art is not copied. The input is never modified; existing outputs get a ` (n)` suffix unless `--force` is passed. Requires `ffmpeg` and `ffprobe`.
 
 ### Global Override Flags
 
