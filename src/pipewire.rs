@@ -1728,8 +1728,11 @@ pub enum PwStreamEvent {
     Ended(Option<String>),
 }
 
+static PW_CHILD_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// A spawned pw-* helper with its I/O tasks; dropping it aborts the tasks (`kill_on_drop` reaps the child).
 struct PwChild {
+    id: u64,
     child: Child,
     reader_task: Option<tokio::task::JoinHandle<()>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
@@ -1738,6 +1741,7 @@ struct PwChild {
 impl PwChild {
     fn new(child: Child) -> Self {
         Self {
+            id: PW_CHILD_SEQ.fetch_add(1, Ordering::Relaxed),
             child,
             reader_task: None,
             stderr_task: None,
@@ -2253,6 +2257,10 @@ impl PwMultiRecorderProcess {
         relinked
     }
 
+    pub fn capture_id(&self) -> u64 {
+        self.proc.id
+    }
+
     pub async fn stop(mut self) {
         debug!(
             node_name = %self.capture_node_name,
@@ -2295,6 +2303,10 @@ impl PwRecorderProcess {
             },
             rx,
         ))
+    }
+
+    pub fn capture_id(&self) -> u64 {
+        self.proc.id
     }
 
     pub async fn stop(mut self) {
