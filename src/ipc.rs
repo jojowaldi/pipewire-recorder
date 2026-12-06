@@ -474,7 +474,7 @@ impl IpcEvent {
     }
 
     /// Final frame after capture stops so meters drop to the floor.
-    pub fn idle_audio_levels(channels: usize) -> Self {
+    pub fn idle_audio_levels(channels: usize, source_names: &[String]) -> Self {
         Self::AudioLevels {
             level: Level::IDLE,
             channels: (0..channels)
@@ -483,7 +483,14 @@ impl IpcEvent {
                     level: Level::IDLE,
                 })
                 .collect(),
-            sources: Vec::new(),
+            sources: source_names
+                .iter()
+                .map(|name| IpcSourceLevel {
+                    name: name.clone(),
+                    level: Level::IDLE,
+                    silent: true,
+                })
+                .collect(),
         }
     }
 }
@@ -1159,13 +1166,41 @@ mod tests {
         assert_eq!(json["channels"].as_array().unwrap().len(), 3);
         assert_eq!(json["channels"][2]["index"], 2);
         assert_eq!(json["channels"][2]["peak_dbfs"], -120.0);
+        assert_eq!(json["channels"][2]["peak_hold_dbfs"], -120.0);
+        assert_eq!(json["peak_hold_dbfs"], json["peak_dbfs"]);
+        assert_eq!(
+            json["sources"][0]["peak_hold_dbfs"],
+            json["sources"][0]["peak_dbfs"]
+        );
         assert_eq!(json["sources"][0]["name"], "Output");
         assert_eq!(json["sources"][0]["silent"], false);
         assert!(json["sources"][0]["peak_dbfs"].as_f64().unwrap() > -7.0);
         assert_eq!(json["sources"][1]["silent"], true);
 
-        let idle = serde_json::to_value(IpcEvent::idle_audio_levels(2)).unwrap();
+        // Next window is silent: peaks fall to the floor, peak hold keeps the -6 dBFS output peak.
+        let now = std::time::Instant::now();
+        meter.next_window(now);
+        let silence = crate::audio::PcmBuffer::from_i16_samples(48_000, 3, &[0, 0, 0]);
+        meter.analyze_chunk(silence.as_bytes(), &spec);
+        let json =
+            serde_json::to_value(IpcEvent::audio_levels(&meter, &sources, -60.0, now)).unwrap();
+        assert_eq!(json["peak_dbfs"], -120.0);
+        assert!(json["peak_hold_dbfs"].as_f64().unwrap() > -7.0);
+        assert!(json["channels"][0]["peak_hold_dbfs"].as_f64().unwrap() > -7.0);
+        assert_eq!(json["sources"][0]["peak_dbfs"], -120.0);
+        assert!(json["sources"][0]["peak_hold_dbfs"].as_f64().unwrap() > -7.0);
+        assert_eq!(json["sources"][1]["peak_hold_dbfs"], -120.0);
+
+        let idle =
+            serde_json::to_value(IpcEvent::idle_audio_levels(2, &["Mic".to_string()])).unwrap();
         assert_eq!(idle["peak_dbfs"], -120.0);
+        assert_eq!(idle["peak_hold_dbfs"], -120.0);
         assert_eq!(idle["channels"][1]["rms_dbfs"], -120.0);
+        assert_eq!(idle["channels"][1]["peak_hold_dbfs"], -120.0);
+        assert_eq!(
+            idle["sources"],
+            serde_json::json!([{"name":"Mic","peak_dbfs":-120.0,"peak_hold_dbfs":-120.0,
+                "rms_dbfs":-120.0,"clipping":false,"silent":true}])
+        );
     }
 }

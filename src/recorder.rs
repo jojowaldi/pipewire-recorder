@@ -1481,11 +1481,26 @@ async fn run_daemon_inner(
     let mut level_meter_interval: Option<Duration> = None;
     let mut level_meter = LevelMeter::default();
     let mut level_window_start = Instant::now();
+    // Source names of the capture the meter tracks; kept for the idle frame after it is gone.
+    let mut level_sources: Vec<String> = Vec::new();
 
     loop {
-        if active_pw.is_none() && level_meter.channel_count() > 0 {
+        // Capture stopped or replaced by one with another layout: floor the old meters once.
+        if level_meter.channel_count() > 0
+            && active_pw.as_ref().is_none_or(|(pw, _)| {
+                pw.spec().channels as usize != level_meter.channel_count()
+                    || !pw
+                        .sources()
+                        .iter()
+                        .map(|s| &s.display_name)
+                        .eq(level_sources.iter())
+            })
+        {
             if let Some(ref em) = emitter {
-                em.emit(IpcEvent::idle_audio_levels(level_meter.channel_count()));
+                em.emit(IpcEvent::idle_audio_levels(
+                    level_meter.channel_count(),
+                    &level_sources,
+                ));
             }
             level_meter = LevelMeter::default();
         }
@@ -2185,6 +2200,10 @@ async fn run_daemon_inner(
                         if let (Some(interval), Some(em), Some((pw, _))) =
                             (level_meter_interval, emitter.as_ref(), active_pw.as_ref())
                         {
+                            if level_meter.channel_count() == 0 {
+                                level_sources =
+                                    pw.sources().iter().map(|s| s.display_name.clone()).collect();
+                            }
                             level_meter.analyze_chunk(&bytes, pw.spec());
                             let now = Instant::now();
                             if now.duration_since(level_window_start) >= interval {
@@ -2532,7 +2551,10 @@ async fn run_daemon_inner(
                     && level_window_start.elapsed() >= interval * 2
                 {
                     if let Some(ref em) = emitter {
-                        em.emit(IpcEvent::idle_audio_levels(level_meter.channel_count()));
+                        em.emit(IpcEvent::idle_audio_levels(
+                            level_meter.channel_count(),
+                            &level_sources,
+                        ));
                     }
                     level_meter = LevelMeter::default();
                 }
