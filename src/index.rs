@@ -230,7 +230,7 @@ impl RecordedIndex {
 /// Write `bytes` to `path` via a fsynced unique temp file and rename, so a crash never leaves
 /// a truncated or empty file behind.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create dir {}", parent.display()))?;
     }

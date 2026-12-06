@@ -41,7 +41,7 @@ use crate::pipewire::{
     ChannelSource, NodeState, PipeWireClockInfo, PipeWireNode, PipeWirePort, PipeWireSink,
     PipeWireSnapshot, PwLoopbackProcess, PwMultiRecorderProcess, PwRecorderProcess, PwStreamEvent,
     build_channel_sources, clear_stream_route, enforce_node_unity_volume,
-    evaluate_bit_exact_status, find_matching_node, find_sink_by_name, list_audio_output_streams,
+    evaluate_bit_exact_status, find_matching_node, list_audio_output_streams,
     loopback_channel_positions, query_pipewire_snapshot, resolve_source_ports,
     route_stream_to_sink, set_clock_force_rate, wait_for_virtual_sink,
 };
@@ -451,13 +451,20 @@ impl RecordingSession {
     /// the take is either complete (keep it, drop further audio) or never will be (invalidate).
     pub fn exceeds_buffer_limit(&mut self, config: &Config) -> bool {
         let c = &config.completeness;
-        // without a length yet, wait long enough for late mpris:length; livestreams stay bounded
-        let limit_ms = if self.meta.length_us == 0 {
+        // without a plausible length yet (0 or Chromium's i64::MAX livestream sentinel),
+        // wait long enough for late mpris:length while keeping livestreams bounded
+        let limit_ms = if self.meta.length_us == 0 || self.meta.length_us >= i64::MAX as u64 {
             NO_LENGTH_BUFFER_LIMIT_MS
         } else {
-            self.meta.duration_ms() + c.duration_tolerance_ms + c.track_end_grace_ms + 30_000
+            self.meta
+                .duration_ms()
+                .saturating_add(c.duration_tolerance_ms)
+                .saturating_add(c.track_end_grace_ms)
+                .saturating_add(30_000)
         };
-        if self.manual || self.captured_ms() <= limit_ms {
+        if self.manual
+            || (self.captured_ms() <= limit_ms && self.pcm.len_bytes() < MAX_MANUAL_PCM_BYTES)
+        {
             return false;
         }
         if let Err(reason) = validate_completeness(self, config) {
@@ -824,7 +831,11 @@ async fn restore_clock_rate_left_by_crash() {
     let Some(dir) = forced_clock_state_dir() else {
         return;
     };
-    let alive = |pid: u32| Path::new(&format!("/proc/{pid}")).exists();
+    let own_pid = std::process::id();
+    let own_comm = crate::pipewire::proc_comm(own_pid);
+    let alive = |pid: u32| {
+        pid != own_pid && own_comm.is_some() && crate::pipewire::proc_comm(pid) == own_comm
+    };
     let Some((rate, dead_paths)) = plan_forced_clock_recovery(&dir, alive) else {
         return;
     };
@@ -3005,7 +3016,13 @@ async fn ensure_virtual_sink_running(
 
     if !needs_spawn {
         if active_virtual_sink.is_none()
-            && let Ok(Some(sink)) = find_sink_by_name(&config.stream.virtual_sink.sink_name).await
+            && let Some(lb) = active_loopback.as_ref()
+            && let Some(sink) = wait_for_virtual_sink(
+                &config.stream.virtual_sink.sink_name,
+                lb.pid(),
+                Duration::ZERO,
+            )
+            .await
         {
             *active_virtual_sink = Some(sink);
         }
@@ -3039,6 +3056,7 @@ async fn ensure_virtual_sink_running(
         Ok(lb) => {
             let sink = wait_for_virtual_sink(
                 &config.stream.virtual_sink.sink_name,
+                lb.pid(),
                 Duration::from_secs(2),
             )
             .await;
@@ -3771,11 +3789,6 @@ fn spawn_save_session(
             && (cover_bytes.is_none() || cfg.enrichment.prefer_high_res_cover)
         {
             for enriched_cover_url in &en.cover_urls {
-                if !enriched_cover_url.starts_with("http://")
-                    && !enriched_cover_url.starts_with("https://")
-                {
-                    continue;
-                }
                 if let Ok(Some(enriched_bytes)) = fetch_cover_art(enriched_cover_url, &cache).await
                 {
                     let should_use = cover_bytes
@@ -4956,6 +4969,24 @@ mod tests {
         assert!(no_length.invalidated.is_none());
         let mut within = make_session_with_duration(test_meta(10_000), 45_000, 0);
         assert!(!within.exceeds_buffer_limit(&cfg));
+        // Chromium livestream sentinel (i64::MAX): treated as unknown length and bounded at 10 min
+        let low_rate = PcmSpec::new(100, 1, crate::audio::SampleFormat::S16);
+        let mut sentinel = RecordingSession::new(
+            TrackMetadata {
+                length_us: i64::MAX as u64,
+                ..test_meta(0)
+            },
+            low_rate.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        let over_limit_frames = (NO_LENGTH_BUFFER_LIMIT_MS as usize / 10) + 1;
+        sentinel.push_bytes(&vec![1u8; over_limit_frames * low_rate.bytes_per_frame()]);
+        assert!(sentinel.exceeds_buffer_limit(&cfg));
+        assert!(sentinel.invalidated.is_some());
     }
 
     #[test]

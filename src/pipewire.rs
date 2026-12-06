@@ -1260,14 +1260,21 @@ pub async fn list_loopback_playback_nodes() -> Result<Vec<PipeWireNode>> {
     parse_pw_dump_loopback_playbacks(&stdout)
 }
 
-pub async fn find_sink_by_name(sink_name: &str) -> Result<Option<PipeWireSink>> {
-    let stdout = run_pw_dump().await?;
-    let objects: Vec<RawPwObject> =
-        serde_json::from_str(&stdout).context("failed to parse pw-dump JSON output")?;
-    let mut matches: Vec<(PipeWireSink, Option<u32>)> = parse_sinks_with_pid(&objects)
+fn pick_sink_by_name(
+    sinks: Vec<(PipeWireSink, Option<u32>)>,
+    sink_name: &str,
+    owner_pid: Option<u32>,
+) -> Option<PipeWireSink> {
+    let mut matches: Vec<(PipeWireSink, Option<u32>)> = sinks
         .into_iter()
         .filter(|(s, _)| s.node_name == sink_name)
         .collect();
+    if let Some(target_pid) = owner_pid {
+        return matches
+            .into_iter()
+            .find(|(_, pid)| *pid == Some(target_pid))
+            .map(|(sink, _)| sink);
+    }
     // a stale pw-loopback from a crashed run can own a same-named sink; prefer our own child's
     let own_pid = std::process::id();
     let idx = if matches.len() > 1 {
@@ -1278,10 +1285,28 @@ pub async fn find_sink_by_name(sink_name: &str) -> Result<Option<PipeWireSink>> 
     } else {
         0
     };
-    Ok((idx < matches.len()).then(|| matches.swap_remove(idx).0))
+    (idx < matches.len()).then(|| matches.swap_remove(idx).0)
 }
 
-fn proc_comm(pid: u32) -> Option<String> {
+async fn find_sink_by_name_for_owner(
+    sink_name: &str,
+    owner_pid: Option<u32>,
+) -> Result<Option<PipeWireSink>> {
+    let stdout = run_pw_dump().await?;
+    let objects: Vec<RawPwObject> =
+        serde_json::from_str(&stdout).context("failed to parse pw-dump JSON output")?;
+    Ok(pick_sink_by_name(
+        parse_sinks_with_pid(&objects),
+        sink_name,
+        owner_pid,
+    ))
+}
+
+pub async fn find_sink_by_name(sink_name: &str) -> Result<Option<PipeWireSink>> {
+    find_sink_by_name_for_owner(sink_name, None).await
+}
+
+pub(crate) fn proc_comm(pid: u32) -> Option<String> {
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
         .ok()
         .map(|s| s.trim_end().to_string())
@@ -1363,10 +1388,14 @@ async fn kill_stale_loopbacks(sink_name: &str) {
     );
 }
 
-pub async fn wait_for_virtual_sink(sink_name: &str, timeout: Duration) -> Option<PipeWireSink> {
+pub async fn wait_for_virtual_sink(
+    sink_name: &str,
+    owner_pid: Option<u32>,
+    timeout: Duration,
+) -> Option<PipeWireSink> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(Some(sink)) = find_sink_by_name(sink_name).await {
+        if let Ok(Some(sink)) = find_sink_by_name_for_owner(sink_name, owner_pid).await {
             return Some(sink);
         }
         if Instant::now() >= deadline {
@@ -1649,6 +1678,10 @@ impl PwLoopbackProcess {
             channel_positions: normalized_positions,
             proc,
         })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.proc.child.id()
     }
 
     pub fn is_alive(&mut self) -> bool {
@@ -2567,6 +2600,18 @@ mod tests {
         let sinks = parse_sinks_with_pid(&objects);
         assert_eq!(sinks[0].1, Some(300));
         assert_eq!(sinks[1].1, Some(200));
+        // Waiting for our own loopback's PID must not grab a stale/foreign same-named sink.
+        assert!(pick_sink_by_name(sinks.clone(), "my_sink", Some(999)).is_none());
+        assert_eq!(
+            pick_sink_by_name(sinks.clone(), "my_sink", Some(200))
+                .unwrap()
+                .id,
+            2
+        );
+        assert_eq!(
+            pick_sink_by_name(sinks, "my_sink", None).unwrap().node_name,
+            "my_sink"
+        );
         assert_eq!(
             proc_parent_pid(std::process::id()),
             Some(std::os::unix::process::parent_id())

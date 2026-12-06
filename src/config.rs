@@ -739,12 +739,6 @@ impl Config {
         } else {
             path
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create config directory {}", parent.display())
-            })?;
-        }
-
         let ext = link_ext.or_else(|| {
             path.extension()
                 .and_then(|s| s.to_str())
