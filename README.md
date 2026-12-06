@@ -222,12 +222,20 @@ pipewire-recorder enrich --dry-run     # Preview retroactive enrichment for inde
 pipewire-recorder enrich --recheck     # Re-query indexed tracks for missing fields regardless of cached checks
 pipewire-recorder enrich --replay-gain # Add ReplayGain tags offline to already recorded FLAC files
 pipewire-recorder enrich --path ~/Music --lyrics --cover --limit 25  # Re-tag a directory losslessly
+pipewire-recorder split session.flac   # One lossless file per source of a multi-channel/multi-track recording
+pipewire-recorder split session.mka --output-dir ./stems --format wav  # Stems into another directory/format
+pipewire-recorder split session.flac --mixdown --format opus --bitrate 192  # Stereo mixdown of all sources
+pipewire-recorder split session.flac --dry-run  # Show detected sources & planned output paths only
 pipewire-recorder list-streams         # List active MPRIS players & PipeWire output streams
 pipewire-recorder init-config          # Write a default config file (--format yaml|json)
 pipewire-recorder status               # Show loaded config, matched streams & index stats
 pipewire-recorder list                 # List all recorded tracks in the index
 pipewire-recorder verify-index         # Prune entries whose FLAC files no longer exist on disk
 ```
+
+### Splitting multi-stream recordings
+
+`split` reads the `STREAM_LAYOUT` tag written into multi-channel FLAC/WAV recordings (Vorbis comment, or the WAV `ICMT` comment) and the track titles of multi-track `.mka` recordings, and writes `<name> - <source>.<ext>` next to the input (or into `--output-dir`). Files without a (matching) layout tag are split into one mono file per channel (`ch1`, `ch2`, ...). `--mixdown` instead writes a single stereo `<name> - Mixdown.<ext>`: all sources are summed without normalization, mono sources go to both sides, and multi-channel sources send their odd channels (1st, 3rd, ...) left and even ones right. Output defaults to FLAC (WAV for WAV input or sources over 8 channels) at the input's bit depth; base tags are kept, the channel-layout and ReplayGain tags are dropped, embedded cover art is not copied. `.mka` tracks already in the target lossless codec (e.g. FLAC tracks split to FLAC) are stream-copied (`-c:a copy`) without re-encoding. The input is never modified; existing outputs get a ` (n)` suffix unless `--force` is passed. Each output is written to a hidden `.tmp-split-*` file first; leftovers older than an hour (e.g. from an interrupted split) are removed from the output directory by the next split and by the daemon's startup sweep. Requires `ffmpeg` and `ffprobe`.
 
 ### Global Override Flags
 
@@ -259,9 +267,14 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 - `{"type":"snapshot", ...}` — Full state snapshot emitted on startup, state changes, and once per second while recording (`recording_enabled`, `capturing`, `output_dir`, `output_format`, `bitrate_kbps`, `mpris_player`, `pipewire_target`, `enforce_unity_volume`, `track_end_grace_ms`, `language`, `enrichment_enabled`, `musicbrainz`, `lrclib`, `deezer_itunes`, `player`, `pw_node`, `virtual_sink`, `track`, `index_count`).
 - `{"type":"track_saved","entry":{...},"index_count":42}` — Emitted after a complete track is encoded, tagged, and indexed.
 - `{"type":"recent_tracks","entries":[...],"total":42}` — Most recently recorded tracks (newest first).
+
+Entries in `track_saved` and `recent_tracks` look like `{"track_id":"...","title":"...","artist":"...","album":"...","file_path":"/abs/path.flac","recorded_at_unix":1700000000,"duration_ms":180000,"sources":["System Output","USB Microphone"]}`. `sources` (source names in channel/track order) is present only for multi-stream manual recordings whose sources stay separate (separate channels or multi-track `.mka`), i.e. the ones `split_recording` applies to; it is omitted for single-source, automatic and mixed-down recordings, and for entries saved before this field existed.
 - `{"type":"streams","mpris_players":[...],"pipewire_nodes":[...]}` — Active MPRIS players and PipeWire output streams.
 - `{"type":"index_verified","removed":2,"remaining":40}` — Result of `verify_index`.
+- `{"type":"recording_split","source_path":"/home/me/Music/Recordings/Manual Recordings/session.flac","outputs":["/home/me/Music/Recordings/Manual Recordings/session - System Output.flac","/home/me/Music/Recordings/Manual Recordings/session - USB Microphone.flac"]}` — Result of `split_recording`. `source_path` is the canonicalized input path (symlinks resolved, so it can differ from the `file_path` that was sent); `outputs` lists the written files in source order (one `"<name> - Mixdown.<ext>"` entry with `mixdown`).
 - `{"type":"error","message":"..."}` — Runtime error notification.
+
+`snapshot.capabilities` lists optional features this daemon supports: `"bit_exact"`, `"silence_detection"`, `"multi_stream"`, `"split_recording"`. Clients should only offer `split_recording` when `"split_recording"` is present.
 
 ### Commands (`stdin`, client → daemon)
 
@@ -278,6 +291,7 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 - `{"cmd":"get_recent","limit":20}` — Request recent recorded entries from the index.
 - `{"cmd":"list_streams"}` — Request active MPRIS players and PipeWire output streams.
 - `{"cmd":"verify_index"}` — Prune missing files from `recorded_index.json`.
+- `{"cmd":"split_recording","file_path":"/home/me/Music/Recordings/Manual Recordings/session.flac","mixdown":false}` — Same as `pipewire-recorder split <file_path>` (or `split --mixdown` with `"mixdown":true`; `mixdown` is optional, default `false`): writes next to the input in the default format (FLAC; WAV for WAV input or sources over 8 channels), never overwrites (existing names get a ` (n)` suffix), never modifies the input. `file_path` must be an absolute path to an existing regular file inside the configured `output_dir` (checked after canonicalization, so `..` or symlinks leading outside are rejected). Runs in the background, one split at a time (further requests queue); answered with one `recording_split` event, or on any failure (invalid path, no `ffmpeg`/`ffprobe`, encoder error) with one `{"type":"error","message":"could not split \"<file_path>\": <reason>"}` (localized per `language`; `<file_path>` is the string that was sent).
 - `{"cmd":"shutdown"}` — Gracefully stop capture, restore stream routing, stop loopback, and exit.
 
 ---

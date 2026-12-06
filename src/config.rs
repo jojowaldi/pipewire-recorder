@@ -167,6 +167,16 @@ impl OutputFormat {
         )
     }
 
+    /// Most channels the encoder for this format accepts in one stream.
+    pub fn max_channels(self) -> u16 {
+        match self {
+            Self::Wav => u16::MAX,
+            Self::Opus => 255,
+            Self::Flac | Self::M4a => 8,
+            Self::Mp3 | Self::Ogg => 2,
+        }
+    }
+
     pub fn clamp_bitrate(self, kbps: u32) -> u32 {
         match self {
             Self::Mp3 => kbps.clamp(32, 320),

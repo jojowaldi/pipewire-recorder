@@ -7,6 +7,7 @@ mod ipc;
 mod mpris;
 mod pipewire;
 mod recorder;
+mod split_cmd;
 mod tagger;
 
 rust_i18n::i18n!("locales", fallback = "en");
@@ -222,6 +223,26 @@ enum Commands {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Split a multi-channel (FLAC/WAV) or multi-track (.mka) recording into one file per source, or mix it down to stereo
+    Split {
+        /// Recording to split (never modified)
+        input: PathBuf,
+        /// Output format (defaults to wav for .wav input, otherwise flac); write next to the input unless --output-dir is given
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+        /// Bitrate in kbps for lossy formats (defaults to audio.bitrate_kbps)
+        #[arg(long)]
+        bitrate: Option<u32>,
+        /// Write a single stereo mixdown of all sources instead of per-source files
+        #[arg(long)]
+        mixdown: bool,
+        /// Print detected sources and planned output paths without writing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite existing output files instead of adding a " (n)" suffix
+        #[arg(long)]
+        force: bool,
+    },
     /// Show or persist the audio output format (flac, mp3, opus, ogg, m4a, wav) in config
     Format {
         /// New output format to persist in the active config file (omit to print current setting)
@@ -307,8 +328,8 @@ async fn main() -> Result<()> {
     }
 
     let (mut cfg, cfg_path) = Config::load_or_init(cli.config.as_deref())?;
-    if let Some(out) = cli.output_dir {
-        cfg.output_dir = out;
+    if let Some(out) = &cli.output_dir {
+        cfg.output_dir = out.clone();
     }
     if let Some(lang) = cli.language {
         cfg.language = normalize_language(Some(&lang)).map(str::to_owned);
@@ -407,6 +428,26 @@ async fn main() -> Result<()> {
                 anyhow::bail!("enrich completed with {} failed file(s)", summary.failed);
             }
             Ok(())
+        }
+        Commands::Split {
+            input,
+            format,
+            bitrate,
+            mixdown,
+            dry_run,
+            force,
+        } => {
+            let opts = split_cmd::SplitOptions {
+                input,
+                output_dir: cli.output_dir.is_some().then(|| cfg.resolved_output_dir()),
+                format: format.or(cli.output_format),
+                bitrate_kbps: bitrate.unwrap_or(cfg.audio.bitrate_kbps),
+                mixdown,
+                dry_run,
+                force,
+                quiet: false,
+            };
+            split_cmd::run_split_command(&opts).map(|_| ())
         }
         Commands::Format { format, bitrate } => cmd_format(&cfg, &cfg_path, format, bitrate),
         Commands::ListStreams | Commands::InitConfig { .. } => unreachable!(),
@@ -924,6 +965,47 @@ mod tests {
                 replay_gain: false,
                 limit: Some(5),
             })
+        ));
+
+        let split = Cli::try_parse_from([
+            "pipewire-recorder",
+            "split",
+            "/tmp/session.flac",
+            "--mixdown",
+            "--format",
+            "opus",
+            "--bitrate",
+            "192",
+            "--dry-run",
+            "--output-dir",
+            "/tmp/stems",
+        ])
+        .expect("split with flags");
+        assert_eq!(split.output_dir.as_deref(), Some("/tmp/stems"));
+        assert!(matches!(
+            split.command,
+            Some(Commands::Split {
+                format: Some(OutputFormat::Opus),
+                bitrate: Some(192),
+                mixdown: true,
+                dry_run: true,
+                force: false,
+                ..
+            })
+        ));
+
+        let split_global_fmt = Cli::try_parse_from([
+            "pipewire-recorder",
+            "split",
+            "/tmp/session.flac",
+            "--output-format",
+            "mp3",
+        ])
+        .expect("split with global --output-format");
+        assert_eq!(split_global_fmt.output_format, Some(OutputFormat::Mp3));
+        assert!(matches!(
+            split_global_fmt.command,
+            Some(Commands::Split { format: None, .. })
         ));
 
         let record_multi = Cli::try_parse_from([

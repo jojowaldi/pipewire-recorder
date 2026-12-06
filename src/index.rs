@@ -80,6 +80,9 @@ pub struct RecordedEntry {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrichment: Option<EnrichmentRecord>,
+    /// Source names in channel order for a multi-stream take (`split` applies); empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -147,7 +150,7 @@ impl RecordedIndex {
         duration_ms: u64,
         enrichment: Option<EnrichmentRecord>,
     ) {
-        self.record_entry_inner(meta, file_path, duration_ms, enrichment, true);
+        self.record_entry_inner(meta, file_path, duration_ms, enrichment, true, Vec::new());
     }
 
     pub fn record_manual_entry(
@@ -156,9 +159,10 @@ impl RecordedIndex {
         file_path: PathBuf,
         duration_ms: u64,
         enrichment: Option<EnrichmentRecord>,
+        sources: Vec<String>,
     ) {
         // Manual takes never evict earlier takes of the same track at different paths
-        self.record_entry_inner(meta, file_path, duration_ms, enrichment, false);
+        self.record_entry_inner(meta, file_path, duration_ms, enrichment, false, sources);
     }
 
     fn record_entry_inner(
@@ -168,6 +172,7 @@ impl RecordedIndex {
         duration_ms: u64,
         enrichment: Option<EnrichmentRecord>,
         evict_same_track: bool,
+        sources: Vec<String>,
     ) {
         let track_id = meta.track_identity_key();
         let canonical = meta.canonical_key();
@@ -194,6 +199,7 @@ impl RecordedIndex {
             recorded_at_unix: now,
             duration_ms,
             enrichment,
+            sources,
         });
     }
 
@@ -406,7 +412,11 @@ pub fn unique_track_path_with_ext(
     ext: &str,
     reserved: &HashSet<PathBuf>,
 ) -> PathBuf {
-    let base = render_track_path_with_ext(config, meta, ext);
+    next_free_path(render_track_path_with_ext(config, meta, ext), reserved)
+}
+
+/// `base` if free, else the first free `stem (n).ext` sibling (n >= 2).
+pub fn next_free_path(base: PathBuf, reserved: &HashSet<PathBuf>) -> PathBuf {
     if !base.exists() && !reserved.contains(&base) {
         return base;
     }
@@ -598,10 +608,12 @@ mod tests {
         let mut index: RecordedIndex = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(index.entries.len(), 1);
         assert!(index.entries[0].enrichment.is_none());
+        assert!(index.entries[0].sources.is_empty());
 
         // Serializing without enrichment omits the field
         let serialized_none = serde_json::to_string(&index).unwrap();
         assert!(!serialized_none.contains("\"enrichment\""));
+        assert!(!serialized_none.contains("\"sources\""));
 
         let rec = EnrichmentRecord::new(
             1_764_370_000,
@@ -678,8 +690,8 @@ mod tests {
         );
 
         let mut index = RecordedIndex::default();
-        index.record_manual_entry(&meta, first.clone(), 10_000, None);
-        index.record_manual_entry(&meta, second.clone(), 12_000, None);
+        index.record_manual_entry(&meta, first.clone(), 10_000, None, Vec::new());
+        index.record_manual_entry(&meta, second.clone(), 12_000, None, Vec::new());
         assert_eq!(index.entries.len(), 2);
         assert!(index.find_by_path(&first).is_some());
         assert!(index.find_by_path(&second).is_some());

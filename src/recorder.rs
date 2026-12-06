@@ -45,9 +45,11 @@ use crate::pipewire::{
     loopback_channel_positions, query_pipewire_snapshot, resolve_source_ports,
     route_stream_to_sink, set_clock_force_rate, wait_for_virtual_sink,
 };
+use crate::split_cmd;
 use crate::tagger::{
     CoverArtCache, MultiStreamEncodingPlan, check_multi_stream_plan_requirements,
     encode_and_tag_audio_with_plan, fetch_cover_art, has_ffmpeg_in_path, resolve_multi_stream_plan,
+    source_display_name,
 };
 
 /// A take with at most this much audio has just started: position resets and stops here are not user actions.
@@ -1943,6 +1945,46 @@ async fn run_daemon_inner(
                             emit_recent_tracks(em, &index, 15).await;
                         }
                     }
+                    IpcCommand::SplitRecording { file_path, mixdown } => {
+                        // ffprobe/ffmpeg are blocking and can run for minutes: keep them off the
+                        // event loop, tracked in save_tasks so shutdown waits for the temp-file cleanup.
+                        let root = config.resolved_output_dir();
+                        let em = emitter.clone();
+                        reap_finished_save_tasks(&mut save_tasks);
+                        save_tasks.spawn(async move {
+                            // One split at a time: concurrent runs on the same file would pick the same
+                            // free output name. Queued requests wait here, not on a blocking-pool thread.
+                            static SPLIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+                            let _guard = SPLIT_LOCK.lock().await;
+                            let path = file_path.clone();
+                            let res = tokio::task::spawn_blocking(move || {
+                                split_cmd::split_for_ipc(&file_path, &root, mixdown)
+                            })
+                            .await
+                            .unwrap_or_else(|err| Err(anyhow::anyhow!("split task failed: {err}")));
+                            let Some(em) = em else { return };
+                            match res {
+                                Ok((source, outputs)) => {
+                                    info!(source = %source.display(), outputs = outputs.len(), "Split recording via IPC");
+                                    em.emit(IpcEvent::RecordingSplit {
+                                        source_path: source.to_string_lossy().into_owned(),
+                                        outputs: outputs
+                                            .iter()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .collect(),
+                                    });
+                                }
+                                Err(err) => {
+                                    warn!(path = %path, error = %format!("{err:#}"), "IPC split_recording failed");
+                                    em.emit_error(t!(
+                                        "error.split_recording",
+                                        path = path,
+                                        err = format!("{err:#}")
+                                    ));
+                                }
+                            }
+                        });
+                    }
                     IpcCommand::StartManualRecording {
                         targets,
                         layout,
@@ -3721,6 +3763,29 @@ async fn finalize_active_session(
     }
 }
 
+/// Source names (channel order) of a take that keeps its streams apart; empty for one source
+/// or a mixdown, so recent entries offer `split` only where it applies.
+fn multi_stream_source_names(
+    sources: &[ChannelSource],
+    plan: MultiStreamEncodingPlan,
+) -> Vec<String> {
+    let mut kept: Vec<_> = sources
+        .iter()
+        .filter(|s| !s.channel_indices.is_empty())
+        .collect();
+    if kept.len() < 2
+        || matches!(
+            plan,
+            MultiStreamEncodingPlan::MixDown(_)
+                | MultiStreamEncodingPlan::SeparateChannels(OutputFormat::M4a)
+        )
+    {
+        return Vec::new();
+    }
+    kept.sort_by_key(|s| s.channel_indices[0]);
+    kept.into_iter().map(source_display_name).collect()
+}
+
 fn select_pcm_bytes_for_encoding<'a>(pcm: &'a PcmBuffer, config: &Config) -> &'a [u8] {
     if !config.audio.trim_silence {
         return pcm.as_bytes();
@@ -3847,6 +3912,7 @@ fn spawn_save_session(
                             output_path.clone(),
                             captured_ms,
                             enrichment_record,
+                            multi_stream_source_names(&session.sources, plan),
                         );
                     } else {
                         guard.record_entry(
@@ -4884,6 +4950,45 @@ pub async fn run_manual_record_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_entry_sources_only_for_kept_apart_multi_stream_takes() {
+        let src = |name: &str, channels: Vec<u16>| ChannelSource {
+            target: format!("{name}-target"),
+            node_id: 1,
+            serial: 1,
+            display_name: name.into(),
+            media_class: "Audio/Sink".into(),
+            channel_indices: channels,
+            channel_names: Vec::new(),
+        };
+        // Listed out of channel order on purpose: names come back in channel order.
+        let two = [
+            src("USB Microphone", vec![2]),
+            src("System Output", vec![0, 1]),
+        ];
+        let flac = MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Flac);
+        assert_eq!(
+            multi_stream_source_names(&two, flac),
+            vec!["System Output", "USB Microphone"]
+        );
+        assert_eq!(
+            multi_stream_source_names(&two, MultiStreamEncodingPlan::MultiTrackMka).len(),
+            2
+        );
+        assert!(
+            multi_stream_source_names(&two, MultiStreamEncodingPlan::MixDown(OutputFormat::Flac))
+                .is_empty()
+        );
+        assert!(
+            multi_stream_source_names(
+                &two,
+                MultiStreamEncodingPlan::SeparateChannels(OutputFormat::M4a)
+            )
+            .is_empty()
+        );
+        assert!(multi_stream_source_names(&two[..1], flac).is_empty());
+    }
 
     fn test_meta(length_ms: u64) -> TrackMetadata {
         TrackMetadata {
