@@ -13,7 +13,7 @@ use zbus::message::Type;
 use zbus::{Connection, MatchRule, MessageStream};
 
 use crate::audio::{
-    BitExactStatus, DEFAULT_FALLBACK_CHANNELS, PcmBuffer, PcmSpec, SilenceTracker,
+    BitExactStatus, DEFAULT_FALLBACK_CHANNELS, LevelMeter, PcmBuffer, PcmSpec, SilenceTracker,
     negotiate_multi_pcm_spec, negotiate_pcm_spec,
 };
 use crate::config::{
@@ -1055,10 +1055,24 @@ enum ActivePwCapture {
 }
 
 impl ActivePwCapture {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Single(pw) => pw.capture_id(),
+            Self::Multi(pw) => pw.capture_id(),
+        }
+    }
+
     fn spec(&self) -> &PcmSpec {
         match self {
             Self::Single(pw) => &pw.spec,
             Self::Multi(pw) => &pw.spec,
+        }
+    }
+
+    fn sources(&self) -> &[ChannelSource] {
+        match self {
+            Self::Single(_) => &[],
+            Self::Multi(pw) => &pw.sources,
         }
     }
 
@@ -1070,6 +1084,98 @@ impl ActivePwCapture {
         match self {
             Self::Single(pw) => pw.stop().await,
             Self::Multi(pw) => pw.stop().await,
+        }
+    }
+}
+
+/// Tracks IPC `audio_levels` state across capture switches and stalled streams.
+struct LiveLevelMeter {
+    interval: Option<Duration>,
+    meter: LevelMeter,
+    window_start: Instant,
+    capture_id: Option<u64>,
+    sources: Vec<String>,
+}
+
+impl LiveLevelMeter {
+    /// Floor above `pw-record`'s ~100 ms chunk cadence so normal jitter never trips idle.
+    const MIN_STALE: Duration = Duration::from_millis(500);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            interval: None,
+            meter: LevelMeter::default(),
+            window_start: now,
+            capture_id: None,
+            sources: Vec::new(),
+        }
+    }
+
+    fn configure(&mut self, enabled: bool, interval_ms: Option<u64>, now: Instant) {
+        self.interval =
+            enabled.then(|| Duration::from_millis(interval_ms.unwrap_or(80).clamp(50, 1000)));
+        self.reset(now);
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.meter = LevelMeter::default();
+        self.window_start = now;
+        self.capture_id = None;
+        self.sources.clear();
+    }
+
+    fn floor_if_active(&mut self, now: Instant) -> Option<IpcEvent> {
+        let channels = self.meter.channel_count();
+        if channels == 0 {
+            return None;
+        }
+        let ev = IpcEvent::idle_audio_levels(channels, &self.sources);
+        self.reset(now);
+        Some(ev)
+    }
+
+    /// Capture stopped or replaced by another capture: floor the old meters once.
+    fn on_capture(&mut self, active_capture_id: Option<u64>, now: Instant) -> Option<IpcEvent> {
+        if self.capture_id.is_some() && active_capture_id != self.capture_id {
+            self.floor_if_active(now)
+        } else {
+            None
+        }
+    }
+
+    fn on_chunk(
+        &mut self,
+        capture_id: u64,
+        bytes: &[u8],
+        spec: &PcmSpec,
+        sources: &[ChannelSource],
+        silence_threshold_db: f32,
+        now: Instant,
+    ) -> Option<IpcEvent> {
+        let interval = self.interval?;
+        if self.meter.channel_count() == 0 {
+            self.capture_id = Some(capture_id);
+            self.sources = sources.iter().map(|s| s.display_name.clone()).collect();
+        }
+        self.meter.analyze_chunk(bytes, spec);
+        if now.duration_since(self.window_start) >= interval {
+            let ev = IpcEvent::audio_levels(&self.meter, sources, silence_threshold_db, now);
+            self.meter.next_window(now);
+            self.window_start = now;
+            Some(ev)
+        } else {
+            None
+        }
+    }
+
+    /// Capture alive but no PCM arriving (and none queued in the channel): floor once.
+    fn on_tick(&mut self, rx_empty: bool, now: Instant) -> Option<IpcEvent> {
+        let interval = self.interval?;
+        let stale_after = (interval * 2).max(Self::MIN_STALE);
+        if rx_empty && now.duration_since(self.window_start) >= stale_after {
+            self.floor_if_active(now)
+        } else {
+            None
         }
     }
 }
@@ -1470,8 +1576,16 @@ async fn run_daemon_inner(
     tokio::pin!(shutdown);
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut level_meter = LiveLevelMeter::new(Instant::now());
 
     loop {
+        if let Some(ev) =
+            level_meter.on_capture(active_pw.as_ref().map(|(pw, _)| pw.id()), Instant::now())
+            && let Some(ref em) = emitter
+        {
+            em.emit(ev);
+        }
+
         tokio::select! {
             _ = &mut shutdown => {
                 info!("Received shutdown signal; stopping recorder");
@@ -2121,6 +2235,12 @@ async fn run_daemon_inner(
                             "Updated manual recording targets/layout via IPC"
                         );
                     }
+                    IpcCommand::SetLevelMeter {
+                        enabled,
+                        interval_ms,
+                    } => {
+                        level_meter.configure(enabled, interval_ms, Instant::now());
+                    }
                 }
 
                 emit_snapshot_if_changed(
@@ -2154,6 +2274,18 @@ async fn run_daemon_inner(
                 });
                 match pw_event {
                     PwStreamEvent::Bytes(bytes) => {
+                        if let (Some(em), Some((pw, _))) = (emitter.as_ref(), active_pw.as_ref())
+                            && let Some(ev) = level_meter.on_chunk(
+                                pw.id(),
+                                &bytes,
+                                pw.spec(),
+                                pw.sources(),
+                                config.completeness.silence_detection.effective_threshold_db(),
+                                Instant::now(),
+                            )
+                        {
+                            em.emit(ev);
+                        }
                         let mut hit_manual_limit = false;
                         let mut invalidated_by_silence = false;
                         if let Some(ref mut session) = active_session
@@ -2482,6 +2614,12 @@ async fn run_daemon_inner(
             }
 
             _ = tick.tick() => {
+                let rx_empty = active_pw.as_ref().is_none_or(|(_, rx)| rx.is_empty());
+                if let Some(ev) = level_meter.on_tick(rx_empty, Instant::now())
+                    && let Some(ref em) = emitter
+                {
+                    em.emit(ev);
+                }
                 if active_bus.is_none() {
                     if let Ok(Some(bus)) = find_active_player_bus(&conn, &config.stream.mpris_player).await {
                         info!(bus_name = %bus, "Discovered target MPRIS player");
@@ -7541,5 +7679,88 @@ mod tests {
         let selected = select_pcm_bytes_for_encoding(&pcm, &cfg);
         assert_eq!(selected.len(), pcm.len_bytes());
         assert!(!selected.is_empty());
+    }
+
+    #[test]
+    fn live_level_meter_handles_clamp_capture_swap_and_stale_ticks() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+        let clip_pcm = PcmBuffer::from_i16_samples(48_000, 2, &[i16::MAX, 0]);
+        let quiet_pcm = PcmBuffer::from_i16_samples(48_000, 2, &[1_638, 0]); // ~-26 dBFS
+        let sources = [ChannelSource {
+            target: "mic".to_string(),
+            node_id: 1,
+            serial: 1,
+            display_name: "USB Mic".to_string(),
+            media_class: "Audio/Source".to_string(),
+            channel_indices: vec![0, 1],
+            channel_names: vec!["FL".to_string(), "FR".to_string()],
+        }];
+
+        let mut live = LiveLevelMeter::new(t0);
+        // Disabled by default.
+        assert!(
+            live.on_chunk(1, clip_pcm.as_bytes(), &spec, &[], -80.0, t0 + ms(100))
+                .is_none()
+        );
+
+        // interval_ms below 50 clamps to 50 ms; stale tick ignores < 500 ms and non-empty rx.
+        live.configure(true, Some(10), t0);
+        assert!(
+            live.on_chunk(1, clip_pcm.as_bytes(), &spec, &sources, -80.0, t0 + ms(40))
+                .is_none()
+        );
+        let ev = live
+            .on_chunk(1, clip_pcm.as_bytes(), &spec, &sources, -80.0, t0 + ms(50))
+            .expect("should emit at clamped 50 ms interval");
+        assert!(matches!(ev, IpcEvent::AudioLevels { level, .. } if level.clipping));
+
+        // 120 ms after window start (> 2 * 50 ms) must not floor due to 500 ms stale floor.
+        assert!(live.on_tick(true, t0 + ms(170)).is_none());
+        // Queued PCM in rx must not floor even past 500 ms.
+        assert!(live.on_tick(false, t0 + ms(1_000)).is_none());
+        // Empty rx past 500 ms floors once, keeping source names.
+        assert_eq!(
+            live.on_tick(true, t0 + ms(600)),
+            Some(IpcEvent::idle_audio_levels(2, &["USB Mic".to_string()]))
+        );
+        assert!(live.on_tick(true, t0 + ms(1_600)).is_none());
+
+        // Same-channel capture replacement floors the old stream and drops its clip/hold latches.
+        let t1 = t0 + ms(2_000);
+        assert!(
+            live.on_chunk(1, clip_pcm.as_bytes(), &spec, &[], -80.0, t1)
+                .is_some()
+        );
+        // Un-emitted loud chunk still buffered on capture 1 before switch.
+        assert!(
+            live.on_chunk(1, clip_pcm.as_bytes(), &spec, &[], -80.0, t1 + ms(10))
+                .is_none()
+        );
+        assert_eq!(
+            live.on_capture(Some(2), t1 + ms(20)),
+            Some(IpcEvent::idle_audio_levels(2, &[]))
+        );
+        let ev = live
+            .on_chunk(2, quiet_pcm.as_bytes(), &spec, &[], -80.0, t1 + ms(80))
+            .expect("capture 2 should emit cleanly");
+        match ev {
+            IpcEvent::AudioLevels { level, .. } => {
+                assert!(!level.clipping, "clipping leaked across captures");
+                assert!(
+                    level.peak_dbfs < -20.0 && level.peak_hold_dbfs < -20.0,
+                    "old samples or peak hold leaked: {level:?}"
+                );
+            }
+            other => panic!("expected AudioLevels, got {other:?}"),
+        }
+
+        // Capture stop floors once and does not repeat.
+        assert_eq!(
+            live.on_capture(None, t1 + ms(100)),
+            Some(IpcEvent::idle_audio_levels(2, &[]))
+        );
+        assert!(live.on_capture(None, t1 + ms(200)).is_none());
     }
 }

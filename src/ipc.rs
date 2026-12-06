@@ -3,7 +3,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::audio::BitExactStatus;
+use crate::audio::{BitExactStatus, LEVEL_FLOOR_DBFS, Level, LevelMeter};
 use crate::config::{MultiStreamLayout, OutputFormat};
 use crate::index::RecordedEntry;
 use crate::mpris::{PlaybackStatus, PlayerSnapshot};
@@ -15,6 +15,7 @@ pub const IPC_CAPABILITIES: &[&str] = &[
     "silence_detection",
     "multi_stream",
     "split_recording",
+    "level_meter",
 ];
 
 fn default_recent_limit() -> usize {
@@ -114,6 +115,12 @@ pub enum IpcCommand {
         file_path: String,
         #[serde(default)]
         mixdown: bool,
+    },
+    /// Runtime-only opt-in for `audio_levels` events; not persisted.
+    SetLevelMeter {
+        enabled: bool,
+        #[serde(default)]
+        interval_ms: Option<u64>,
     },
     Shutdown,
 }
@@ -412,6 +419,80 @@ pub enum IpcEvent {
     Error {
         message: String,
     },
+    AudioLevels {
+        #[serde(flatten)]
+        level: Level,
+        channels: Vec<IpcChannelLevel>,
+        sources: Vec<IpcSourceLevel>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct IpcChannelLevel {
+    pub index: usize,
+    #[serde(flatten)]
+    pub level: Level,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct IpcSourceLevel {
+    pub name: String,
+    #[serde(flatten)]
+    pub level: Level,
+    pub silent: bool,
+}
+
+impl IpcEvent {
+    pub fn audio_levels(
+        meter: &LevelMeter,
+        sources: &[ChannelSource],
+        silence_threshold_db: f32,
+        now: std::time::Instant,
+    ) -> Self {
+        let n = meter.channel_count();
+        Self::AudioLevels {
+            level: meter.level(0..n, now),
+            channels: (0..n)
+                .map(|index| IpcChannelLevel {
+                    index,
+                    level: meter.level([index], now),
+                })
+                .collect(),
+            sources: sources
+                .iter()
+                .map(|src| {
+                    let level = meter.level(src.channel_indices.iter().map(|&i| i as usize), now);
+                    IpcSourceLevel {
+                        name: src.display_name.clone(),
+                        // Floor clamp: a -inf threshold must still report digital silence as silent.
+                        silent: level.peak_dbfs <= silence_threshold_db.max(LEVEL_FLOOR_DBFS),
+                        level,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Final frame after capture stops so meters drop to the floor.
+    pub fn idle_audio_levels(channels: usize, source_names: &[String]) -> Self {
+        Self::AudioLevels {
+            level: Level::IDLE,
+            channels: (0..channels)
+                .map(|index| IpcChannelLevel {
+                    index,
+                    level: Level::IDLE,
+                })
+                .collect(),
+            sources: source_names
+                .iter()
+                .map(|name| IpcSourceLevel {
+                    name: name.clone(),
+                    level: Level::IDLE,
+                    silent: true,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -940,7 +1021,8 @@ mod tests {
                 "bit_exact",
                 "silence_detection",
                 "multi_stream",
-                "split_recording"
+                "split_recording",
+                "level_meter"
             ])
         );
         assert_eq!(
@@ -1037,6 +1119,88 @@ mod tests {
         assert_eq!(
             multi["sources"],
             serde_json::json!(["System Output", "USB Microphone"])
+        );
+    }
+
+    #[test]
+    fn parses_set_level_meter_and_serializes_audio_levels() {
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_level_meter","enabled":true}"#).unwrap();
+        assert_eq!(
+            cmd,
+            IpcCommand::SetLevelMeter {
+                enabled: true,
+                interval_ms: None
+            }
+        );
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_level_meter","enabled":false,"interval_ms":100}"#)
+                .unwrap();
+        assert_eq!(
+            cmd,
+            IpcCommand::SetLevelMeter {
+                enabled: false,
+                interval_ms: Some(100)
+            }
+        );
+
+        // 3 channels: stereo output (audible) + mono mic (silent).
+        let spec = crate::audio::PcmSpec::new(48_000, 3, crate::audio::SampleFormat::S16);
+        let pcm = crate::audio::PcmBuffer::from_i16_samples(48_000, 3, &[16_384, -16_384, 0]);
+        let mut meter = LevelMeter::default();
+        meter.analyze_chunk(pcm.as_bytes(), &spec);
+        let source = |name: &str, channel_indices: Vec<u16>| ChannelSource {
+            target: name.to_string(),
+            node_id: 1,
+            serial: 1,
+            display_name: name.to_string(),
+            media_class: "Audio/Sink".to_string(),
+            channel_indices,
+            channel_names: Vec::new(),
+        };
+        let sources = [source("Output", vec![0, 1]), source("Mic", vec![2])];
+        let ev = IpcEvent::audio_levels(&meter, &sources, -60.0, std::time::Instant::now());
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["type"], "audio_levels");
+        assert_eq!(json["clipping"], false);
+        assert_eq!(json["channels"].as_array().unwrap().len(), 3);
+        assert_eq!(json["channels"][2]["index"], 2);
+        assert_eq!(json["channels"][2]["peak_dbfs"], -120.0);
+        assert_eq!(json["channels"][2]["peak_hold_dbfs"], -120.0);
+        assert_eq!(json["peak_hold_dbfs"], json["peak_dbfs"]);
+        assert_eq!(
+            json["sources"][0]["peak_hold_dbfs"],
+            json["sources"][0]["peak_dbfs"]
+        );
+        assert_eq!(json["sources"][0]["name"], "Output");
+        assert_eq!(json["sources"][0]["silent"], false);
+        assert!(json["sources"][0]["peak_dbfs"].as_f64().unwrap() > -7.0);
+        assert_eq!(json["sources"][1]["silent"], true);
+
+        // Next window is silent: peaks fall to the floor, peak hold keeps the -6 dBFS output peak.
+        let now = std::time::Instant::now();
+        meter.next_window(now);
+        let silence = crate::audio::PcmBuffer::from_i16_samples(48_000, 3, &[0, 0, 0]);
+        meter.analyze_chunk(silence.as_bytes(), &spec);
+        let json =
+            serde_json::to_value(IpcEvent::audio_levels(&meter, &sources, -60.0, now)).unwrap();
+        assert_eq!(json["peak_dbfs"], -120.0);
+        assert!(json["peak_hold_dbfs"].as_f64().unwrap() > -7.0);
+        assert!(json["channels"][0]["peak_hold_dbfs"].as_f64().unwrap() > -7.0);
+        assert_eq!(json["sources"][0]["peak_dbfs"], -120.0);
+        assert!(json["sources"][0]["peak_hold_dbfs"].as_f64().unwrap() > -7.0);
+        assert_eq!(json["sources"][1]["peak_hold_dbfs"], -120.0);
+
+        let idle =
+            serde_json::to_value(IpcEvent::idle_audio_levels(2, &["Mic".to_string()])).unwrap();
+        assert_eq!(idle["peak_dbfs"], -120.0);
+        assert_eq!(idle["peak_hold_dbfs"], -120.0);
+        assert_eq!(idle["channels"][1]["rms_dbfs"], -120.0);
+        assert_eq!(idle["channels"][1]["peak_hold_dbfs"], -120.0);
+        assert_eq!(
+            idle["sources"],
+            serde_json::json!([{"name":"Mic","peak_dbfs":-120.0,"peak_hold_dbfs":-120.0,
+                "rms_dbfs":-120.0,"clipping":false,"silent":true}])
         );
     }
 }
