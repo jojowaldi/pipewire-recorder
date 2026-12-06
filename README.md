@@ -273,8 +273,9 @@ Entries in `track_saved` and `recent_tracks` look like `{"track_id":"...","title
 - `{"type":"index_verified","removed":2,"remaining":40}` — Result of `verify_index`.
 - `{"type":"recording_split","source_path":"/home/me/Music/Recordings/Manual Recordings/session.flac","outputs":["/home/me/Music/Recordings/Manual Recordings/session - System Output.flac","/home/me/Music/Recordings/Manual Recordings/session - USB Microphone.flac"]}` — Result of `split_recording`. `source_path` is the canonicalized input path (symlinks resolved, so it can differ from the `file_path` that was sent); `outputs` lists the written files in source order (one `"<name> - Mixdown.<ext>"` entry with `mixdown`).
 - `{"type":"error","message":"..."}` — Runtime error notification.
+- `{"type":"audio_levels","peak_dbfs":-12.4,"rms_dbfs":-18.7,"clipping":false,"channels":[{"index":0,"peak_dbfs":-12.4,"rms_dbfs":-18.7,"clipping":false}],"sources":[{"name":"USB Microphone","peak_dbfs":-9.1,"rms_dbfs":-15.2,"clipping":false,"silent":false}]}` — Live level meter, only after `set_level_meter` opted in and only while capturing. Levels are dBFS over the last interval, clamped to `-120..0`; `clipping` is set at `>= -0.1 dBFS` and held for 1.5 s; `sources` is filled for multi-stream captures only (`silent` uses `completeness.silence_detection.threshold_db`). One frame with all levels at `-120` is sent when capture stops or delivers no audio for two intervals (checked once per second). Advertised as `"level_meter"` in `snapshot.capabilities`.
 
-`snapshot.capabilities` lists optional features this daemon supports: `"bit_exact"`, `"silence_detection"`, `"multi_stream"`, `"split_recording"`. Clients should only offer `split_recording` when `"split_recording"` is present.
+`snapshot.capabilities` lists optional features this daemon supports: `"bit_exact"`, `"silence_detection"`, `"multi_stream"`, `"split_recording"`, `"level_meter"`. Clients should only offer `split_recording` when `"split_recording"` is present.
 
 ### Commands (`stdin`, client → daemon)
 
@@ -292,6 +293,7 @@ Entries in `track_saved` and `recent_tracks` look like `{"track_id":"...","title
 - `{"cmd":"list_streams"}` — Request active MPRIS players and PipeWire output streams.
 - `{"cmd":"verify_index"}` — Prune missing files from `recorded_index.json`.
 - `{"cmd":"split_recording","file_path":"/home/me/Music/Recordings/Manual Recordings/session.flac","mixdown":false}` — Same as `pipewire-recorder split <file_path>` (or `split --mixdown` with `"mixdown":true`; `mixdown` is optional, default `false`): writes next to the input in the default format (FLAC; WAV for WAV input or sources over 8 channels), never overwrites (existing names get a ` (n)` suffix), never modifies the input. `file_path` must be an absolute path to an existing regular file inside the configured `output_dir` (checked after canonicalization, so `..` or symlinks leading outside are rejected). Runs in the background, one split at a time (further requests queue); answered with one `recording_split` event, or on any failure (invalid path, no `ffmpeg`/`ffprobe`, encoder error) with one `{"type":"error","message":"could not split \"<file_path>\": <reason>"}` (localized per `language`; `<file_path>` is the string that was sent).
+- `{"cmd":"set_level_meter","enabled":true,"interval_ms":80}` — Start/stop `audio_levels` events for this session (not persisted; off by default). `interval_ms` is optional (default `80`, clamped to `50..=1000`).
 - `{"cmd":"shutdown"}` — Gracefully stop capture, restore stream routing, stop loopback, and exit.
 
 ---

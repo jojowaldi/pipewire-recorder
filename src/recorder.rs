@@ -13,7 +13,7 @@ use zbus::message::Type;
 use zbus::{Connection, MatchRule, MessageStream};
 
 use crate::audio::{
-    BitExactStatus, DEFAULT_FALLBACK_CHANNELS, PcmBuffer, PcmSpec, SilenceTracker,
+    BitExactStatus, DEFAULT_FALLBACK_CHANNELS, LevelMeter, PcmBuffer, PcmSpec, SilenceTracker,
     negotiate_multi_pcm_spec, negotiate_pcm_spec,
 };
 use crate::config::{
@@ -1062,6 +1062,13 @@ impl ActivePwCapture {
         }
     }
 
+    fn sources(&self) -> &[ChannelSource] {
+        match self {
+            Self::Single(_) => &[],
+            Self::Multi(pw) => &pw.sources,
+        }
+    }
+
     fn matches_single(&self, serial: u32, spec: &PcmSpec) -> bool {
         matches!(self, Self::Single(pw) if pw.target_serial == serial && same_single_capture_spec(&pw.spec, spec))
     }
@@ -1470,8 +1477,19 @@ async fn run_daemon_inner(
     tokio::pin!(shutdown);
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // `Some(interval)` while an IPC client has opted into `audio_levels` events.
+    let mut level_meter_interval: Option<Duration> = None;
+    let mut level_meter = LevelMeter::default();
+    let mut level_window_start = Instant::now();
 
     loop {
+        if active_pw.is_none() && level_meter.channel_count() > 0 {
+            if let Some(ref em) = emitter {
+                em.emit(IpcEvent::idle_audio_levels(level_meter.channel_count()));
+            }
+            level_meter = LevelMeter::default();
+        }
+
         tokio::select! {
             _ = &mut shutdown => {
                 info!("Received shutdown signal; stopping recorder");
@@ -2121,6 +2139,16 @@ async fn run_daemon_inner(
                             "Updated manual recording targets/layout via IPC"
                         );
                     }
+                    IpcCommand::SetLevelMeter {
+                        enabled,
+                        interval_ms,
+                    } => {
+                        level_meter_interval = enabled.then(|| {
+                            Duration::from_millis(interval_ms.unwrap_or(80).clamp(50, 1000))
+                        });
+                        level_meter = LevelMeter::default();
+                        level_window_start = Instant::now();
+                    }
                 }
 
                 emit_snapshot_if_changed(
@@ -2154,6 +2182,22 @@ async fn run_daemon_inner(
                 });
                 match pw_event {
                     PwStreamEvent::Bytes(bytes) => {
+                        if let (Some(interval), Some(em), Some((pw, _))) =
+                            (level_meter_interval, emitter.as_ref(), active_pw.as_ref())
+                        {
+                            level_meter.analyze_chunk(&bytes, pw.spec());
+                            let now = Instant::now();
+                            if now.duration_since(level_window_start) >= interval {
+                                em.emit(IpcEvent::audio_levels(
+                                    &level_meter,
+                                    pw.sources(),
+                                    config.completeness.silence_detection.effective_threshold_db(),
+                                    now,
+                                ));
+                                level_meter.next_window(now);
+                                level_window_start = now;
+                            }
+                        }
                         let mut hit_manual_limit = false;
                         let mut invalidated_by_silence = false;
                         if let Some(ref mut session) = active_session
@@ -2482,6 +2526,16 @@ async fn run_daemon_inner(
             }
 
             _ = tick.tick() => {
+                // Capture alive but no PCM (node idle/paused): drop meters to the floor once.
+                if let Some(interval) = level_meter_interval
+                    && level_meter.channel_count() > 0
+                    && level_window_start.elapsed() >= interval * 2
+                {
+                    if let Some(ref em) = emitter {
+                        em.emit(IpcEvent::idle_audio_levels(level_meter.channel_count()));
+                    }
+                    level_meter = LevelMeter::default();
+                }
                 if active_bus.is_none() {
                     if let Ok(Some(bus)) = find_active_player_bus(&conn, &config.stream.mpris_player).await {
                         info!(bus_name = %bus, "Discovered target MPRIS player");

@@ -842,6 +842,112 @@ impl SilenceTracker {
     }
 }
 
+pub const LEVEL_FLOOR_DBFS: f32 = -120.0;
+/// -0.1 dBFS; also covers full-scale integer hits (32767/32768 is above it).
+const CLIP_LINEAR: f64 = 0.988_552_7;
+const CLIP_HOLD: std::time::Duration = std::time::Duration::from_millis(1500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Level {
+    pub peak_dbfs: f32,
+    pub rms_dbfs: f32,
+    pub clipping: bool,
+}
+
+impl Level {
+    pub const IDLE: Self = Self {
+        peak_dbfs: LEVEL_FLOOR_DBFS,
+        rms_dbfs: LEVEL_FLOOR_DBFS,
+        clipping: false,
+    };
+}
+
+fn linear_to_dbfs(v: f64) -> f32 {
+    if v > 0.0 {
+        ((20.0 * v.log10()) as f32).clamp(LEVEL_FLOOR_DBFS, 0.0)
+    } else {
+        LEVEL_FLOOR_DBFS
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ChannelLevelAccum {
+    peak: f64,
+    sum_sq: f64,
+    clip_until: Option<std::time::Instant>,
+}
+
+/// Per-channel peak/RMS accumulator for one metering window; only allocates when the channel count changes.
+#[derive(Debug, Clone, Default)]
+pub struct LevelMeter {
+    channels: Vec<ChannelLevelAccum>,
+    frames: u64,
+}
+
+impl LevelMeter {
+    pub fn channel_count(&self) -> usize {
+        self.channels.len()
+    }
+
+    pub fn analyze_chunk(&mut self, bytes: &[u8], spec: &PcmSpec) {
+        let frame_bytes = spec.bytes_per_frame();
+        if frame_bytes == 0 {
+            return;
+        }
+        if self.channels.len() != spec.channels as usize {
+            *self = Self {
+                channels: vec![ChannelLevelAccum::default(); spec.channels as usize],
+                frames: 0,
+            };
+        }
+        for frame in bytes.chunks_exact(frame_bytes) {
+            for (ch, acc) in self.channels.iter_mut().enumerate() {
+                let s = read_sample_norm(frame, ch, spec.format).abs();
+                acc.peak = acc.peak.max(s);
+                acc.sum_sq += s * s;
+            }
+            self.frames += 1;
+        }
+    }
+
+    /// Combined level of `channels` over the current window; out-of-range indices are ignored.
+    pub fn level(
+        &self,
+        channels: impl IntoIterator<Item = usize>,
+        now: std::time::Instant,
+    ) -> Level {
+        let (mut peak, mut sum_sq, mut n, mut clipping) = (0.0_f64, 0.0_f64, 0_u64, false);
+        for acc in channels.into_iter().filter_map(|ch| self.channels.get(ch)) {
+            peak = peak.max(acc.peak);
+            sum_sq += acc.sum_sq;
+            n += 1;
+            clipping |= acc.peak >= CLIP_LINEAR || acc.clip_until.is_some_and(|t| t > now);
+        }
+        let samples = n * self.frames;
+        Level {
+            peak_dbfs: linear_to_dbfs(peak),
+            rms_dbfs: if samples == 0 {
+                LEVEL_FLOOR_DBFS
+            } else {
+                linear_to_dbfs((sum_sq / samples as f64).sqrt())
+            },
+            clipping,
+        }
+    }
+
+    /// Start a new window, latching clipping seen in the finished one for `CLIP_HOLD`.
+    pub fn next_window(&mut self, now: std::time::Instant) {
+        for acc in &mut self.channels {
+            if acc.peak >= CLIP_LINEAR {
+                acc.clip_until = Some(now + CLIP_HOLD);
+            }
+            acc.peak = 0.0;
+            acc.sum_sq = 0.0;
+        }
+        self.frames = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1450,5 +1556,66 @@ mod tests {
                 "threshold {invalid_db:?} should sanitize to default and preserve audible frames"
             );
         }
+    }
+
+    #[test]
+    fn level_meter_computes_peak_rms_and_clipping_across_formats() {
+        let now = std::time::Instant::now();
+        let close = |a: f32, b: f32| (a - b).abs() < 0.05;
+
+        // S16 stereo: ch0 square wave at -6 dBFS (peak == rms), ch1 digital silence.
+        let half = 16_384i16;
+        let samples: Vec<i16> = (0..200)
+            .flat_map(|i| [if i % 2 == 0 { half } else { -half }, 0])
+            .collect();
+        let s16 = PcmBuffer::from_i16_samples(48_000, 2, &samples);
+        let mut meter = LevelMeter::default();
+        meter.analyze_chunk(s16.as_bytes(), &s16.spec);
+        let ch0 = meter.level([0], now);
+        assert!(
+            close(ch0.peak_dbfs, -6.02) && close(ch0.rms_dbfs, -6.02),
+            "{ch0:?}"
+        );
+        assert!(!ch0.clipping);
+        assert_eq!(meter.level([1], now), Level::IDLE);
+        // Combined RMS halves the power (-3 dB) when one of two channels is silent.
+        assert!(close(meter.level(0..2, now).rms_dbfs, -9.03));
+
+        // Full-scale S16 negative hit clips and the latch outlives the window.
+        let clip = PcmBuffer::from_i16_samples(48_000, 2, &[i16::MIN, 0]);
+        meter.analyze_chunk(clip.as_bytes(), &clip.spec);
+        assert!(meter.level([0], now).clipping);
+        meter.next_window(now);
+        assert!(meter.level([0], now).clipping);
+        assert_eq!(meter.level([0], now).peak_dbfs, LEVEL_FLOOR_DBFS);
+        assert!(
+            !meter
+                .level([0], now + std::time::Duration::from_secs(2))
+                .clipping
+        );
+
+        // F32 sine at 0 dBFS: peak 0, rms -3.01; channel-count change resets the meter.
+        let sine: Vec<u8> = (0..480)
+            .flat_map(|i| ((i as f32 / 48.0 * std::f32::consts::TAU).sin()).to_le_bytes())
+            .collect();
+        let f32_spec = PcmSpec::new(48_000, 1, SampleFormat::F32);
+        meter.analyze_chunk(&sine, &f32_spec);
+        assert_eq!(meter.channel_count(), 1);
+        let l = meter.level([0], now);
+        assert!(
+            close(l.peak_dbfs, 0.0) && close(l.rms_dbfs, -3.01) && l.clipping,
+            "{l:?}"
+        );
+
+        // S24 / S32 at -20 dBFS (0.1 full scale), no clipping.
+        let s24: Vec<u8> = encode_s24_le(838_861).to_vec();
+        let mut m24 = LevelMeter::default();
+        m24.analyze_chunk(&s24, &PcmSpec::new(48_000, 1, SampleFormat::S24));
+        let l = m24.level([0], now);
+        assert!(close(l.peak_dbfs, -20.0) && !l.clipping, "{l:?}");
+        let s32 = (-214_748_365i32).to_le_bytes();
+        let mut m32 = LevelMeter::default();
+        m32.analyze_chunk(&s32, &PcmSpec::new(48_000, 1, SampleFormat::S32));
+        assert!(close(m32.level([0], now).rms_dbfs, -20.0));
     }
 }
