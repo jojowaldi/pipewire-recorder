@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,7 @@ use crate::pipewire::{
     ChannelSource, NodeState, PipeWireClockInfo, PipeWireNode, PipeWirePort, PipeWireSink,
     PipeWireSnapshot, PwLoopbackProcess, PwMultiRecorderProcess, PwRecorderProcess, PwStreamEvent,
     build_channel_sources, clear_stream_route, enforce_node_unity_volume,
-    evaluate_bit_exact_status, find_matching_node, find_sink_by_name, list_audio_output_streams,
+    evaluate_bit_exact_status, find_matching_node, list_audio_output_streams,
     loopback_channel_positions, query_pipewire_snapshot, resolve_source_ports,
     route_stream_to_sink, set_clock_force_rate, wait_for_virtual_sink,
 };
@@ -52,11 +53,30 @@ use crate::tagger::{
 /// A take with at most this much audio has just started: position resets and stops here are not user actions.
 const JUST_STARTED_MS: u64 = 1500;
 
+/// A position jump is a user seek unless it lands back at the start right after the
+/// track began or ended (players emit a benign Seeked(0) there). While paused the expected
+/// position drifts, so no jump counts; resume compares against the last known position instead.
+fn is_seek(
+    jump_us: i64,
+    threshold_us: i64,
+    pos_us: i64,
+    at_track_edge: bool,
+    paused: bool,
+) -> bool {
+    !paused && jump_us.abs() > threshold_us && !(pos_us <= 1_500_000 && at_track_edge)
+}
+
 /// Minimum continuous silence (ms) before reporting `stream_silent: true` in IPC track state.
 pub const STREAM_SILENT_WARNING_MS: u64 = 2_000;
 
 // shortcut: manual takes buffer PCM in RAM (~512 MiB cap); stream to a temp file if multi-hour manual sessions are needed
 const MAX_MANUAL_PCM_BYTES: usize = 512 * 1024 * 1024;
+
+/// Auto takes with no track length buffer at most this long (~230 MB at 48 kHz f32 stereo).
+const NO_LENGTH_BUFFER_LIMIT_MS: u64 = 10 * 60 * 1000;
+
+/// Set once the daemon begins shutting down; pending saves skip network enrichment to finish in time.
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 static IN_FLIGHT_PATHS: LazyLock<StdMutex<HashSet<PathBuf>>> =
     LazyLock::new(|| StdMutex::new(HashSet::new()));
@@ -427,6 +447,35 @@ impl RecordingSession {
         self.captured_ms() <= JUST_STARTED_MS
     }
 
+    /// Caps auto takes: repeat-one keeps the same session, so past the track length plus slack
+    /// the take is either complete (keep it, drop further audio) or never will be (invalidate).
+    pub fn exceeds_buffer_limit(&mut self, config: &Config) -> bool {
+        let c = &config.completeness;
+        // without a plausible length yet (0 or Chromium's i64::MAX livestream sentinel),
+        // wait long enough for late mpris:length while keeping livestreams bounded
+        let limit_ms = if self.meta.length_us == 0 || self.meta.length_us >= i64::MAX as u64 {
+            NO_LENGTH_BUFFER_LIMIT_MS
+        } else {
+            self.meta
+                .duration_ms()
+                .saturating_add(c.duration_tolerance_ms)
+                .saturating_add(c.track_end_grace_ms)
+                .saturating_add(30_000)
+        };
+        if self.manual
+            || (self.captured_ms() <= limit_ms && self.pcm.len_bytes() < MAX_MANUAL_PCM_BYTES)
+        {
+            return false;
+        }
+        if let Err(reason) = validate_completeness(self, config) {
+            self.invalidate(reason);
+        } else {
+            // Stream is still delivering audio; keep silence timeout from wiping the complete take.
+            self.last_pcm_at = Some(Instant::now());
+        }
+        true
+    }
+
     /// Drops what was captured so far; a stopped player that plays again starts the track from 0.
     pub fn restart_take(&mut self) {
         let now = Instant::now();
@@ -481,7 +530,10 @@ pub fn validate_completeness(
 
     let min_ratio_ms = ((expected_ms as f64) * config.completeness.min_completion_ratio) as u64;
     let min_tol_ms = expected_ms.saturating_sub(config.completeness.duration_tolerance_ms);
-    let required_ms = min_ratio_ms.min(min_tol_ms);
+    // a start up to max_start_offset_ms late is allowed, so don't also count it as a missing end
+    let required_ms = min_ratio_ms
+        .max(min_tol_ms)
+        .saturating_sub(session.started_at_offset_ms);
 
     if captured_ms < required_ms {
         return Err(InvalidationReason::TooShort {
@@ -707,6 +759,101 @@ struct ForcedClockRate {
     previous: u32,
 }
 
+/// Survives a crash so the next start can undo a clock.force-rate a dead run left behind.
+/// One file per pid: the daemon and a manual `record` CLI may force the rate at the same time.
+fn forced_clock_state_dir() -> Option<PathBuf> {
+    dirs::state_dir().map(|d| d.join("pipewire-recorder"))
+}
+
+fn forced_clock_state_file(dir: &Path, pid: u32) -> PathBuf {
+    dir.join(format!("forced_clock_rate.{pid}.json"))
+}
+
+fn save_forced_clock_state(path: &Path, previous: u32) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(
+        path,
+        serde_json::json!({ "previous": previous }).to_string(),
+    )
+}
+
+fn load_forced_clock_state(path: &Path) -> Option<u32> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    v.get("previous")?
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+fn clear_forced_clock_state() {
+    if let Some(dir) = forced_clock_state_dir() {
+        let _ = std::fs::remove_file(forced_clock_state_file(&dir, std::process::id()));
+    }
+}
+
+/// Inspect all `forced_clock_rate.<pid>.json` files in `dir`.
+/// Returns `(oldest_dead_rate, dead_files)` only when no live process currently holds
+/// an override, so recovery never overwrites an active recorder's clock rate.
+fn plan_forced_clock_recovery(
+    dir: &Path,
+    is_alive: impl Fn(u32) -> bool,
+) -> Option<(Option<u32>, Vec<PathBuf>)> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut dead: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for path in entries.flatten().map(|e| e.path()) {
+        let Some(pid) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("forced_clock_rate.")?.strip_suffix(".json"))
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if is_alive(pid) {
+            return None;
+        }
+        let mtime = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        dead.push((mtime, path));
+    }
+    if dead.is_empty() {
+        return None;
+    }
+    dead.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let rate = dead.iter().find_map(|(_, p)| load_forced_clock_state(p));
+    let paths = dead.into_iter().map(|(_, p)| p).collect();
+    Some((rate, paths))
+}
+
+async fn restore_clock_rate_left_by_crash() {
+    let Some(dir) = forced_clock_state_dir() else {
+        return;
+    };
+    let own_pid = std::process::id();
+    let own_comm = crate::pipewire::proc_comm(own_pid);
+    let alive = |pid: u32| {
+        pid != own_pid && own_comm.is_some() && crate::pipewire::proc_comm(pid) == own_comm
+    };
+    let Some((rate, dead_paths)) = plan_forced_clock_recovery(&dir, alive) else {
+        return;
+    };
+    if let Some(previous) = rate {
+        if let Err(err) = set_clock_force_rate(previous).await {
+            warn!(error = %err, "Failed restoring PipeWire clock.force-rate left by previous run");
+            return;
+        }
+        info!(
+            restored_rate = previous,
+            "Restored PipeWire clock.force-rate left by previous run"
+        );
+    }
+    for path in dead_paths {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 async fn maybe_match_clock_rate(
     config: &Config,
     node: &PipeWireNode,
@@ -733,6 +880,14 @@ async fn maybe_match_clock_rate(
                 previous_rate = previous,
                 "Temporarily set PipeWire clock.force-rate to match source stream rate"
             );
+            if let Some(dir) = forced_clock_state_dir()
+                && let Err(err) = save_forced_clock_state(
+                    &forced_clock_state_file(&dir, std::process::id()),
+                    previous,
+                )
+            {
+                warn!(error = %err, "Failed persisting previous clock.force-rate");
+            }
             *forced_clock_rate = Some(ForcedClockRate {
                 applied: target_rate,
                 previous,
@@ -785,7 +940,11 @@ async fn maybe_restore_clock_rate(
     clock: &mut PipeWireClockInfo,
     forced_clock_rate: &mut Option<ForcedClockRate>,
 ) {
+    let was_forced = forced_clock_rate.is_some();
     restore_clock_rate_with(clock, forced_clock_rate, set_clock_force_rate).await;
+    if was_forced && forced_clock_rate.is_none() {
+        clear_forced_clock_state();
+    }
 }
 
 fn desired_loopback_params(
@@ -1023,7 +1182,7 @@ fn persist_setting(
 
 fn reload_index_if_present(index: &mut RecordedIndex, path: &Path) {
     if path.exists() {
-        match RecordedIndex::load(path) {
+        match RecordedIndex::load_strict(path) {
             Ok(disk_index) => *index = disk_index,
             Err(err) => warn!(
                 path = %path.display(),
@@ -1160,6 +1319,11 @@ async fn run_daemon_inner(
     let art_cache = Arc::new(Mutex::new(CoverArtCache::default()));
     let enrichment_client = Arc::new(EnrichmentClient::new());
 
+    let sweep_dir = config.resolved_output_dir();
+    tokio::spawn(async move {
+        crate::tagger::sweep_stale_temp_files(&sweep_dir, Duration::from_secs(3600)).await;
+    });
+
     info!(
         config = %config_path.display(),
         output_dir = %config.resolved_output_dir().display(),
@@ -1209,6 +1373,7 @@ async fn run_daemon_inner(
     let mut last_emitted: Option<IpcEvent> = None;
     let mut save_tasks: JoinSet<()> = JoinSet::new();
 
+    restore_clock_rate_left_by_crash().await;
     if let Ok(pw_snap) = query_pipewire_snapshot().await {
         current_clock = pw_snap.clock;
         if !config.stream.pipewire_target.trim().is_empty() {
@@ -1299,26 +1464,7 @@ async fn run_daemon_inner(
     )
     .await;
 
-    let shutdown = async {
-        let ctrl_c = tokio::signal::ctrl_c();
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            // SIGHUP too: pw-loopback has its own process group, so a closed terminal would orphan it
-            if let (Ok(mut term), Ok(mut hup)) = (
-                signal(SignalKind::terminate()),
-                signal(SignalKind::hangup()),
-            ) {
-                tokio::select! {
-                    _ = ctrl_c => {}
-                    _ = term.recv() => {}
-                    _ = hup.recv() => {}
-                }
-                return;
-            }
-        }
-        let _ = ctrl_c.await;
-    };
+    let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -1327,33 +1473,6 @@ async fn run_daemon_inner(
         tokio::select! {
             _ = &mut shutdown => {
                 info!("Received shutdown signal; stopping recorder");
-                pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
-                if let Some((pw, _)) = active_pw.take() {
-                    pw.stop().await;
-                }
-                if let Some(session) = active_session.take() {
-                    finalize_active_session(
-                        session,
-                        &config,
-                        &index,
-                        &index_path,
-                        &art_cache,
-                        &enrichment_client,
-                        &mut save_tasks,
-                        emitter.clone(),
-                    )
-                    .await;
-                }
-                if let Some((node_id, _)) = routed_stream.take()
-                    && let Err(err) = clear_stream_route(node_id).await
-                {
-                    debug!(node_id, error = %err, "Failed clearing target.object route on shutdown");
-                }
-                if let Some(lb) = active_loopback.take() {
-                    lb.stop().await;
-                }
-                maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
-                drain_save_tasks(&mut save_tasks, Duration::from_secs(30)).await;
                 break;
             }
 
@@ -1366,33 +1485,6 @@ async fn run_daemon_inner(
                 match ipc_cmd {
                     IpcCommand::Shutdown => {
                         info!("Received IPC shutdown command; stopping recorder");
-                        pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
-                        if let Some((pw, _)) = active_pw.take() {
-                            pw.stop().await;
-                        }
-                        if let Some(session) = active_session.take() {
-                            finalize_active_session(
-                                session,
-                                &config,
-                                &index,
-                                &index_path,
-                                &art_cache,
-                                &enrichment_client,
-                                &mut save_tasks,
-                                emitter.clone(),
-                            )
-                            .await;
-                        }
-                        if let Some((node_id, _)) = routed_stream.take()
-                            && let Err(err) = clear_stream_route(node_id).await
-                        {
-                            debug!(node_id, error = %err, "Failed clearing target.object route on IPC shutdown");
-                        }
-                        if let Some(lb) = active_loopback.take() {
-                            lb.stop().await;
-                        }
-                        maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
-                        drain_save_tasks(&mut save_tasks, Duration::from_secs(30)).await;
                         break;
                     }
                     IpcCommand::SetEnabled { enabled } => {
@@ -1609,7 +1701,7 @@ async fn run_daemon_inner(
                             if let Some(ref em) = emitter {
                                 em.emit_error(t!(
                                     "error.format_unavailable",
-                                    format = format.as_str(),
+                                    format = format.extension(),
                                     err = format!("{err:#}")
                                 ));
                             }
@@ -2025,7 +2117,9 @@ async fn run_daemon_inner(
                         if let Some(ref mut session) = active_session
                             && (session.manual || (recording_enabled && paused_since.is_none()))
                         {
-                            session.push_bytes(&bytes);
+                            if !session.exceeds_buffer_limit(&config) {
+                                session.push_bytes(&bytes);
+                            }
                             if session.manual {
                                 hit_manual_limit = session.is_at_manual_limit();
                             } else {
@@ -2187,10 +2281,14 @@ async fn run_daemon_inner(
                                 let jump_us = pos_us - expected_us;
                                 let captured_ms = session.captured_ms();
 
-                                // Ignore benign Seeked(0) emitted right at track start
-                                if jump_us.abs() > 1_500_000
-                                    && !(pos_us <= 1_500_000 && captured_ms <= JUST_STARTED_MS)
-                                    && !session.is_track_end(config.completeness.track_end_grace_ms)
+                                if is_seek(
+                                    jump_us,
+                                    1_500_000,
+                                    pos_us,
+                                    captured_ms <= JUST_STARTED_MS
+                                        || session.is_track_end(config.completeness.track_end_grace_ms),
+                                    paused_since.is_some(),
+                                )
                                 {
                                     warn!(
                                         title = %session.meta.title,
@@ -2200,7 +2298,8 @@ async fn run_daemon_inner(
                                     session.invalidate(InvalidationReason::SeekDetected {
                                         jump_ms: jump_us / 1000,
                                     });
-                                } else {
+                                } else if paused_since.is_none() {
+                                    // keep the pre-pause baseline so resume can still detect a seek made while paused
                                     session.last_known_position_us = pos_us;
                                     session.last_position_at = Instant::now();
                                 }
@@ -2405,9 +2504,14 @@ async fn run_daemon_inner(
                         {
                             let elapsed_us = session.last_position_at.elapsed().as_micros() as i64;
                             let expected_us = session.last_known_position_us + elapsed_us;
-                            if (snap.position_us - expected_us).abs() > 2_500_000
-                                && !(snap.position_us <= 1_500_000 && session.just_started())
-                                && !session.is_track_end(config.completeness.track_end_grace_ms)
+                            if is_seek(
+                                snap.position_us - expected_us,
+                                2_500_000,
+                                snap.position_us,
+                                session.just_started()
+                                    || session.is_track_end(config.completeness.track_end_grace_ms),
+                                paused_since.is_some(),
+                            )
                             {
                                 warn!(
                                     title = %session.meta.title,
@@ -2416,7 +2520,7 @@ async fn run_daemon_inner(
                                 session.invalidate(InvalidationReason::SeekDetected {
                                     jump_ms: (snap.position_us - expected_us) / 1000,
                                 });
-                            } else {
+                            } else if paused_since.is_none() {
                                 session.last_known_position_us = snap.position_us;
                                 session.last_position_at = Instant::now();
                             }
@@ -2804,7 +2908,57 @@ async fn run_daemon_inner(
         }
     }
 
+    SHUTTING_DOWN.store(true, Ordering::Relaxed);
+    pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
+    if let Some((pw, _)) = active_pw.take() {
+        pw.stop().await;
+    }
+    if let Some(session) = active_session.take() {
+        finalize_active_session(
+            session,
+            &config,
+            &index,
+            &index_path,
+            &art_cache,
+            &enrichment_client,
+            &mut save_tasks,
+            emitter.clone(),
+        )
+        .await;
+    }
+    if let Some((node_id, _)) = routed_stream.take()
+        && let Err(err) = clear_stream_route(node_id).await
+    {
+        debug!(node_id, error = %err, "Failed clearing target.object route on shutdown");
+    }
+    if let Some(lb) = active_loopback.take() {
+        lb.stop().await;
+    }
+    maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
+    drain_save_tasks(&mut save_tasks, Duration::from_secs(30)).await;
+
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        // SIGHUP too: pw-loopback has its own process group, so a closed terminal would orphan it
+        if let (Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) {
+            tokio::select! {
+                _ = ctrl_c => {}
+                _ = term.recv() => {}
+                _ = hup.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = ctrl_c.await;
 }
 
 /// Playback leaves the capture sink right after this. The stream is held at 100% for recording,
@@ -2862,7 +3016,13 @@ async fn ensure_virtual_sink_running(
 
     if !needs_spawn {
         if active_virtual_sink.is_none()
-            && let Ok(Some(sink)) = find_sink_by_name(&config.stream.virtual_sink.sink_name).await
+            && let Some(lb) = active_loopback.as_ref()
+            && let Some(sink) = wait_for_virtual_sink(
+                &config.stream.virtual_sink.sink_name,
+                lb.pid(),
+                Duration::ZERO,
+            )
+            .await
         {
             *active_virtual_sink = Some(sink);
         }
@@ -2896,6 +3056,7 @@ async fn ensure_virtual_sink_running(
         Ok(lb) => {
             let sink = wait_for_virtual_sink(
                 &config.stream.virtual_sink.sink_name,
+                lb.pid(),
                 Duration::from_secs(2),
             )
             .await;
@@ -3405,8 +3566,16 @@ fn classify_paused_or_stopped_session(
     }
 }
 
+fn reap_finished_save_tasks(save_tasks: &mut JoinSet<()>) {
+    while let Some(res) = save_tasks.try_join_next() {
+        if let Err(err) = res {
+            error!(error = %err, "Background track save task failed");
+        }
+    }
+}
+
 async fn drain_save_tasks(save_tasks: &mut JoinSet<()>, timeout: Duration) {
-    while save_tasks.try_join_next().is_some() {}
+    reap_finished_save_tasks(save_tasks);
     if save_tasks.is_empty() {
         return;
     }
@@ -3590,10 +3759,13 @@ fn spawn_save_session(
     let cache = Arc::clone(art_cache);
     let enricher = Arc::clone(enrichment_client);
 
-    while save_tasks.try_join_next().is_some() {}
+    reap_finished_save_tasks(save_tasks);
     save_tasks.spawn(async move {
         let _reservation = reservation;
-        let mut enrichment_result = if cfg.enrichment.enabled && session.has_mpris_metadata {
+        let mut enrichment_result = if cfg.enrichment.enabled
+            && session.has_mpris_metadata
+            && !SHUTTING_DOWN.load(Ordering::Relaxed)
+        {
             let query = TrackLookupQuery::from(&session.meta);
             Some(enricher.enrich_query(&query, &cfg.enrichment).await)
         } else {
@@ -3617,11 +3789,6 @@ fn spawn_save_session(
             && (cover_bytes.is_none() || cfg.enrichment.prefer_high_res_cover)
         {
             for enriched_cover_url in &en.cover_urls {
-                if !enriched_cover_url.starts_with("http://")
-                    && !enriched_cover_url.starts_with("https://")
-                {
-                    continue;
-                }
                 if let Ok(Some(enriched_bytes)) = fetch_cover_art(enriched_cover_url, &cache).await
                 {
                     let should_use = cover_bytes
@@ -3725,6 +3892,17 @@ fn spawn_save_session(
                         "Failed encoding/tagging audio"
                     }
                 );
+                if session.manual {
+                    write_manual_wav_fallback(
+                        pcm_slice,
+                        &session.pcm.spec,
+                        &session.meta,
+                        &session.sources,
+                        &cfg,
+                        &output_path,
+                    )
+                    .await;
+                }
                 if let Some(ref em) = emitter {
                     em.emit_error(t!(
                         "error.save_track",
@@ -3735,6 +3913,43 @@ fn spawn_save_session(
             }
         }
     });
+}
+
+/// A manual take cannot be replayed, so keep the raw audio when the configured encoder fails.
+async fn write_manual_wav_fallback(
+    pcm: &[u8],
+    spec: &PcmSpec,
+    meta: &TrackMetadata,
+    sources: &[ChannelSource],
+    cfg: &Config,
+    output_path: &Path,
+) -> Option<PathBuf> {
+    let mut wav_path = output_path.with_extension("wav");
+    if wav_path == output_path || wav_path.exists() {
+        wav_path = output_path.with_extension("fallback.wav");
+    }
+    match encode_and_tag_audio_with_plan(
+        pcm,
+        spec,
+        meta,
+        cfg,
+        &wav_path,
+        None,
+        None,
+        sources,
+        MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Wav),
+    )
+    .await
+    {
+        Ok(()) => {
+            warn!(path = %wav_path.display(), "Saved manual recording as WAV fallback");
+            Some(wav_path)
+        }
+        Err(err) => {
+            error!(path = %wav_path.display(), error = %err, "Failed writing WAV fallback");
+            None
+        }
+    }
 }
 
 fn resolve_effective_manual_targets(requested: &[String], config: &Config) -> Vec<String> {
@@ -3830,6 +4045,39 @@ fn resolve_multi_targets_in_snapshot(
     Ok(resolved)
 }
 
+fn normalize_custom_title(requested: Option<&str>) -> Option<String> {
+    requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+async fn enforce_manual_unity_volume(config: &Config, node: &PipeWireNode) {
+    if node.is_app_stream() && config.stream.enforce_unity_volume && !node.is_unity_volume() {
+        let _ = enforce_node_unity_volume(node).await;
+    }
+}
+
+/// Encoding plan for a single-target manual take, checked before anything is stopped or spawned.
+fn single_target_plan(
+    config: &Config,
+    target: &str,
+    node: &PipeWireNode,
+    ports: &[PipeWirePort],
+    clock: &PipeWireClockInfo,
+    layout: MultiStreamLayout,
+) -> (MultiStreamEncodingPlan, Option<String>) {
+    let spec = negotiate_pcm_spec(config, Some(node), Some(clock));
+    let sources = vec![build_single_channel_source(target, node, ports, &spec)];
+    resolve_multi_stream_plan(
+        config.audio.format,
+        layout,
+        spec.channels,
+        &sources,
+        has_ffmpeg_in_path(),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn start_manual_recording(
     conn: &Connection,
@@ -3868,11 +4116,7 @@ async fn start_manual_recording(
     }
 
     let effective_layout = requested_layout.unwrap_or(config.manual.layout);
-    let custom_title = requested_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let custom_title = normalize_custom_title(requested_title.as_deref());
 
     let pw_snap = match query_pipewire_snapshot().await {
         Ok(snap) => snap,
@@ -3961,12 +4205,7 @@ async fn start_manual_recording(
             );
 
             for (_, node, _) in &resolved {
-                if node.is_app_stream()
-                    && config.stream.enforce_unity_volume
-                    && !node.is_unity_volume()
-                {
-                    let _ = enforce_node_unity_volume(node).await;
-                }
+                enforce_manual_unity_volume(config, node).await;
             }
 
             match PwMultiRecorderProcess::spawn(&resolved, spec.clone()).await {
@@ -4034,19 +4273,13 @@ async fn start_manual_recording(
         return;
     };
 
-    let preflight_spec = negotiate_pcm_spec(config, Some(&node), Some(current_clock));
-    let preflight_sources = vec![build_single_channel_source(
+    let (preflight_plan, _) = single_target_plan(
+        config,
         target,
         &node,
         &pw_snap.ports,
-        &preflight_spec,
-    )];
-    let (preflight_plan, _) = resolve_multi_stream_plan(
-        config.audio.format,
+        current_clock,
         effective_layout,
-        preflight_spec.channels,
-        &preflight_sources,
-        has_ffmpeg_in_path(),
     );
     if let Err(err) = check_multi_stream_plan_requirements(preflight_plan) {
         warn!(error = %err, "Missing encoder dependency for manual recording");
@@ -4385,12 +4618,9 @@ pub async fn run_manual_record_cli(
     }
 
     let layout = requested_layout.unwrap_or(config.manual.layout);
-    let custom_title = requested_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let custom_title = normalize_custom_title(requested_title.as_deref());
 
+    restore_clock_rate_left_by_crash().await;
     let pw_snap = query_pipewire_snapshot().await?;
     let mut clock = pw_snap.clock.clone();
     let mut forced_clock_rate: Option<ForcedClockRate> = None;
@@ -4441,12 +4671,7 @@ pub async fn run_manual_record_cli(
             check_multi_stream_plan_requirements(plan)?;
 
             for (_, node, _) in &resolved {
-                if node.is_app_stream()
-                    && config.stream.enforce_unity_volume
-                    && !node.is_unity_volume()
-                {
-                    let _ = enforce_node_unity_volume(node).await;
-                }
+                enforce_manual_unity_volume(&config, node).await;
             }
 
             let (multi_pw, rx) = PwMultiRecorderProcess::spawn(&resolved, spec.clone()).await?;
@@ -4461,20 +4686,8 @@ pub async fn run_manual_record_cli(
             )
         }
         ResolvedCliTarget::Single(target, node) => {
-            let preflight_spec = negotiate_pcm_spec(&config, Some(&node), Some(&clock));
-            let preflight_sources = vec![build_single_channel_source(
-                &target,
-                &node,
-                &pw_snap.ports,
-                &preflight_spec,
-            )];
-            let (plan, notice) = resolve_multi_stream_plan(
-                config.audio.format,
-                layout,
-                preflight_spec.channels,
-                &preflight_sources,
-                has_ffmpeg_in_path(),
-            );
+            let (plan, notice) =
+                single_target_plan(&config, &target, &node, &pw_snap.ports, &clock, layout);
             check_multi_stream_plan_requirements(plan)?;
 
             maybe_match_clock_rate(&config, &node, &mut clock, &mut forced_clock_rate).await;
@@ -4485,10 +4698,7 @@ pub async fn run_manual_record_cli(
                 &pw_snap.ports,
                 &spec,
             )];
-            if node.is_app_stream() && config.stream.enforce_unity_volume && !node.is_unity_volume()
-            {
-                let _ = enforce_node_unity_volume(&node).await;
-            }
+            enforce_manual_unity_volume(&config, &node).await;
             let (pw, rx) = match PwRecorderProcess::spawn(&node, spec.clone()).await {
                 Ok(v) => v,
                 Err(err) => {
@@ -4560,25 +4770,7 @@ pub async fn run_manual_record_cli(
 
     let mut pcm = PcmBuffer::new(spec.clone());
 
-    let stop_signal = async {
-        let ctrl_c = tokio::signal::ctrl_c();
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            if let (Ok(mut term), Ok(mut hup)) = (
-                signal(SignalKind::terminate()),
-                signal(SignalKind::hangup()),
-            ) {
-                tokio::select! {
-                    _ = ctrl_c => {}
-                    _ = term.recv() => {}
-                    _ = hup.recv() => {}
-                }
-                return;
-            }
-        }
-        let _ = ctrl_c.await;
-    };
+    let stop_signal = wait_for_shutdown_signal();
     tokio::pin!(stop_signal);
 
     let duration_sleep = async {
@@ -4655,7 +4847,7 @@ pub async fn run_manual_record_cli(
     meta.length_us = captured_ms.saturating_mul(1000);
     let pcm_slice = select_pcm_bytes_for_encoding(&pcm, &config);
 
-    encode_and_tag_audio_with_plan(
+    if let Err(err) = encode_and_tag_audio_with_plan(
         pcm_slice,
         &pcm.spec,
         &meta,
@@ -4666,7 +4858,19 @@ pub async fn run_manual_record_cli(
         &sources,
         plan,
     )
-    .await?;
+    .await
+    {
+        if let Some(wav_path) =
+            write_manual_wav_fallback(pcm_slice, &pcm.spec, &meta, &sources, &config, &output_path)
+                .await
+        {
+            return Err(err.context(format!(
+                "encoding failed; raw audio saved to {}",
+                wav_path.display()
+            )));
+        }
+        return Err(err);
+    }
 
     println!(
         "Saved {:.1} s ({} ch) -> {}",
@@ -4728,6 +4932,112 @@ mod tests {
         // paused at 0:30 for minutes, then seeked back: still a seek
         let paused = make_session_with_duration(test_meta(180_000), 30_000, 0);
         assert!(!paused.is_track_end(3_000));
+    }
+
+    #[test]
+    fn jump_near_end_is_a_seek_unless_back_to_start() {
+        // forward/back seek inside the end grace window joins song parts
+        assert!(is_seek(-30_000_000, 1_500_000, 150_000_000, true, false));
+        assert!(!is_seek(-178_000_000, 1_500_000, 0, true, false));
+        assert!(is_seek(-178_000_000, 1_500_000, 0, false, false));
+        assert!(!is_seek(1_000_000, 1_500_000, 90_000_000, false, false));
+        // allow_pause: expected position drifts while paused, not a seek
+        assert!(!is_seek(60_000_000, 1_500_000, 30_000_000, false, true));
+    }
+
+    #[test]
+    fn auto_buffer_is_capped() {
+        let cfg = Config::default();
+        // repeat-one: complete take is kept, further audio dropped without tripping silence timeout
+        let mut looped = make_session_with_duration(test_meta(10_000), 47_000, 0);
+        looped.last_pcm_at = Some(Instant::now() - Duration::from_secs(20));
+        assert!(looped.exceeds_buffer_limit(&cfg));
+        assert!(looped.invalidated.is_none());
+        assert!(!check_no_audio_stream_timeout(
+            &mut looped,
+            &cfg,
+            true,
+            false,
+            None,
+            true,
+            Instant::now(),
+        ));
+        assert!(looped.invalidated.is_none());
+        // no length yet: keep buffering so a late mpris:length can still save the take
+        let mut no_length = make_session_with_duration(test_meta(0), 37_000, 0);
+        assert!(!no_length.exceeds_buffer_limit(&cfg));
+        assert!(no_length.invalidated.is_none());
+        let mut within = make_session_with_duration(test_meta(10_000), 45_000, 0);
+        assert!(!within.exceeds_buffer_limit(&cfg));
+        // Chromium livestream sentinel (i64::MAX): treated as unknown length and bounded at 10 min
+        let low_rate = PcmSpec::new(100, 1, crate::audio::SampleFormat::S16);
+        let mut sentinel = RecordingSession::new(
+            TrackMetadata {
+                length_us: i64::MAX as u64,
+                ..test_meta(0)
+            },
+            low_rate.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        let over_limit_frames = (NO_LENGTH_BUFFER_LIMIT_MS as usize / 10) + 1;
+        sentinel.push_bytes(&vec![1u8; over_limit_frames * low_rate.bytes_per_frame()]);
+        assert!(sentinel.exceeds_buffer_limit(&cfg));
+        assert!(sentinel.invalidated.is_some());
+    }
+
+    #[test]
+    fn forced_clock_state_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("forced_clock_rate.json");
+        assert_eq!(load_forced_clock_state(&path), None);
+        save_forced_clock_state(&path, 48_000).unwrap();
+        assert_eq!(load_forced_clock_state(&path), Some(48_000));
+        save_forced_clock_state(&path, 0).unwrap();
+        assert_eq!(load_forced_clock_state(&path), Some(0));
+
+        let dir = dir.path().join("sub");
+        let older = forced_clock_state_file(&dir, 111);
+        let newer = forced_clock_state_file(&dir, 222);
+        save_forced_clock_state(&older, 0).unwrap();
+        save_forced_clock_state(&newer, 44_100).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        // A live process holding a clock override prevents clobbering the clock.
+        assert!(plan_forced_clock_recovery(&dir, |pid| pid == 222).is_none());
+        // When all writers are dead, the oldest file's previous rate wins and all dead files are listed.
+        let (rate, paths) = plan_forced_clock_recovery(&dir, |_| false).unwrap();
+        assert_eq!(rate, Some(0));
+        assert_eq!(paths, vec![older, newer]);
+    }
+
+    #[tokio::test]
+    async fn manual_wav_fallback_rescues_raw_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("take.flac");
+        let spec = PcmSpec::new(44_100, 2, crate::audio::SampleFormat::S16);
+        let pcm = vec![0u8; spec.bytes_per_frame() * 100];
+        let meta = test_meta(100);
+        let cfg = Config::default();
+
+        let first = write_manual_wav_fallback(&pcm, &spec, &meta, &[], &cfg, &out)
+            .await
+            .unwrap();
+        assert_eq!(first, dir.path().join("take.wav"));
+        assert!(std::fs::metadata(&first).unwrap().len() > 44);
+
+        let second = write_manual_wav_fallback(&pcm, &spec, &meta, &[], &cfg, &out)
+            .await
+            .unwrap();
+        assert_eq!(second, dir.path().join("take.fallback.wav"));
+        assert!(std::fs::metadata(&second).unwrap().len() > 44);
     }
 
     #[test]
@@ -4840,6 +5150,20 @@ mod tests {
             validate_completeness(&session, &cfg),
             Err(InvalidationReason::TooShort { .. })
         ));
+    }
+
+    #[test]
+    fn long_track_needs_the_stricter_of_ratio_and_tolerance() {
+        let cfg = Config::default();
+        // 97% would allow 232.8 s, but the 3 s tolerance requires 237 s
+        let session = make_session_with_duration(test_meta(240_000), 233_000, 0);
+        assert!(matches!(
+            validate_completeness(&session, &cfg),
+            Err(InvalidationReason::TooShort { .. })
+        ));
+        // an allowed late start is not counted again as a missing end
+        let late_start = make_session_with_duration(test_meta(240_000), 236_900, 2_400);
+        assert!(validate_completeness(&late_start, &cfg).is_ok());
     }
 
     #[test]

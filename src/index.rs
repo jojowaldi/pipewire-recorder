@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::mpris::TrackMetadata;
+
+const MAX_COMPONENT_BYTES: usize = 200;
 
 static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -85,13 +88,27 @@ pub struct RecordedIndex {
 }
 
 impl RecordedIndex {
+    /// Startup load: an empty file (e.g. truncated by an old crash) starts a fresh index.
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_inner(path, true)
+    }
+
+    /// Reload before save: an empty file is an error, so callers keep their in-memory copy.
+    pub fn load_strict(path: &Path) -> Result<Self> {
+        Self::load_inner(path, false)
+    }
+
+    fn load_inner(path: &Path, empty_ok: bool) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read index {}", path.display()))?;
         if raw.trim().is_empty() {
+            if !empty_ok {
+                anyhow::bail!("index {} is empty", path.display());
+            }
+            tracing::warn!(path = %path.display(), "Index file is empty; starting fresh");
             return Ok(Self::default());
         }
         serde_json::from_str::<Self>(&raw)
@@ -99,25 +116,8 @@ impl RecordedIndex {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create index dir {}", parent.display()))?;
-        }
-        let seq = SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
-        let tmp_path = PathBuf::from(tmp_os);
         let content = serde_json::to_string_pretty(self)?;
-        if let Err(err) = std::fs::write(&tmp_path, content) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err)
-                .with_context(|| format!("failed to write temp index {}", tmp_path.display()));
-        }
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err).with_context(|| format!("failed to commit index {}", path.display()));
-        }
-        Ok(())
+        atomic_write(path, content.as_bytes())
     }
 
     pub fn find_duplicate(&self, config: &Config, meta: &TrackMetadata) -> Option<PathBuf> {
@@ -227,10 +227,47 @@ impl RecordedIndex {
     }
 }
 
+/// Write `bytes` to `path` via a fsynced unique temp file and rename, so a crash never leaves
+/// a truncated or empty file behind.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create dir {}", parent.display()))?;
+    }
+    let seq = SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+    let res = (|| {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp_path, path)
+    })();
+    if let Err(err) = res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("failed to write {}", path.display()));
+    }
+    Ok(())
+}
+
 pub fn file_exists_non_empty(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false)
+}
+
+/// Cap a path segment to `MAX_COMPONENT_BYTES` on a UTF-8 boundary, leaving room for a
+/// collision suffix and file extension within Linux's 255-byte per-segment limit.
+fn cap_component_bytes(s: &str) -> &str {
+    if s.len() <= MAX_COMPONENT_BYTES {
+        return s;
+    }
+    let mut cut = MAX_COMPONENT_BYTES;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s[..cut].trim_end_matches(|c: char| c.is_whitespace() || c == '.')
 }
 
 pub fn sanitize_component(raw: &str) -> String {
@@ -254,7 +291,7 @@ pub fn sanitize_component(raw: &str) -> String {
         }
     }
 
-    let trimmed = out.trim().trim_matches('.');
+    let trimmed = cap_component_bytes(out.trim().trim_matches('.'));
     if trimmed.is_empty() {
         "Unknown".to_string()
     } else {
@@ -294,33 +331,54 @@ pub fn render_track_path_with_ext(config: &Config, meta: &TrackMetadata, ext: &s
         trimmed_template
     };
 
-    let mut rendered = base_template.replace("{ext}", ext);
-
-    match meta.track_number.filter(|&t| t > 0) {
-        Some(num) => {
-            let formatted = format!("{num:02}");
-            rendered = rendered.replace("{track_number}", &formatted);
-        }
+    let mut template = base_template.to_string();
+    let track_number = match meta.track_number.filter(|&t| t > 0) {
+        Some(num) => format!("{num:02}"),
         None => {
-            rendered = rendered
+            template = template
                 .replace("{track_number} - ", "")
                 .replace("{track_number}-", "")
-                .replace("{track_number} ", "")
-                .replace("{track_number}", "00");
+                .replace("{track_number} ", "");
+            "00".to_string()
+        }
+    };
+
+    // Single pass so metadata containing e.g. "{album}" is never expanded again.
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template.as_str();
+    while let Some(start) = rest.find('{') {
+        rendered.push_str(&rest[..start]);
+        let token = &rest[start..];
+        let value = token.find('}').and_then(|end| {
+            let v = match &token[1..end] {
+                "ext" => ext,
+                "track_number" => &track_number,
+                "artist" => &artist,
+                "album_artist" => &album_artist,
+                "album" => &album,
+                "disc_number" => &disc_number,
+                "title" => &title,
+                "year" => &year,
+                _ => return None,
+            };
+            Some((v, end))
+        });
+        match value {
+            Some((v, end)) => {
+                rendered.push_str(v);
+                rest = &token[end + 1..];
+            }
+            None => {
+                rendered.push('{');
+                rest = &token[1..];
+            }
         }
     }
-
-    rendered = rendered
-        .replace("{artist}", &artist)
-        .replace("{album_artist}", &album_artist)
-        .replace("{album}", &album)
-        .replace("{disc_number}", &disc_number)
-        .replace("{title}", &title)
-        .replace("{year}", &year);
+    rendered.push_str(rest);
 
     let mut path = config.resolved_output_dir();
     for segment in rendered.split(['/', '\\']) {
-        let clean_seg = segment.trim();
+        let clean_seg = cap_component_bytes(segment.trim());
         if clean_seg.is_empty() || clean_seg == "." || clean_seg == ".." {
             continue;
         }
@@ -625,5 +683,67 @@ mod tests {
         assert_eq!(index.entries.len(), 2);
         assert!(index.find_by_path(&first).is_some());
         assert!(index.find_by_path(&second).is_some());
+    }
+
+    #[test]
+    fn atomic_save_roundtrips_and_empty_index_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/index.json");
+        let index = RecordedIndex::default();
+        index.save(&path).unwrap();
+        assert!(RecordedIndex::load(&path).unwrap().entries.is_empty());
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+
+        std::fs::write(&path, "  \n").unwrap();
+        assert!(RecordedIndex::load_strict(&path).is_err());
+        assert!(RecordedIndex::load(&path).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn sanitize_component_caps_long_names_on_char_boundary() {
+        let out = sanitize_component(&"音".repeat(90));
+        assert_eq!(out, "音".repeat(66));
+
+        let dotted = format!("{}. .x", "a".repeat(197));
+        assert_eq!(sanitize_component(&dotted), "a".repeat(197));
+
+        let cfg = Config {
+            output_dir: "/music/out".to_string(),
+            path_template: "{artist} - {title}.flac".to_string(),
+            ..Default::default()
+        };
+        let mut meta = sample_meta();
+        meta.artists = vec!["a".repeat(150)];
+        meta.title = "b".repeat(150);
+        let rendered = render_track_path(&cfg, &meta);
+        let file_name = rendered.file_name().unwrap().to_str().unwrap();
+        assert!(file_name.ends_with(".flac"), "{file_name}");
+        assert!(
+            file_name.len() <= MAX_COMPONENT_BYTES + ".flac".len(),
+            "filename too long: {} bytes",
+            file_name.len()
+        );
+    }
+
+    #[test]
+    fn template_placeholders_in_metadata_are_not_expanded() {
+        let cfg = Config {
+            output_dir: "/music/out".to_string(),
+            ..Default::default()
+        };
+        let mut meta = sample_meta();
+        meta.artists = vec!["{album}".to_string()];
+        meta.title = "{track_number} {title}".to_string();
+
+        let rendered = render_track_path(&cfg, &meta);
+        assert_eq!(
+            rendered,
+            PathBuf::from(
+                "/music/out/{album}/The Dark Side of the Moon/04 - {track_number} {title}.flac"
+            )
+        );
     }
 }

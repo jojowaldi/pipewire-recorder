@@ -319,8 +319,54 @@ fn compute_updated_enrichment_record(
     Some(rec)
 }
 
+const ENRICHMENT_FLUSH_EVERY: usize = 50;
+
+/// Enrichment records not yet written to the on-disk index; flushed in batches and on drop
+/// so an early return or panic still persists what was accumulated.
+struct PendingEnrichment<'a> {
+    index_path: &'a Path,
+    records: Vec<(PathBuf, Option<EnrichmentRecord>)>,
+}
+
+impl PendingEnrichment<'_> {
+    fn flush(&mut self) {
+        if self.records.is_empty() {
+            return;
+        }
+        let records = std::mem::take(&mut self.records);
+        match RecordedIndex::load_strict(self.index_path) {
+            Ok(mut disk_index) => {
+                let mut changed = false;
+                for (path, rec) in records {
+                    changed |= disk_index.set_enrichment_for_path(&path, rec);
+                }
+                if changed && let Err(err) = disk_index.save(self.index_path) {
+                    warn!(
+                        path = %self.index_path.display(),
+                        error = %err,
+                        "Failed saving enrichment records to index"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(
+                    path = %self.index_path.display(),
+                    error = %err,
+                    "Failed reloading index before saving enrichment records"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for PendingEnrichment<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 fn persist_enrichment_record(
-    index_path: &Path,
+    pending: &mut PendingEnrichment<'_>,
     in_memory_index: &mut RecordedIndex,
     file_path: &Path,
     updated: Option<EnrichmentRecord>,
@@ -328,25 +374,9 @@ fn persist_enrichment_record(
     if !in_memory_index.set_enrichment_for_path(file_path, updated.clone()) {
         return;
     }
-    match RecordedIndex::load(index_path) {
-        Ok(mut disk_index) => {
-            if disk_index.set_enrichment_for_path(file_path, updated)
-                && let Err(err) = disk_index.save(index_path)
-            {
-                warn!(
-                    path = %index_path.display(),
-                    error = %err,
-                    "Failed saving enrichment record to index"
-                );
-            }
-        }
-        Err(err) => {
-            warn!(
-                path = %index_path.display(),
-                error = %err,
-                "Failed reloading index before saving enrichment record"
-            );
-        }
+    pending.records.push((file_path.to_path_buf(), updated));
+    if pending.records.len() >= ENRICHMENT_FLUSH_EVERY {
+        pending.flush();
     }
 }
 
@@ -491,6 +521,10 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
 
     let client = EnrichmentClient::new();
     let art_cache = Mutex::new(CoverArtCache::default());
+    let mut pending = PendingEnrichment {
+        index_path: &index_path,
+        records: Vec::new(),
+    };
 
     for (idx, file_path) in to_process.into_iter().take(total).enumerate() {
         summary.processed += 1;
@@ -576,9 +610,6 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
                 || cfg.enrichment.prefer_high_res_cover)
         {
             for cover_url in &enriched.cover_urls {
-                if !cover_url.starts_with("http://") && !cover_url.starts_with("https://") {
-                    continue;
-                }
                 match fetch_cover_art(cover_url, &art_cache).await {
                     Ok(Some(bytes)) => {
                         let is_upgrade = opts.force
@@ -618,24 +649,24 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
             .into_iter()
             .filter(|p| is_cacheable_provider(p, want_metadata, want_cover))
             .collect();
-        let persist_record =
-            |index: &mut RecordedIndex,
-             enrichment_by_path: &mut HashMap<PathBuf, EnrichmentRecord>| {
-                let updated_rec = compute_updated_enrichment_record(
-                    entry_rec.as_ref(),
-                    is_expired,
-                    recheck_or_force,
-                    &record_attempted,
-                    &record_answered,
-                    now_unix(),
-                );
-                if let Some(ref rec) = updated_rec {
-                    enrichment_by_path.insert(file_path.clone(), rec.clone());
-                } else {
-                    enrichment_by_path.remove(&file_path);
-                }
-                persist_enrichment_record(&index_path, index, &file_path, updated_rec);
-            };
+        let persist_record = |index: &mut RecordedIndex,
+                              enrichment_by_path: &mut HashMap<PathBuf, EnrichmentRecord>,
+                              pending: &mut PendingEnrichment<'_>| {
+            let updated_rec = compute_updated_enrichment_record(
+                entry_rec.as_ref(),
+                is_expired,
+                recheck_or_force,
+                &record_attempted,
+                &record_answered,
+                now_unix(),
+            );
+            if let Some(ref rec) = updated_rec {
+                enrichment_by_path.insert(file_path.clone(), rec.clone());
+            } else {
+                enrichment_by_path.remove(&file_path);
+            }
+            persist_enrichment_record(pending, index, &file_path, updated_rec);
+        };
 
         if tag_updates.is_empty()
             && new_cover_bytes.is_none()
@@ -643,7 +674,7 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
             && !needs_lrc_sidecar
         {
             if !opts.dry_run {
-                persist_record(&mut index, &mut enrichment_by_path);
+                persist_record(&mut index, &mut enrichment_by_path, &mut pending);
             }
             println!("{step} SKIP  {} (nothing to update)", file_path.display());
             summary.skipped += 1;
@@ -702,7 +733,7 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
             continue;
         }
 
-        persist_record(&mut index, &mut enrichment_by_path);
+        persist_record(&mut index, &mut enrichment_by_path, &mut pending);
 
         println!(
             "{step} OK    {} -> {}",
@@ -711,6 +742,8 @@ pub async fn run_enrich_command(cfg: &Config, opts: &EnrichOptions) -> Result<En
         );
         summary.updated += 1;
     }
+
+    pending.flush();
 
     println!(
         "\nEnrich summary: processed={}, updated={}, skipped={}, cached={}, failed={}",

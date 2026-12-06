@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -741,75 +741,83 @@ fn parse_clock_from_objects(objects: &[RawPwObject]) -> PipeWireClockInfo {
     clock
 }
 
-fn parse_nodes_from_objects(objects: &[RawPwObject]) -> Vec<PipeWireNode> {
-    let mut nodes = Vec::new();
-    for obj in objects {
-        if let Some(ref ty) = obj.obj_type
-            && ty != "PipeWire:Interface:Node"
-        {
-            continue;
-        }
-        let Some(ref info) = obj.info else { continue };
-        let Some(ref props) = info.props else {
-            continue;
-        };
-
-        let media_class = json_str(props, "media.class");
-        let role = json_str(props, RECORDER_ROLE_PROP);
-        let is_supported = match media_class.as_str() {
-            // Never treat our own virtual-sink loopback playback stream as a recordable app stream
-            "Stream/Output/Audio" => role != LOOPBACK_PLAYBACK_ROLE,
-            // Never treat our own virtual capture sink as a recordable output device
-            "Audio/Sink" => role != CAPTURE_SINK_ROLE,
-            "Audio/Source" | "Audio/Source/Virtual" => true,
-            _ => false,
-        };
-        if !is_supported {
-            continue;
-        }
-
-        let serial = json_u32(props, "object.serial").unwrap_or(obj.id);
-        let node_name = json_str(props, "node.name");
-        let mut app_name = json_str(props, "application.name");
-        if app_name.trim().is_empty() && media_class != "Stream/Output/Audio" {
-            let desc = json_str(props, "node.description");
-            let nick = json_str(props, "node.nick");
-            app_name = if !desc.trim().is_empty() {
-                desc
-            } else if !nick.trim().is_empty() {
-                nick
-            } else {
-                node_name.clone()
-            };
-        }
-        let binary_name = json_str(props, "application.process.binary");
-        let media_name = json_str(props, "media.name");
-        let state = info
-            .state
+/// `(id, info, props)` of every node object that carries info props.
+fn node_objects(
+    objects: &[RawPwObject],
+) -> impl Iterator<Item = (u32, &RawPwInfo, &serde_json::Value)> {
+    objects.iter().filter_map(|obj| {
+        if obj
+            .obj_type
             .as_deref()
-            .map(NodeState::from_pw_state)
-            .unwrap_or(NodeState::Unknown);
-        let extracted = extract_audio_format(info.params.as_ref(), props);
-        let (channel_volumes, mute) = extract_volume_and_mute(info.params.as_ref());
+            .is_some_and(|ty| ty != "PipeWire:Interface:Node")
+        {
+            return None;
+        }
+        let info = obj.info.as_ref()?;
+        let props = info.props.as_ref()?;
+        Some((obj.id, info, props))
+    })
+}
 
-        nodes.push(PipeWireNode {
-            id: obj.id,
-            serial,
-            node_name,
-            app_name,
-            binary_name,
-            media_name,
-            media_class,
-            state,
-            native_rate: extracted.rate,
-            native_channels: extracted.channels,
-            native_format: extracted.format,
-            channel_positions: extracted.positions,
-            channel_volumes,
-            mute,
-        });
+fn build_node(id: u32, info: &RawPwInfo, props: &serde_json::Value) -> PipeWireNode {
+    let media_class = json_str(props, "media.class");
+    let serial = json_u32(props, "object.serial").unwrap_or(id);
+    let node_name = json_str(props, "node.name");
+    let mut app_name = json_str(props, "application.name");
+    if app_name.trim().is_empty() && media_class != "Stream/Output/Audio" {
+        let desc = json_str(props, "node.description");
+        let nick = json_str(props, "node.nick");
+        app_name = if !desc.trim().is_empty() {
+            desc
+        } else if !nick.trim().is_empty() {
+            nick
+        } else {
+            node_name.clone()
+        };
     }
-    nodes
+    let binary_name = json_str(props, "application.process.binary");
+    let media_name = json_str(props, "media.name");
+    let state = info
+        .state
+        .as_deref()
+        .map(NodeState::from_pw_state)
+        .unwrap_or(NodeState::Unknown);
+    let extracted = extract_audio_format(info.params.as_ref(), props);
+    let (channel_volumes, mute) = extract_volume_and_mute(info.params.as_ref());
+
+    PipeWireNode {
+        id,
+        serial,
+        node_name,
+        app_name,
+        binary_name,
+        media_name,
+        media_class,
+        state,
+        native_rate: extracted.rate,
+        native_channels: extracted.channels,
+        native_format: extracted.format,
+        channel_positions: extracted.positions,
+        channel_volumes,
+        mute,
+    }
+}
+
+fn parse_nodes_from_objects(objects: &[RawPwObject]) -> Vec<PipeWireNode> {
+    node_objects(objects)
+        .filter(|(_, _, props)| {
+            let role = json_str(props, RECORDER_ROLE_PROP);
+            match json_str(props, "media.class").as_str() {
+                // Never treat our own virtual-sink loopback playback stream as a recordable app stream
+                "Stream/Output/Audio" => role != LOOPBACK_PLAYBACK_ROLE,
+                // Never treat our own virtual capture sink as a recordable output device
+                "Audio/Sink" => role != CAPTURE_SINK_ROLE,
+                "Audio/Source" | "Audio/Source/Virtual" => true,
+                _ => false,
+            }
+        })
+        .map(|(id, info, props)| build_node(id, info, props))
+        .collect()
 }
 
 fn parse_ports_from_objects(objects: &[RawPwObject]) -> Vec<PipeWirePort> {
@@ -1063,99 +1071,79 @@ pub fn parse_pw_dump_snapshot(json_str_raw: &str) -> Result<PipeWireSnapshot> {
     })
 }
 
+/// `client.id -> pid` from `PipeWire:Interface:Client` objects (nodes like `pw-loopback`
+/// carry `client.id` rather than `application.process.id` directly).
+fn client_pids(objects: &[RawPwObject]) -> HashMap<u32, u32> {
+    objects
+        .iter()
+        .filter(|obj| obj.obj_type.as_deref() == Some("PipeWire:Interface:Client"))
+        .filter_map(|obj| {
+            let props = obj.info.as_ref()?.props.as_ref()?;
+            let pid = json_u32(props, "application.process.id")
+                .or_else(|| json_u32(props, "pipewire.sec.pid"))?;
+            Some((obj.id, pid))
+        })
+        .collect()
+}
+
+fn node_owner_pid(props: &serde_json::Value, clients: &HashMap<u32, u32>) -> Option<u32> {
+    json_u32(props, "application.process.id")
+        .or_else(|| json_u32(props, "client.id").and_then(|cid| clients.get(&cid).copied()))
+}
+
+/// Audio sinks with the PID of the process that owns them.
+fn parse_sinks_with_pid(objects: &[RawPwObject]) -> Vec<(PipeWireSink, Option<u32>)> {
+    let clients = client_pids(objects);
+    node_objects(objects)
+        .filter(|(_, _, props)| json_str(props, "media.class") == "Audio/Sink")
+        .map(|(id, info, props)| {
+            let role = json_str(props, RECORDER_ROLE_PROP);
+            let (channel_volumes, mute) = extract_volume_and_mute(info.params.as_ref());
+            let sink = PipeWireSink {
+                id,
+                serial: json_u32(props, "object.serial").unwrap_or(id),
+                node_name: json_str(props, "node.name"),
+                description: json_str(props, "node.description"),
+                channel_volumes,
+                mute,
+                recorder_role: if role.is_empty() { None } else { Some(role) },
+            };
+            (sink, node_owner_pid(props, &clients))
+        })
+        .collect()
+}
+
 pub fn parse_pw_dump_sinks(json_str_raw: &str) -> Result<Vec<PipeWireSink>> {
     let objects: Vec<RawPwObject> =
         serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
-
-    let mut sinks = Vec::new();
-    for obj in objects {
-        if let Some(ref ty) = obj.obj_type
-            && ty != "PipeWire:Interface:Node"
-        {
-            continue;
-        }
-        let Some(info) = obj.info else { continue };
-        let Some(props) = info.props else { continue };
-
-        if json_str(&props, "media.class") != "Audio/Sink" {
-            continue;
-        }
-
-        let serial = json_u32(&props, "object.serial").unwrap_or(obj.id);
-        let node_name = json_str(&props, "node.name");
-        let description = json_str(&props, "node.description");
-        let role = json_str(&props, RECORDER_ROLE_PROP);
-        let recorder_role = if role.is_empty() { None } else { Some(role) };
-        let (channel_volumes, mute) = extract_volume_and_mute(info.params.as_ref());
-
-        sinks.push(PipeWireSink {
-            id: obj.id,
-            serial,
-            node_name,
-            description,
-            channel_volumes,
-            mute,
-            recorder_role,
-        });
-    }
-
-    Ok(sinks)
+    Ok(parse_sinks_with_pid(&objects)
+        .into_iter()
+        .map(|(sink, _)| sink)
+        .collect())
 }
 
 pub fn parse_pw_dump_loopback_playbacks(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
     let objects: Vec<RawPwObject> =
         serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
+    Ok(node_objects(&objects)
+        .filter(|(_, _, props)| {
+            json_str(props, "media.class") == "Stream/Output/Audio"
+                && json_str(props, RECORDER_ROLE_PROP) == LOOPBACK_PLAYBACK_ROLE
+        })
+        .map(|(id, info, props)| build_node(id, info, props))
+        .collect())
+}
 
-    let mut nodes = Vec::new();
-    for obj in objects {
-        if let Some(ref ty) = obj.obj_type
-            && ty != "PipeWire:Interface:Node"
-        {
-            continue;
+/// First `Running` node among `matches`, else the first match.
+fn prefer_running<'a>(matches: impl Iterator<Item = &'a PipeWireNode>) -> Option<&'a PipeWireNode> {
+    let mut first = None;
+    for node in matches {
+        if node.state == NodeState::Running {
+            return Some(node);
         }
-        let Some(info) = obj.info else { continue };
-        let Some(props) = info.props else { continue };
-
-        let media_class = json_str(&props, "media.class");
-        if media_class != "Stream/Output/Audio" {
-            continue;
-        }
-        if json_str(&props, RECORDER_ROLE_PROP) != LOOPBACK_PLAYBACK_ROLE {
-            continue;
-        }
-
-        let serial = json_u32(&props, "object.serial").unwrap_or(obj.id);
-        let node_name = json_str(&props, "node.name");
-        let app_name = json_str(&props, "application.name");
-        let binary_name = json_str(&props, "application.process.binary");
-        let media_name = json_str(&props, "media.name");
-        let state = info
-            .state
-            .as_deref()
-            .map(NodeState::from_pw_state)
-            .unwrap_or(NodeState::Unknown);
-        let extracted = extract_audio_format(info.params.as_ref(), &props);
-        let (channel_volumes, mute) = extract_volume_and_mute(info.params.as_ref());
-
-        nodes.push(PipeWireNode {
-            id: obj.id,
-            serial,
-            node_name,
-            app_name,
-            binary_name,
-            media_name,
-            media_class,
-            state,
-            native_rate: extracted.rate,
-            native_channels: extracted.channels,
-            native_format: extracted.format,
-            channel_positions: extracted.positions,
-            channel_volumes,
-            mute,
-        });
+        first.get_or_insert(node);
     }
-
-    Ok(nodes)
+    first
 }
 
 pub fn find_matching_node(nodes: &[PipeWireNode], target: &str) -> Option<PipeWireNode> {
@@ -1164,8 +1152,12 @@ pub fn find_matching_node(nodes: &[PipeWireNode], target: &str) -> Option<PipeWi
         return None;
     }
 
+    // serial before id: an unrelated node whose id equals the number must not win
     if let Ok(num) = needle.parse::<u32>()
-        && let Some(node) = nodes.iter().find(|n| n.serial == num || n.id == num)
+        && let Some(node) = nodes
+            .iter()
+            .find(|n| n.serial == num)
+            .or_else(|| nodes.iter().find(|n| n.id == num))
     {
         return Some(node.clone());
     }
@@ -1178,14 +1170,6 @@ pub fn find_matching_node(nodes: &[PipeWireNode], target: &str) -> Option<PipeWi
             || n.node_name.to_ascii_lowercase() == needle_lc
     };
 
-    // 1. Exact case-insensitive match on binary_name, app_name, or node_name (app streams first)
-    if let Some(node) = nodes.iter().filter(|n| n.is_app_stream()).find(is_exact) {
-        return Some(node.clone());
-    }
-    if let Some(node) = nodes.iter().filter(|n| !n.is_app_stream()).find(is_exact) {
-        return Some(node.clone());
-    }
-
     let is_substring = |n: &&PipeWireNode| {
         n.app_name.to_ascii_lowercase().contains(&needle_lc)
             || n.binary_name.to_ascii_lowercase().contains(&needle_lc)
@@ -1193,18 +1177,27 @@ pub fn find_matching_node(nodes: &[PipeWireNode], target: &str) -> Option<PipeWi
             || n.media_name.to_ascii_lowercase().contains(&needle_lc)
     };
 
+    // 1. Exact case-insensitive match on binary_name, app_name, or node_name (app streams first)
     // 2. Substring case-insensitive match across identifying fields (app streams first)
-    if let Some(node) = nodes
-        .iter()
-        .filter(|n| n.is_app_stream())
-        .find(is_substring)
-    {
-        return Some(node.clone());
-    }
-    nodes
-        .iter()
-        .filter(|n| !n.is_app_stream())
-        .find(is_substring)
+    // Within each tier a Running node beats an idle one.
+    prefer_running(nodes.iter().filter(|n| n.is_app_stream()).filter(is_exact))
+        .or_else(|| prefer_running(nodes.iter().filter(|n| !n.is_app_stream()).filter(is_exact)))
+        .or_else(|| {
+            prefer_running(
+                nodes
+                    .iter()
+                    .filter(|n| n.is_app_stream())
+                    .filter(is_substring),
+            )
+        })
+        .or_else(|| {
+            prefer_running(
+                nodes
+                    .iter()
+                    .filter(|n| !n.is_app_stream())
+                    .filter(is_substring),
+            )
+        })
         .cloned()
 }
 
@@ -1267,15 +1260,125 @@ pub async fn list_loopback_playback_nodes() -> Result<Vec<PipeWireNode>> {
     parse_pw_dump_loopback_playbacks(&stdout)
 }
 
-pub async fn find_sink_by_name(sink_name: &str) -> Result<Option<PipeWireSink>> {
-    let sinks = list_audio_sinks().await?;
-    Ok(sinks.into_iter().find(|s| s.node_name == sink_name))
+fn pick_sink_by_name(
+    sinks: Vec<(PipeWireSink, Option<u32>)>,
+    sink_name: &str,
+    owner_pid: Option<u32>,
+) -> Option<PipeWireSink> {
+    sinks
+        .into_iter()
+        .find(|(s, pid)| s.node_name == sink_name && owner_pid.is_none_or(|p| *pid == Some(p)))
+        .map(|(sink, _)| sink)
 }
 
-pub async fn wait_for_virtual_sink(sink_name: &str, timeout: Duration) -> Option<PipeWireSink> {
+async fn find_sink_by_name_for_owner(
+    sink_name: &str,
+    owner_pid: Option<u32>,
+) -> Result<Option<PipeWireSink>> {
+    let stdout = run_pw_dump().await?;
+    let objects: Vec<RawPwObject> =
+        serde_json::from_str(&stdout).context("failed to parse pw-dump JSON output")?;
+    Ok(pick_sink_by_name(
+        parse_sinks_with_pid(&objects),
+        sink_name,
+        owner_pid,
+    ))
+}
+
+pub async fn find_sink_by_name(sink_name: &str) -> Result<Option<PipeWireSink>> {
+    find_sink_by_name_for_owner(sink_name, None).await
+}
+
+pub(crate) fn proc_comm(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim_end().to_string())
+}
+
+fn proc_parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm may contain spaces/parens; fields after the last ')' are "state ppid ..."
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// Owner pids of nodes with our capture-sink role or named `sink_name` (sink and its playback).
+fn capture_sink_owner_pids(objects: &[RawPwObject], sink_name: &str) -> Vec<u32> {
+    let clients = client_pids(objects);
+    let mut pids: Vec<u32> = node_objects(objects)
+        .filter(|(_, _, props)| {
+            json_str(props, RECORDER_ROLE_PROP) == CAPTURE_SINK_ROLE
+                || json_str(props, "node.name") == sink_name
+        })
+        .filter_map(|(_, _, props)| node_owner_pid(props, &clients))
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// pw-loopback runs in its own process group, so a SIGKILLed daemon leaves its sink behind;
+/// kill such orphans before creating a new same-named sink.
+async fn kill_stale_loopbacks(sink_name: &str) {
+    let owners = |raw: &str| {
+        serde_json::from_str::<Vec<RawPwObject>>(raw)
+            .map(|objects| capture_sink_owner_pids(&objects, sink_name))
+            .unwrap_or_default()
+    };
+    let Ok(raw) = run_pw_dump().await else { return };
+    let own_comm = proc_comm(std::process::id());
+    let mut killed = Vec::new();
+    for pid in owners(&raw) {
+        if proc_comm(pid).as_deref() != Some("pw-loopback") {
+            continue;
+        }
+        // parent is this daemon (our child) or another live instance of it: not stale
+        let parent_comm = proc_parent_pid(pid).and_then(proc_comm);
+        if parent_comm.is_some() && parent_comm == own_comm {
+            continue;
+        }
+        warn!(
+            pid,
+            sink_name, "Killing stale pw-loopback left over from a previous run"
+        );
+        if Command::new("kill")
+            .arg(pid.to_string())
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
+        {
+            killed.push(pid);
+        }
+    }
+    if killed.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        match run_pw_dump().await {
+            Ok(raw) if owners(&raw).iter().any(|p| killed.contains(p)) => {}
+            _ => return,
+        }
+    }
+    warn!(
+        ?killed,
+        "Stale pw-loopback sink still present after SIGTERM"
+    );
+}
+
+pub async fn wait_for_virtual_sink(
+    sink_name: &str,
+    owner_pid: Option<u32>,
+    timeout: Duration,
+) -> Option<PipeWireSink> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(Some(sink)) = find_sink_by_name(sink_name).await {
+        if let Ok(Some(sink)) = find_sink_by_name_for_owner(sink_name, owner_pid).await {
             return Some(sink);
         }
         if Instant::now() >= deadline {
@@ -1505,8 +1608,7 @@ pub struct PwLoopbackProcess {
     pub sample_rate: Option<u32>,
     pub channels: u16,
     pub channel_positions: Option<Vec<String>>,
-    child: Child,
-    stderr_task: tokio::task::JoinHandle<()>,
+    proc: PwChild,
 }
 
 impl PwLoopbackProcess {
@@ -1519,51 +1621,59 @@ impl PwLoopbackProcess {
         let channels = channels.max(1);
         let normalized_positions = loopback_channel_positions(channels, channel_positions);
         let args = build_loopback_args(cfg, sample_rate, channels, channel_positions);
+        kill_stale_loopbacks(&cfg.sink_name).await;
 
-        let mut child = Command::new("pw-loopback")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            // own process group, so Ctrl+C does not take the sink down before the recorder pauses the player
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .context("failed to spawn pw-loopback")?;
+        let mut proc = PwChild::new(
+            Command::new("pw-loopback")
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                // own process group, so Ctrl+C does not take the sink down before the recorder pauses the player
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .context("failed to spawn pw-loopback")?,
+        );
 
-        let stderr = child
-            .stderr
-            .take()
-            .context("pw-loopback missing stderr pipe")?;
+        let stderr = match proc.child.stderr.take() {
+            Some(stderr) => stderr,
+            None => {
+                return proc
+                    .stop_with(anyhow::anyhow!("pw-loopback missing stderr pipe"))
+                    .await;
+            }
+        };
 
-        let stderr_task = tokio::spawn(async move {
+        proc.stderr_task = Some(tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if !line.trim().is_empty() {
                     debug!(target: "pw-loopback", "{}", line);
                 }
             }
-        });
+        }));
 
         Ok(Self {
             sink_name: cfg.sink_name.clone(),
             sample_rate,
             channels,
             channel_positions: normalized_positions,
-            child,
-            stderr_task,
+            proc,
         })
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.proc.child.id()
+    }
+
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(self.proc.child.try_wait(), Ok(None))
     }
 
     pub async fn stop(mut self) {
         debug!(sink_name = %self.sink_name, "Stopping pw-loopback virtual sink");
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
-        self.stderr_task.abort();
+        self.proc.stop().await;
     }
 }
 
@@ -1618,13 +1728,52 @@ pub enum PwStreamEvent {
     Ended(Option<String>),
 }
 
+/// A spawned pw-* helper with its I/O tasks; dropping it aborts the tasks (`kill_on_drop` reaps the child).
+struct PwChild {
+    child: Child,
+    reader_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PwChild {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            reader_task: None,
+            stderr_task: None,
+        }
+    }
+
+    fn abort_tasks(&self) {
+        for task in [&self.reader_task, &self.stderr_task].into_iter().flatten() {
+            task.abort();
+        }
+    }
+
+    async fn stop(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        self.abort_tasks();
+    }
+
+    /// Spawn-error cleanup: stop the child, then return `err`.
+    async fn stop_with<T>(mut self, err: anyhow::Error) -> Result<T> {
+        self.stop().await;
+        Err(err)
+    }
+}
+
+impl Drop for PwChild {
+    fn drop(&mut self) {
+        self.abort_tasks();
+    }
+}
+
 pub struct PwRecorderProcess {
     pub target_serial: u32,
     pub node_id: u32,
     pub spec: PcmSpec,
-    child: Child,
-    reader_task: tokio::task::JoinHandle<()>,
-    stderr_task: tokio::task::JoinHandle<()>,
+    proc: PwChild,
 }
 
 fn build_pw_record_props(node: &PipeWireNode, spec: &PcmSpec) -> String {
@@ -1698,12 +1847,12 @@ fn align_pcm_chunk(
 
 static MULTI_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub fn next_multi_capture_node_name() -> String {
+fn next_multi_capture_node_name() -> String {
     let seq = MULTI_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("pipewire_recorder_multi_{}_{}", std::process::id(), seq)
 }
 
-pub fn build_multi_pw_record_props(node_name: &str, channels: u16) -> String {
+fn build_multi_pw_record_props(node_name: &str, channels: u16) -> String {
     let count = channels.max(1);
     let positions: Vec<String> = (0..count).map(|i| format!("AUX{i}")).collect();
     let mut props = serde_json::Map::new();
@@ -1827,33 +1976,32 @@ fn decode_pw_record_wire_chunk(
     }
 }
 
+/// Attaches pw-record's stdout reader and stderr logger to `proc`.
 fn spawn_pw_record_io_tasks(
-    child: &mut Child,
+    proc: &mut PwChild,
     spec: &PcmSpec,
-) -> Result<(
-    mpsc::Receiver<PwStreamEvent>,
-    tokio::task::JoinHandle<()>,
-    tokio::task::JoinHandle<()>,
-)> {
-    let mut stdout = child
+) -> Result<mpsc::Receiver<PwStreamEvent>> {
+    let mut stdout = proc
+        .child
         .stdout
         .take()
         .context("pw-record missing stdout pipe")?;
-    let stderr = child
+    let stderr = proc
+        .child
         .stderr
         .take()
         .context("pw-record missing stderr pipe")?;
 
     let (tx, rx) = mpsc::channel::<PwStreamEvent>(64);
 
-    let stderr_task = tokio::spawn(async move {
+    proc.stderr_task = Some(tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if !line.trim().is_empty() {
                 debug!(target: "pw-record", "{}", line);
             }
         }
-    });
+    }));
 
     // Read in chunks aligned to wire frame boundaries (~100ms chunks).
     // For S24, pw-record emits 4-byte S32LE wire samples that are packed to 3-byte S24LE below.
@@ -1862,7 +2010,7 @@ fn spawn_pw_record_io_tasks(
     let chunk_bytes = ((spec_owned.sample_rate as usize / 10) * wire_bytes_per_frame).max(4096);
     let chunk_bytes = (chunk_bytes / wire_bytes_per_frame).max(1) * wire_bytes_per_frame;
 
-    let reader_task = tokio::spawn(async move {
+    proc.reader_task = Some(tokio::spawn(async move {
         let mut buf = vec![0u8; chunk_bytes];
         let mut pending: Vec<u8> = Vec::with_capacity(wire_bytes_per_frame);
         loop {
@@ -1886,9 +2034,9 @@ fn spawn_pw_record_io_tasks(
                 }
             }
         }
-    });
+    }));
 
-    Ok((rx, reader_task, stderr_task))
+    Ok(rx)
 }
 
 pub struct PwMultiRecorderProcess {
@@ -1897,9 +2045,7 @@ pub struct PwMultiRecorderProcess {
     pub capture_input_port_ids: Vec<u32>,
     pub sources: Vec<ChannelSource>,
     pub spec: PcmSpec,
-    child: Child,
-    reader_task: tokio::task::JoinHandle<()>,
-    stderr_task: tokio::task::JoinHandle<()>,
+    proc: PwChild,
 }
 
 /// Select the PipeWire node to link for `source` during a hot-relink pass:
@@ -1945,39 +2091,31 @@ impl PwMultiRecorderProcess {
         let capture_node_name = next_multi_capture_node_name();
         let args = build_multi_pw_record_args(&capture_node_name, &spec);
 
-        let mut child = Command::new("pw-record")
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("failed to spawn multi-channel pw-record")?;
+        let mut proc = PwChild::new(
+            Command::new("pw-record")
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .context("failed to spawn multi-channel pw-record")?,
+        );
 
-        let (rx, reader_task, stderr_task) = match spawn_pw_record_io_tasks(&mut child, &spec) {
-            Ok(io) => io,
-            Err(err) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(err);
-            }
+        let rx = match spawn_pw_record_io_tasks(&mut proc, &spec) {
+            Ok(rx) => rx,
+            Err(err) => return proc.stop_with(err).await,
         };
 
         let (capture_node_id, input_ports) = match wait_for_capture_input_ports(
             &capture_node_name,
             total_source_ports,
-            &mut child,
+            &mut proc.child,
             Duration::from_millis(1500),
         )
         .await
         {
             Ok(found) => found,
-            Err(err) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                reader_task.abort();
-                stderr_task.abort();
-                return Err(err);
-            }
+            Err(err) => return proc.stop_with(err).await,
         };
 
         let capture_input_port_ids: Vec<u32> = input_ports
@@ -1991,18 +2129,13 @@ impl PwMultiRecorderProcess {
             for src_port in src_ports {
                 let dst_port_id = capture_input_port_ids[ch_cursor];
                 if let Err(err) = pw_link_ports(src_port.id, dst_port_id).await {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    reader_task.abort();
-                    stderr_task.abort();
-                    return Err(err).with_context(|| {
-                        format!(
-                            "failed linking '{}' port {} to capture channel AUX{}",
-                            node.display_name(),
-                            src_port.id,
-                            ch_cursor
-                        )
-                    });
+                    let msg = format!(
+                        "failed linking '{}' port {} to capture channel AUX{}",
+                        node.display_name(),
+                        src_port.id,
+                        ch_cursor
+                    );
+                    return proc.stop_with(err.context(msg)).await;
                 }
                 ch_cursor += 1;
             }
@@ -2015,9 +2148,7 @@ impl PwMultiRecorderProcess {
                 capture_input_port_ids,
                 sources,
                 spec,
-                child,
-                reader_task,
-                stderr_task,
+                proc,
             },
             rx,
         ))
@@ -2129,17 +2260,7 @@ impl PwMultiRecorderProcess {
             channels = self.spec.channels,
             "Stopping multi-channel pw-record process"
         );
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
-        self.reader_task.abort();
-        self.stderr_task.abort();
-    }
-}
-
-impl Drop for PwMultiRecorderProcess {
-    fn drop(&mut self) {
-        self.reader_task.abort();
-        self.stderr_task.abort();
+        self.proc.stop().await;
     }
 }
 
@@ -2150,21 +2271,19 @@ impl PwRecorderProcess {
     ) -> Result<(Self, mpsc::Receiver<PwStreamEvent>)> {
         let args = build_pw_record_args(node, &spec);
 
-        let mut child = Command::new("pw-record")
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("failed to spawn pw-record")?;
+        let mut proc = PwChild::new(
+            Command::new("pw-record")
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .context("failed to spawn pw-record")?,
+        );
 
-        let (rx, reader_task, stderr_task) = match spawn_pw_record_io_tasks(&mut child, &spec) {
-            Ok(io) => io,
-            Err(err) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(err);
-            }
+        let rx = match spawn_pw_record_io_tasks(&mut proc, &spec) {
+            Ok(rx) => rx,
+            Err(err) => return proc.stop_with(err).await,
         };
 
         Ok((
@@ -2172,9 +2291,7 @@ impl PwRecorderProcess {
                 target_serial: node.serial,
                 node_id: node.id,
                 spec,
-                child,
-                reader_task,
-                stderr_task,
+                proc,
             },
             rx,
         ))
@@ -2186,10 +2303,7 @@ impl PwRecorderProcess {
             serial = self.target_serial,
             "Stopping pw-record process"
         );
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
-        self.reader_task.abort();
-        self.stderr_task.abort();
+        self.proc.stop().await;
     }
 }
 
@@ -2411,6 +2525,80 @@ mod tests {
         assert_eq!(find_matching_node(&ambiguous, "stud").unwrap().id, 11);
         // Exact serial still selects the sink explicitly
         assert_eq!(find_matching_node(&ambiguous, "100").unwrap().id, 10);
+    }
+
+    #[test]
+    fn numeric_target_prefers_serial_and_name_match_prefers_running() {
+        let mk = |id, serial, state| PipeWireNode {
+            id,
+            serial,
+            node_name: "player".to_string(),
+            app_name: "Player".to_string(),
+            binary_name: "player".to_string(),
+            media_name: String::new(),
+            media_class: "Stream/Output/Audio".to_string(),
+            state,
+            native_rate: None,
+            native_channels: None,
+            native_format: None,
+            channel_positions: vec![],
+            channel_volumes: vec![],
+            mute: false,
+        };
+        // node 1 has id 50, node 2 has serial 50: serial wins despite order
+        let nodes = vec![mk(50, 500, NodeState::Idle), mk(7, 50, NodeState::Running)];
+        assert_eq!(find_matching_node(&nodes, "50").unwrap().id, 7);
+        // id fallback when no serial matches
+        assert_eq!(find_matching_node(&nodes, "7").unwrap().id, 7);
+        // two exact matches, idle first: Running wins; substring tier too
+        assert_eq!(find_matching_node(&nodes, "player").unwrap().id, 7);
+        assert_eq!(find_matching_node(&nodes, "play").unwrap().id, 7);
+        // no Running match: first match
+        let idle = vec![mk(1, 10, NodeState::Idle), mk(2, 20, NodeState::Suspended)];
+        assert_eq!(find_matching_node(&idle, "player").unwrap().id, 1);
+    }
+
+    #[test]
+    fn capture_sink_owner_pids_match_role_or_name() {
+        let raw = r#"[
+            {"id": 10, "type": "PipeWire:Interface:Client", "info": {"props": {
+                "application.process.id": 300}}},
+            {"id": 11, "type": "PipeWire:Interface:Client", "info": {"props": {
+                "pipewire.sec.pid": 200}}},
+            {"id": 1, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Audio/Sink", "node.name": "old_name",
+                "pipewire_recorder.role": "capture-sink", "client.id": 10}}},
+            {"id": 2, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Audio/Sink", "node.name": "my_sink",
+                "client.id": 11}}},
+            {"id": 3, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Audio/Sink", "node.name": "other",
+                "application.process.id": 100}}},
+            {"id": 4, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Audio/Sink", "node.name": "my_sink",
+                "pipewire_recorder.role": "capture-sink", "application.process.id": 200}}}
+        ]"#;
+        let objects: Vec<RawPwObject> = serde_json::from_str(raw).unwrap();
+        assert_eq!(capture_sink_owner_pids(&objects, "my_sink"), vec![200, 300]);
+        let sinks = parse_sinks_with_pid(&objects);
+        assert_eq!(sinks[0].1, Some(300));
+        assert_eq!(sinks[1].1, Some(200));
+        // Waiting for our own loopback's PID must not grab a stale/foreign same-named sink.
+        assert!(pick_sink_by_name(sinks.clone(), "my_sink", Some(999)).is_none());
+        assert_eq!(
+            pick_sink_by_name(sinks.clone(), "my_sink", Some(200))
+                .unwrap()
+                .id,
+            2
+        );
+        assert_eq!(
+            pick_sink_by_name(sinks, "my_sink", None).unwrap().node_name,
+            "my_sink"
+        );
+        assert_eq!(
+            proc_parent_pid(std::process::id()),
+            Some(std::os::unix::process::parent_id())
+        );
     }
 
     #[test]

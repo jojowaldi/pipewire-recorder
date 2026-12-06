@@ -332,6 +332,7 @@ pub fn parse_metadata_map(map: &HashMap<String, OwnedValue>) -> Option<TrackMeta
     let length_us = map
         .get("mpris:length")
         .and_then(|v| value_as_u64(v))
+        .filter(|&len| len < i64::MAX as u64)
         .unwrap_or(0);
     let genres = map
         .get("xesam:genre")
@@ -418,9 +419,40 @@ pub async fn find_active_player_bus(
         return Ok(Some(exact.clone()));
     }
 
-    Ok(players
+    let candidates: Vec<String> = players
         .into_iter()
-        .find(|name| matches_mpris_bus_name(name, target_player)))
+        .filter(|name| matches_mpris_bus_name(name, target_player))
+        .collect();
+    if candidates.len() <= 1 {
+        return Ok(candidates.into_iter().next());
+    }
+    Ok(pick_prefix_match(candidates, |name| async move {
+        // a hung player must not stall player discovery; errors count as not playing
+        matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                query_player_snapshot(conn, &name)
+            )
+            .await,
+            Ok(Ok(snap)) if snap.status == PlaybackStatus::Playing
+        )
+    })
+    .await)
+}
+
+/// First candidate for which `is_playing` returns true, else the first candidate.
+async fn pick_prefix_match<F, Fut>(candidates: Vec<String>, mut is_playing: F) -> Option<String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let first = candidates.first().cloned();
+    for name in candidates {
+        if is_playing(name.clone()).await {
+            return Some(name);
+        }
+    }
+    first
 }
 
 pub async fn resolve_name_owner(conn: &Connection, bus_name: &str) -> Result<String> {
@@ -509,6 +541,37 @@ pub async fn set_mpris_volume(conn: &Connection, bus_name: &str, volume: f64) ->
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn prefix_match_prefers_playing_player() {
+        let names = |v: &[&str]| v.iter().map(|n| n.to_string()).collect();
+        assert_eq!(
+            pick_prefix_match(names(&["a.1", "a.2"]), |n| async move { n == "a.2" })
+                .await
+                .as_deref(),
+            Some("a.2")
+        );
+        // Short-circuits once a playing player is found instead of querying remaining candidates.
+        let mut queried = Vec::new();
+        let chosen = pick_prefix_match(names(&["a.1", "a.2"]), |n| {
+            queried.push(n.clone());
+            async move { n == "a.1" }
+        })
+        .await;
+        assert_eq!(chosen.as_deref(), Some("a.1"));
+        assert_eq!(queried, vec!["a.1"]);
+
+        assert_eq!(
+            pick_prefix_match(names(&["a.1", "a.2"]), |_| async { false })
+                .await
+                .as_deref(),
+            Some("a.1")
+        );
+        assert_eq!(
+            pick_prefix_match(Vec::new(), |_| async { true }).await,
+            None
+        );
+    }
+
     #[test]
     fn matches_exact_and_instance_mpris_bus_names() {
         assert!(matches_mpris_bus_name(
@@ -576,6 +639,13 @@ mod tests {
         );
         let ad_meta = parse_metadata_map(&map).unwrap();
         assert!(ad_meta.is_advertisement());
+
+        // Chromium livestream sentinel (i64::MAX) and u64::MAX normalize to unknown (0).
+        for sentinel in [Value::I64(i64::MAX), Value::U64(u64::MAX)] {
+            map.insert("mpris:length".to_string(), sentinel.try_to_owned().unwrap());
+            let live_meta = parse_metadata_map(&map).unwrap();
+            assert_eq!(live_meta.length_us, 0);
+        }
     }
 
     #[test]

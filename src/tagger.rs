@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -14,6 +15,8 @@ use crate::config::{Config, MultiStreamLayout, OutputFormat};
 use crate::enrichment::EnrichedMetadata;
 use crate::mpris::TrackMetadata;
 use crate::pipewire::ChannelSource;
+
+const MAX_COVER_ART_BYTES: u64 = 20 * 1024 * 1024;
 
 pub struct CoverArtCache {
     max_entries: usize,
@@ -176,6 +179,11 @@ async fn convert_webp_to_png(webp_bytes: &[u8]) -> Option<Vec<u8>> {
 
 fn decode_file_url(url: &str) -> Option<PathBuf> {
     let raw = url.strip_prefix("file://")?;
+    // RFC 8089: "file://localhost/path" is the same as "file:///path".
+    let raw = raw
+        .strip_prefix("localhost")
+        .filter(|r| r.starts_with('/'))
+        .unwrap_or(raw);
     let mut bytes = Vec::with_capacity(raw.len());
     let raw_bytes = raw.as_bytes();
     let mut i = 0;
@@ -218,6 +226,15 @@ pub async fn fetch_cover_art(
         let Some(path) = decode_file_url(trimmed) else {
             return Ok(None);
         };
+        let md = tokio::fs::metadata(&path)
+            .await
+            .with_context(|| format!("failed to stat local cover art {}", path.display()))?;
+        if !md.is_file() || md.len() > MAX_COVER_ART_BYTES {
+            anyhow::bail!(
+                "local cover art {} is not a regular file of at most 20 MiB",
+                path.display()
+            );
+        }
         tokio::fs::read(&path)
             .await
             .with_context(|| format!("failed to read local cover art {}", path.display()))?
@@ -230,6 +247,8 @@ pub async fn fetch_cover_art(
                 "--location",
                 "--max-time",
                 "15",
+                "--max-filesize",
+                "20M",
                 trimmed,
             ])
             .stdout(Stdio::piped())
@@ -360,7 +379,7 @@ pub fn resolve_multi_stream_plan(
                     MultiStreamEncodingPlan::MultiTrackMka,
                     Some(format!(
                         "{} supports at most {max_channels} channels ({total_channels} captured); falling back to multi-track .mka (lossless FLAC per track)",
-                        format.as_str().to_ascii_uppercase()
+                        format.extension().to_ascii_uppercase()
                     )),
                 )
             } else {
@@ -368,7 +387,7 @@ pub fn resolve_multi_stream_plan(
                     MultiStreamEncodingPlan::SeparateChannels(OutputFormat::Wav),
                     Some(format!(
                         "{} supports at most {max_channels} channels ({total_channels} captured); falling back to multi-channel WAV (WAVEFORMATEXTENSIBLE)",
-                        format.as_str().to_ascii_uppercase()
+                        format.extension().to_ascii_uppercase()
                     )),
                 )
             }
@@ -404,6 +423,15 @@ fn format_channel_range(indices: &[u16]) -> String {
     }
 }
 
+fn source_display_name(src: &ChannelSource) -> String {
+    let name = sanitize_tag_value(&src.display_name);
+    if name.is_empty() {
+        sanitize_tag_value(&src.target)
+    } else {
+        name
+    }
+}
+
 pub fn format_stream_layout_tag(sources: &[ChannelSource]) -> Option<String> {
     let mut parts = Vec::new();
     for src in sources {
@@ -411,12 +439,7 @@ pub fn format_stream_layout_tag(sources: &[ChannelSource]) -> Option<String> {
             continue;
         }
         let range = format_channel_range(&src.channel_indices);
-        let name = sanitize_tag_value(&src.display_name);
-        let display = if name.is_empty() {
-            sanitize_tag_value(&src.target)
-        } else {
-            name
-        };
+        let display = source_display_name(src);
         let names = if src.channel_names.len() == src.channel_indices.len() {
             src.channel_names
                 .iter()
@@ -445,12 +468,7 @@ pub fn build_channel_source_tags(sources: &[ChannelSource]) -> Vec<(String, Stri
         tags.push(("STREAM_LAYOUT".to_string(), layout));
     }
     for src in sources {
-        let name = sanitize_tag_value(&src.display_name);
-        let display = if name.is_empty() {
-            sanitize_tag_value(&src.target)
-        } else {
-            name
-        };
+        let display = source_display_name(src);
         for (i, &ch_idx) in src.channel_indices.iter().enumerate() {
             let ch_name = src
                 .channel_names
@@ -489,7 +507,7 @@ pub fn check_format_requirements(format: OutputFormat) -> Result<()> {
             if !binary_in_path("ffmpeg") {
                 anyhow::bail!(
                     "output format '{}' requires 'ffmpeg' to be installed and on PATH",
-                    format.as_str()
+                    format.extension()
                 );
             }
             Ok(())
@@ -549,6 +567,58 @@ struct ResolvedTags {
 }
 
 impl ResolvedTags {
+    /// (ffmpeg key, Vorbis comment key, values) per tag, shared by the ffmpeg and FLAC paths.
+    fn into_tag_list(self) -> Vec<(&'static str, &'static str, Vec<String>)> {
+        fn one(v: Option<String>) -> Vec<String> {
+            v.into_iter().collect()
+        }
+        fn num(v: Option<u32>) -> Vec<String> {
+            v.map(|n| n.to_string()).into_iter().collect()
+        }
+        vec![
+            ("title", "TITLE", one(self.title)),
+            ("artist", "ARTIST", self.artists),
+            ("album", "ALBUM", one(self.album)),
+            ("album_artist", "ALBUMARTIST", self.album_artists),
+            ("track", "TRACKNUMBER", num(self.track_number)),
+            ("disc", "DISCNUMBER", num(self.disc_number)),
+            ("date", "DATE", one(self.date)),
+            ("genre", "GENRE", self.genres),
+            ("composer", "COMPOSER", self.composers),
+            ("lyricist", "LYRICIST", self.lyricists),
+            ("lyrics", "LYRICS", one(self.lyrics)),
+            (
+                "UNSYNCEDLYRICS",
+                "UNSYNCEDLYRICS",
+                one(self.unsynced_lyrics),
+            ),
+            ("bpm", "BPM", num(self.bpm)),
+            ("comment", "COMMENT", self.comments),
+            ("SOURCE_URL", "SOURCE_URL", one(self.source_url)),
+            ("ORIGINALDATE", "ORIGINALDATE", one(self.original_date)),
+            ("TRACKTOTAL", "TRACKTOTAL", num(self.track_total)),
+            ("DISCTOTAL", "DISCTOTAL", num(self.disc_total)),
+            ("ISRC", "ISRC", one(self.isrc)),
+            ("LABEL", "LABEL", one(self.label)),
+            (
+                "MUSICBRAINZ_TRACKID",
+                "MUSICBRAINZ_TRACKID",
+                one(self.musicbrainz_track_id),
+            ),
+            (
+                "MUSICBRAINZ_ALBUMID",
+                "MUSICBRAINZ_ALBUMID",
+                one(self.musicbrainz_album_id),
+            ),
+            (
+                "MUSICBRAINZ_ARTISTID",
+                "MUSICBRAINZ_ARTISTID",
+                one(self.musicbrainz_artist_id),
+            ),
+            ("TRACK_ID", "TRACK_ID", one(self.track_id)),
+        ]
+    }
+
     fn from_metadata(meta: &TrackMetadata, enriched: Option<&EnrichedMetadata>) -> Self {
         let artists = sanitize_list(&meta.artists);
         let mut album_artists = sanitize_list(&meta.album_artists);
@@ -750,6 +820,17 @@ pub async fn encode_and_tag_audio_with_layout(
     Ok(plan)
 }
 
+fn unique_tmp_suffix() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )
+}
+
 fn resolve_output_parent(output_path: &Path) -> &Path {
     match output_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -776,14 +857,7 @@ pub async fn encode_and_tag_audio_with_plan(
         .await
         .with_context(|| format!("failed to create directory {}", parent.display()))?;
 
-    let unique = format!(
-        "{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
+    let unique = unique_tmp_suffix();
     let ext = plan.extension();
     let tmp_output = parent.join(format!(".tmp-{unique}.{ext}"));
 
@@ -856,15 +930,16 @@ pub async fn encode_and_tag_audio_with_plan(
         return Err(err);
     }
 
-    tokio::fs::rename(&tmp_output, output_path)
-        .await
-        .with_context(|| {
+    if let Err(err) = tokio::fs::rename(&tmp_output, output_path).await {
+        let _ = tokio::fs::remove_file(&tmp_output).await;
+        return Err(err).with_context(|| {
             format!(
                 "failed to move {} to {}",
                 tmp_output.display(),
                 output_path.display()
             )
-        })?;
+        });
+    }
 
     Ok(())
 }
@@ -917,6 +992,57 @@ async fn encode_single_stream_to_temp(
             )
             .await
         }
+    }
+}
+
+/// Spawn `program`, stream `pcm_bytes` to its stdin and fail with its stderr on non-zero exit.
+async fn run_encoder(
+    program: &str,
+    args: &[String],
+    pcm_bytes: &[u8],
+    what: &str,
+    failed_msg: &str,
+) -> Result<()> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("failed to spawn {what}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .with_context(|| format!("{program} missing stdin pipe"))?;
+    let write_stdin = async {
+        write_raw_pcm_chunks(&mut stdin, pcm_bytes)
+            .await
+            .with_context(|| format!("failed writing PCM samples to {program} stdin"))?;
+        stdin.shutdown().await?;
+        drop(stdin);
+        Ok::<(), anyhow::Error>(())
+    };
+    let (write_res, out) = tokio::join!(write_stdin, child.wait_with_output());
+    let out = out.with_context(|| format!("failed waiting for {what}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("{failed_msg} failed ({}): {}", out.status, stderr.trim());
+    }
+    write_res
+}
+
+/// FLAC cannot take IEEE float; convert F32 to packed 24-bit signed LE, keeping full mantissa precision.
+fn f32_to_s24_if_needed<'a>(pcm_bytes: &'a [u8], spec: &PcmSpec) -> (Cow<'a, [u8]>, PcmSpec) {
+    if spec.format == SampleFormat::F32 {
+        let spec = PcmSpec {
+            format: SampleFormat::S24,
+            ..spec.clone()
+        };
+        (Cow::Owned(convert_f32le_to_s24le(pcm_bytes)), spec)
+    } else {
+        (Cow::Borrowed(pcm_bytes), spec.clone())
     }
 }
 
@@ -1224,48 +1350,12 @@ fn collect_ffmpeg_tags(
     meta: &TrackMetadata,
     enriched: Option<&EnrichedMetadata>,
 ) -> Vec<(&'static str, String)> {
-    fn push_opt(tags: &mut Vec<(&'static str, String)>, key: &'static str, val: Option<String>) {
-        if let Some(v) = val {
-            tags.push((key, v));
-        }
-    }
-    fn push_joined(tags: &mut Vec<(&'static str, String)>, key: &'static str, vals: &[String]) {
-        if !vals.is_empty() {
-            tags.push((key, vals.join("; ")));
-        }
-    }
-
-    let t = ResolvedTags::from_metadata(meta, enriched);
-    let mut tags = Vec::new();
-    push_opt(&mut tags, "title", t.title);
-    push_joined(&mut tags, "artist", &t.artists);
-    push_opt(&mut tags, "album", t.album);
-    push_joined(&mut tags, "album_artist", &t.album_artists);
-    push_opt(&mut tags, "track", t.track_number.map(|n| n.to_string()));
-    push_opt(&mut tags, "disc", t.disc_number.map(|n| n.to_string()));
-    push_opt(&mut tags, "date", t.date);
-    push_joined(&mut tags, "genre", &t.genres);
-    push_joined(&mut tags, "composer", &t.composers);
-    push_joined(&mut tags, "lyricist", &t.lyricists);
-    push_opt(&mut tags, "bpm", t.bpm.map(|n| n.to_string()));
-    push_joined(&mut tags, "comment", &t.comments);
-    push_opt(&mut tags, "SOURCE_URL", t.source_url);
-    push_opt(&mut tags, "ORIGINALDATE", t.original_date);
-    push_opt(
-        &mut tags,
-        "TRACKTOTAL",
-        t.track_total.map(|n| n.to_string()),
-    );
-    push_opt(&mut tags, "DISCTOTAL", t.disc_total.map(|n| n.to_string()));
-    push_opt(&mut tags, "ISRC", t.isrc);
-    push_opt(&mut tags, "LABEL", t.label);
-    push_opt(&mut tags, "MUSICBRAINZ_TRACKID", t.musicbrainz_track_id);
-    push_opt(&mut tags, "MUSICBRAINZ_ALBUMID", t.musicbrainz_album_id);
-    push_opt(&mut tags, "MUSICBRAINZ_ARTISTID", t.musicbrainz_artist_id);
-    push_opt(&mut tags, "lyrics", t.lyrics);
-    push_opt(&mut tags, "UNSYNCEDLYRICS", t.unsynced_lyrics);
-    push_opt(&mut tags, "TRACK_ID", t.track_id);
-    tags
+    ResolvedTags::from_metadata(meta, enriched)
+        .into_tag_list()
+        .into_iter()
+        .filter(|(_, _, vals)| !vals.is_empty())
+        .map(|(key, _, vals)| (key, vals.join("; ")))
+        .collect()
 }
 
 fn escape_ffmetadata_value(val: &str) -> String {
@@ -1506,56 +1596,21 @@ async fn write_temp_ffmpeg_and_tags(
         extra_tags,
     );
 
-    let spawn_res = Command::new("ffmpeg")
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("failed to spawn ffmpeg encoder");
-
-    let mut child = match spawn_res {
-        Ok(c) => c,
-        Err(err) => {
-            if let Some(ref cp) = cover_tmp_path {
-                let _ = tokio::fs::remove_file(cp).await;
-            }
-            if let Some(ref mp) = meta_tmp_path {
-                let _ = tokio::fs::remove_file(mp).await;
-            }
-            return Err(err);
-        }
-    };
-
-    let mut stdin = child.stdin.take().context("ffmpeg missing stdin pipe")?;
-    let write_stdin = async {
-        write_raw_pcm_chunks(&mut stdin, pcm_bytes)
-            .await
-            .context("failed writing PCM samples to ffmpeg stdin")?;
-        stdin.shutdown().await?;
-        drop(stdin);
-        Ok::<(), anyhow::Error>(())
-    };
-    let (write_res, ffmpeg_out) = tokio::join!(write_stdin, child.wait_with_output());
+    let res = run_encoder(
+        "ffmpeg",
+        &args,
+        pcm_bytes,
+        "ffmpeg encoder",
+        &format!("ffmpeg encoding ({})", format.extension()),
+    )
+    .await;
     if let Some(ref cp) = cover_tmp_path {
         let _ = tokio::fs::remove_file(cp).await;
     }
     if let Some(ref mp) = meta_tmp_path {
         let _ = tokio::fs::remove_file(mp).await;
     }
-
-    let ffmpeg_out = ffmpeg_out.context("failed waiting for ffmpeg encoder")?;
-    if !ffmpeg_out.status.success() {
-        let stderr = String::from_utf8_lossy(&ffmpeg_out.stderr);
-        anyhow::bail!(
-            "ffmpeg encoding ({}) failed ({}): {}",
-            format.as_str(),
-            ffmpeg_out.status,
-            stderr.trim()
-        );
-    }
-    write_res?;
+    res?;
 
     Ok(())
 }
@@ -1690,14 +1745,7 @@ pub fn build_multitrack_mka_args(
             args.push(pcm_fallback_codec.to_string());
         }
 
-        let track_title = {
-            let cleaned = sanitize_tag_value(&src.display_name);
-            if cleaned.is_empty() {
-                sanitize_tag_value(&src.target)
-            } else {
-                cleaned
-            }
-        };
+        let track_title = source_display_name(src);
         if !track_title.is_empty() {
             args.push(format!("-metadata:s:a:{track_idx}"));
             args.push(format!("title={track_title}"));
@@ -1731,52 +1779,19 @@ async fn write_temp_multitrack_mka(
     sources: &[ChannelSource],
 ) -> Result<()> {
     // Convert F32 PCM to packed 24-bit integer so every FLAC track inside .mka stays lossless
-    let converted_s24;
-    let (effective_bytes, effective_spec);
-    if spec.format == SampleFormat::F32 {
-        converted_s24 = convert_f32le_to_s24le(pcm_bytes);
-        effective_bytes = converted_s24.as_slice();
-        effective_spec = PcmSpec {
-            format: SampleFormat::S24,
-            ..spec.clone()
-        };
-    } else {
-        effective_bytes = pcm_bytes;
-        effective_spec = spec.clone();
-    }
+    let (effective_bytes, effective_spec) = f32_to_s24_if_needed(pcm_bytes, spec);
 
     let args =
         build_multitrack_mka_args(&effective_spec, meta, enriched, config, tmp_output, sources)?;
 
-    let mut child = Command::new("ffmpeg")
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("failed to spawn ffmpeg for multi-track .mka encoding")?;
-
-    let mut stdin = child.stdin.take().context("ffmpeg missing stdin pipe")?;
-    let write_stdin = async {
-        write_raw_pcm_chunks(&mut stdin, effective_bytes)
-            .await
-            .context("failed writing PCM samples to ffmpeg stdin")?;
-        stdin.shutdown().await?;
-        drop(stdin);
-        Ok::<(), anyhow::Error>(())
-    };
-    let (write_res, ffmpeg_out) = tokio::join!(write_stdin, child.wait_with_output());
-    let ffmpeg_out = ffmpeg_out.context("failed waiting for ffmpeg multi-track encoder")?;
-    if !ffmpeg_out.status.success() {
-        let stderr = String::from_utf8_lossy(&ffmpeg_out.stderr);
-        anyhow::bail!(
-            "ffmpeg multi-track .mka encoding failed ({}): {}",
-            ffmpeg_out.status,
-            stderr.trim()
-        );
-    }
-    write_res?;
+    run_encoder(
+        "ffmpeg",
+        &args,
+        &effective_bytes,
+        "ffmpeg multi-track encoder",
+        "ffmpeg multi-track .mka encoding",
+    )
+    .await?;
 
     Ok(())
 }
@@ -1830,114 +1845,32 @@ async fn write_temp_flac_and_tags(
 ) -> Result<()> {
     // If output format was switched to FLAC mid-recording while buffering IEEE float PCM,
     // convert F32 -> packed 24-bit signed LE (preserving full 24-bit float mantissa precision).
-    let converted_s24;
-    let (effective_bytes, effective_spec);
     if spec.format == SampleFormat::F32 {
         warn!(
             rate = spec.sample_rate,
             channels = spec.channels,
             "Converting in-flight F32 PCM buffer to 24-bit signed LE for FLAC encoding"
         );
-        converted_s24 = convert_f32le_to_s24le(pcm_bytes);
-        effective_bytes = converted_s24.as_slice();
-        effective_spec = PcmSpec {
-            format: SampleFormat::S24,
-            ..spec.clone()
-        };
-    } else {
-        effective_bytes = pcm_bytes;
-        effective_spec = spec.clone();
     }
+    let (effective_bytes, effective_spec) = f32_to_s24_if_needed(pcm_bytes, spec);
 
     let (flac_args, bps) = build_flac_args(&effective_spec, config, tmp_flac)?;
 
-    let mut child = Command::new("flac")
-        .args(&flac_args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("failed to spawn flac encoder")?;
+    run_encoder(
+        "flac",
+        &flac_args,
+        &effective_bytes,
+        "flac encoder",
+        "flac encoding",
+    )
+    .await?;
 
-    let mut stdin = child.stdin.take().context("flac missing stdin pipe")?;
-    let write_stdin = async {
-        write_raw_pcm_chunks(&mut stdin, effective_bytes)
-            .await
-            .context("failed writing PCM samples to flac stdin")?;
-        stdin.shutdown().await?;
-        drop(stdin);
-        Ok::<(), anyhow::Error>(())
-    };
-    let (write_res, flac_out) = tokio::join!(write_stdin, child.wait_with_output());
-    let flac_out = flac_out.context("failed waiting for flac encoder")?;
-    if !flac_out.status.success() {
-        let stderr = String::from_utf8_lossy(&flac_out.stderr);
-        anyhow::bail!(
-            "flac encoding failed ({}): {}",
-            flac_out.status,
-            stderr.trim()
-        );
-    }
-    write_res?;
-
-    fn push_opt(tag_args: &mut Vec<String>, key: &str, val: Option<String>) {
-        if let Some(v) = val {
-            tag_args.push(format!("--set-tag={key}={v}"));
-        }
-    }
-    fn push_many(tag_args: &mut Vec<String>, key: &str, vals: &[String]) {
+    let mut tag_args: Vec<String> = vec!["--remove-all-tags".to_string()];
+    for (_, key, vals) in ResolvedTags::from_metadata(meta, enriched).into_tag_list() {
         for v in vals {
             tag_args.push(format!("--set-tag={key}={v}"));
         }
     }
-
-    let t = ResolvedTags::from_metadata(meta, enriched);
-    let mut tag_args: Vec<String> = vec!["--remove-all-tags".to_string()];
-    push_opt(&mut tag_args, "TITLE", t.title);
-    push_many(&mut tag_args, "ARTIST", &t.artists);
-    push_opt(&mut tag_args, "ALBUM", t.album);
-    push_many(&mut tag_args, "ALBUMARTIST", &t.album_artists);
-    push_opt(
-        &mut tag_args,
-        "TRACKNUMBER",
-        t.track_number.map(|n| n.to_string()),
-    );
-    push_opt(
-        &mut tag_args,
-        "DISCNUMBER",
-        t.disc_number.map(|n| n.to_string()),
-    );
-    push_opt(&mut tag_args, "DATE", t.date);
-    push_many(&mut tag_args, "GENRE", &t.genres);
-    push_many(&mut tag_args, "COMPOSER", &t.composers);
-    push_many(&mut tag_args, "LYRICIST", &t.lyricists);
-    push_opt(&mut tag_args, "LYRICS", t.lyrics);
-    push_opt(&mut tag_args, "UNSYNCEDLYRICS", t.unsynced_lyrics);
-    push_opt(&mut tag_args, "BPM", t.bpm.map(|n| n.to_string()));
-    push_many(&mut tag_args, "COMMENT", &t.comments);
-    push_opt(&mut tag_args, "SOURCE_URL", t.source_url);
-    push_opt(&mut tag_args, "ORIGINALDATE", t.original_date);
-    push_opt(
-        &mut tag_args,
-        "TRACKTOTAL",
-        t.track_total.map(|n| n.to_string()),
-    );
-    push_opt(
-        &mut tag_args,
-        "DISCTOTAL",
-        t.disc_total.map(|n| n.to_string()),
-    );
-    push_opt(&mut tag_args, "ISRC", t.isrc);
-    push_opt(&mut tag_args, "LABEL", t.label);
-    push_opt(&mut tag_args, "MUSICBRAINZ_TRACKID", t.musicbrainz_track_id);
-    push_opt(&mut tag_args, "MUSICBRAINZ_ALBUMID", t.musicbrainz_album_id);
-    push_opt(
-        &mut tag_args,
-        "MUSICBRAINZ_ARTISTID",
-        t.musicbrainz_artist_id,
-    );
-    push_opt(&mut tag_args, "TRACK_ID", t.track_id);
     for (key, val) in extra_tags {
         let clean = sanitize_tag_value(val);
         if !clean.is_empty() {
@@ -2007,6 +1940,50 @@ async fn write_temp_flac_and_tags(
     }
 
     Ok(())
+}
+
+/// Delete encoder leftovers (`.tmp-*`, `.tmp-cover-*`, `.tmp-meta-*`) older than `max_age`
+/// anywhere under `dir`, e.g. after a crash mid-encode. Never follows symlinks.
+pub async fn sweep_stale_temp_files(dir: &Path, max_age: Duration) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let mut entries = match tokio::fs::read_dir(&current).await {
+            Ok(entries) => entries,
+            Err(err) => {
+                debug!(path = %current.display(), error = %err, "Temp sweep skipping directory");
+                continue;
+            }
+        };
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(err) => {
+                    debug!(path = %current.display(), error = %err, "Temp sweep stopped reading directory");
+                    break;
+                }
+            };
+            let path = entry.path();
+            // DirEntry::metadata does not traverse symlinks.
+            let Ok(md) = entry.metadata().await else {
+                continue;
+            };
+            if md.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let stale = md.is_file()
+                && entry.file_name().to_string_lossy().starts_with(".tmp-")
+                && md
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age > max_age);
+            if stale && let Err(err) = tokio::fs::remove_file(&path).await {
+                debug!(path = %path.display(), error = %err, "Temp sweep failed removing file");
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2285,14 +2262,7 @@ pub async fn retag_flac_in_place(
     if let Some(bytes) = cover_bytes
         && let Some(ext @ ("jpg" | "png")) = detect_image_extension(bytes)
     {
-        let unique = format!(
-            "{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
+        let unique = unique_tmp_suffix();
         let cover_path =
             std::env::temp_dir().join(format!("pipewire-recorder-retag-cover-{unique}.{ext}"));
         tokio::fs::write(&cover_path, bytes)
@@ -2831,7 +2801,11 @@ mod tests {
             .await
             .unwrap();
             let file_meta = std::fs::metadata(&out).unwrap();
-            assert!(file_meta.len() > 200, "encoded {} too small", fmt.as_str());
+            assert!(
+                file_meta.len() > 200,
+                "encoded {} too small",
+                fmt.extension()
+            );
 
             if binary_in_path("ffprobe") {
                 let probe = std::process::Command::new("ffprobe")
@@ -2842,32 +2816,32 @@ mod tests {
                 assert!(
                     probe.status.success(),
                     "ffprobe failed for {}",
-                    fmt.as_str()
+                    fmt.extension()
                 );
                 let text = String::from_utf8_lossy(&probe.stdout);
                 let text_lc = text.to_ascii_lowercase();
                 assert!(
                     text.contains("Encoded Song = Part; 1"),
                     "missing title in {}: {}",
-                    fmt.as_str(),
+                    fmt.extension(),
                     text
                 );
                 assert!(
                     text_lc.contains("tag:album_artist=encoded artist"),
                     "missing album_artist fallback in {}: {}",
-                    fmt.as_str(),
+                    fmt.extension(),
                     text
                 );
                 assert!(
                     text_lc.contains("tag:genre=synthwave"),
                     "missing genre in {}: {}",
-                    fmt.as_str(),
+                    fmt.extension(),
                     text
                 );
                 assert!(
                     text.contains("DISPOSITION:attached_pic=1"),
                     "missing attached_pic in {}: {}",
-                    fmt.as_str(),
+                    fmt.extension(),
                     text
                 );
             }
@@ -4275,5 +4249,59 @@ mod tests {
             .expect("Opus 48 kHz mono with 320k default should encode cleanly via 256k clamp");
             assert!(std::fs::metadata(&out_opus_mono).unwrap().len() > 0);
         }
+    }
+
+    #[test]
+    fn file_url_accepts_localhost_authority() {
+        assert_eq!(
+            decode_file_url("file://localhost/tmp/a%20b.png"),
+            Some(PathBuf::from("/tmp/a b.png"))
+        );
+        assert_eq!(
+            decode_file_url("file:///tmp/c.png"),
+            Some(PathBuf::from("/tmp/c.png"))
+        );
+    }
+
+    #[tokio::test]
+    async fn local_cover_art_rejects_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Mutex::new(CoverArtCache::default());
+        let url = format!("file://{}", dir.path().display());
+        assert!(fetch_cover_art(&url, &cache).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sweep_removes_only_stale_tmp_files_without_following_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        let make = |path: &Path, stale: bool| {
+            let f = std::fs::File::create(path).unwrap();
+            if stale {
+                f.set_modified(old).unwrap();
+            }
+        };
+        let sub = dir.path().join("Artist/Album");
+        std::fs::create_dir_all(&sub).unwrap();
+        let stale_tmp = sub.join(".tmp-123-456.flac");
+        let stale_cover = dir.path().join(".tmp-cover-123-456.png");
+        let fresh_tmp = sub.join(".tmp-789.flac");
+        let old_song = sub.join("01 - Song.flac");
+        let outside_tmp = outside.path().join(".tmp-999.flac");
+        make(&stale_tmp, true);
+        make(&stale_cover, true);
+        make(&fresh_tmp, false);
+        make(&old_song, true);
+        make(&outside_tmp, true);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+
+        sweep_stale_temp_files(dir.path(), Duration::from_secs(3600)).await;
+
+        assert!(!stale_tmp.exists());
+        assert!(!stale_cover.exists());
+        assert!(fresh_tmp.exists());
+        assert!(old_song.exists());
+        assert!(outside_tmp.exists());
     }
 }

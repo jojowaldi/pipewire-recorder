@@ -160,10 +160,6 @@ impl OutputFormat {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
-        self.extension()
-    }
-
     pub fn is_known_extension(ext: &str) -> bool {
         matches!(
             ext.to_ascii_lowercase().as_str(),
@@ -184,7 +180,7 @@ impl OutputFormat {
 
 impl std::fmt::Display for OutputFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(self.extension())
     }
 }
 
@@ -650,7 +646,7 @@ impl Config {
         custom_path: Option<&Path>,
     ) -> Result<(Self, PathBuf)> {
         if let Some(path) = custom_path {
-            let expanded = expand_path_str(path.to_string_lossy().as_ref());
+            let expanded = expand_path(path.to_string_lossy().as_ref());
             let cfg = Self::load_from_path(&expanded)?;
             return Ok((cfg, expanded));
         }
@@ -685,9 +681,9 @@ impl Config {
         let cfg = match ext.as_deref() {
             Some("json") => serde_json::from_str::<Self>(&raw)
                 .with_context(|| format!("failed to parse JSON config {}", path.display()))?,
-            Some("yaml") | Some("yml") => serde_yaml::from_str::<Self>(&raw)
+            Some("yaml") | Some("yml") => serde_yaml_ng::from_str::<Self>(&raw)
                 .with_context(|| format!("failed to parse YAML config {}", path.display()))?,
-            _ => serde_yaml::from_str::<Self>(&raw)
+            _ => serde_yaml_ng::from_str::<Self>(&raw)
                 .or_else(|_| serde_json::from_str::<Self>(&raw))
                 .with_context(|| format!("failed to parse config {}", path.display()))?,
         };
@@ -699,11 +695,6 @@ impl Config {
         if path.exists() && !force {
             anyhow::bail!("config file already exists at {}", path.display());
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create config directory {}", parent.display())
-            })?;
-        }
 
         let content = match format {
             ConfigFormat::Yaml => DEFAULT_YAML_WITH_COMMENTS.to_string(),
@@ -714,37 +705,50 @@ impl Config {
             }
         };
 
-        std::fs::write(path, content)
-            .with_context(|| format!("failed to write config file {}", path.display()))?;
-        Ok(())
+        crate::index::atomic_write(path, content.as_bytes())
+            .with_context(|| format!("failed to write config file {}", path.display()))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create config directory {}", parent.display())
-            })?;
-        }
-
-        let ext = path
+        let link_ext = path
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
+        // Symlinked config (stow/chezmoi): write through to the target so the link survives.
+        // A Nix store or read-only target (Home Manager) is managed elsewhere: refuse.
+        let resolved;
+        let path = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            resolved = std::fs::canonicalize(path)
+                .with_context(|| format!("failed to resolve config symlink {}", path.display()))?;
+            let read_only = resolved.starts_with("/nix/store")
+                || std::fs::metadata(&resolved).is_ok_and(|m| m.permissions().readonly());
+            if read_only {
+                anyhow::bail!(
+                    "config file {} links to read-only {} (managed externally, e.g. by Home Manager); edit its source instead",
+                    path.display(),
+                    resolved.display()
+                );
+            }
+            resolved.as_path()
+        } else {
+            path
+        };
+        let ext = link_ext.or_else(|| {
+            path.extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+        });
 
         let mut content = match ext.as_deref() {
             Some("json") => serde_json::to_string_pretty(self)?,
-            _ => serde_yaml::to_string(self)?,
+            _ => serde_yaml_ng::to_string(self)?,
         };
         if !content.ends_with('\n') {
             content.push('\n');
         }
 
-        let tmp_path = path.with_extension(format!("{}.tmp", ext.as_deref().unwrap_or("yaml")));
-        std::fs::write(&tmp_path, content)
-            .with_context(|| format!("failed to write temp config {}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, path)
-            .with_context(|| format!("failed to commit config file {}", path.display()))?;
-        Ok(())
+        crate::index::atomic_write(path, content.as_bytes())
+            .with_context(|| format!("failed to write config file {}", path.display()))
     }
 
     pub fn update_on_disk<T>(path: &Path, f: impl FnOnce(&mut Self) -> T) -> Result<T> {
@@ -865,10 +869,6 @@ pub fn language_code(value: &str) -> String {
 
 pub fn expand_path(raw: &str) -> PathBuf {
     expand_path_with_home(raw, dirs::home_dir().as_deref())
-}
-
-fn expand_path_str(raw: &str) -> PathBuf {
-    expand_path(raw)
 }
 
 pub fn expand_path_with_home(raw: &str, home: Option<&Path>) -> PathBuf {
@@ -1043,6 +1043,41 @@ mod tests {
         cfg.save(&json_path).unwrap();
         let reloaded_json = Config::load_from_path(&json_path).unwrap();
         assert!(!reloaded_json.enrichment.enabled);
+    }
+
+    #[test]
+    fn save_writes_through_symlink_and_refuses_read_only_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles-config.yaml");
+        std::fs::write(&target, "enabled: true\n").unwrap();
+        let link = dir.path().join("config.yaml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        Config::default().save(&link).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_ne!(std::fs::read_to_string(&target).unwrap(), "enabled: true\n");
+
+        let before = std::fs::read_to_string(&target).unwrap();
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&target, perms).unwrap();
+        let err = Config::default().save(&link).unwrap_err();
+        assert!(err.to_string().contains("read-only"), "{err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+
+        // JSON symlink pointing to an extensionless dotfiles target must still save as JSON
+        let json_target = dir.path().join("dotfiles-config");
+        std::fs::write(&json_target, "{}\n").unwrap();
+        let json_link = dir.path().join("config.json");
+        std::os::unix::fs::symlink(&json_target, &json_link).unwrap();
+        Config::default().save(&json_link).unwrap();
+        let reloaded = Config::load_from_path(&json_link).unwrap();
+        assert_eq!(reloaded, Config::default());
     }
 
     #[test]
