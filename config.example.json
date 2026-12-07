@@ -48,7 +48,8 @@
     "trim_silence": false,
     "silence_threshold_db": -60.0,
     "max_trim_ms": 1500,
-    "idle_timeout_secs": 15
+    "idle_timeout_secs": 15,
+    "pre_roll_ms": 0
   },
   "enrichment": {
     "enabled": false,

@@ -1724,7 +1724,7 @@ pub async fn enforce_node_unity_volume(node: &PipeWireNode) -> Result<()> {
 
 #[derive(Debug)]
 pub enum PwStreamEvent {
-    Bytes(Vec<u8>),
+    Bytes(Vec<u8>, Instant),
     Ended(Option<String>),
 }
 
@@ -2024,9 +2024,13 @@ fn spawn_pw_record_io_tasks(
                     break;
                 }
                 Ok(n) => {
+                    let captured_at = Instant::now();
                     if let Some(chunk) =
                         decode_pw_record_wire_chunk(&mut pending, &buf[..n], &spec_owned)
-                        && tx.send(PwStreamEvent::Bytes(chunk)).await.is_err()
+                        && tx
+                            .send(PwStreamEvent::Bytes(chunk, captured_at))
+                            .await
+                            .is_err()
                     {
                         break;
                     }

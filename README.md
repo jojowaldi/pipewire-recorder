@@ -204,6 +204,10 @@ path_template: "{artist}/{album}/{track_number} - {title}.flac"
 
 Supported placeholders: `{artist}`, `{album}`, `{album_artist}`, `{track_number}`, `{disc_number}`, `{title}`, `{year}`, `{ext}`. When using the default `.flac` template with another `audio.format`, the file extension is automatically adjusted.
 
+### Pre-Roll (late `Playing` announcements)
+
+Some players announce a new track a few hundred ms after its audio has started. With `audio.pre_roll_ms` (e.g. `1500`, max `5000`, default `0` = off) the daemon keeps that much recent audio while `pw-record` is attached and prepends the missed part (up to the reported start position) to the new track. Recoverable audio also counts toward `completeness.max_start_offset_ms`: a track announced 3 s in with 1.5 s of pre-roll is treated as starting ~1.5 s late and is not skipped. Only audio captured after the previous track's predicted end (from its last known position and length) is ever prepended, so a stale position report at a track change cannot pull in the end of the previous track.
+
 ---
 
 ## CLI Reference
@@ -248,6 +252,7 @@ pipewire-recorder verify-index         # Prune entries whose FLAC files no longe
 | `--virtual-sink[=true\|false]` | Override `stream.virtual_sink.enabled` |
 | `--enforce-unity-volume[=true\|false]` | Override `stream.enforce_unity_volume` |
 | `--track-end-grace-ms <MS>` | Override `completeness.track_end_grace_ms` (0 = off) |
+| `--pre-roll-ms <MS>` | Override `audio.pre_roll_ms` (0 = off, clamped to 5000) |
 | `--output-format <FMT>` | One-shot override for `audio.format` (`flac`, `mp3`, `opus`, `ogg`, `m4a`, `wav`) |
 | `--enrichment[=true\|false]` | One-shot override for `enrichment.enabled` |
 | `--musicbrainz[=true\|false]` | One-shot override for `enrichment.musicbrainz` (MusicBrainz + Cover Art Archive) |
@@ -264,7 +269,7 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 
 ### Events (`stdout`, daemon → client)
 
-- `{"type":"snapshot", ...}` — Full state snapshot emitted on startup, state changes, and once per second while recording (`recording_enabled`, `capturing`, `output_dir`, `output_format`, `bitrate_kbps`, `mpris_player`, `pipewire_target`, `enforce_unity_volume`, `track_end_grace_ms`, `language`, `enrichment_enabled`, `musicbrainz`, `lrclib`, `deezer_itunes`, `player`, `pw_node`, `virtual_sink`, `track`, `index_count`).
+- `{"type":"snapshot", ...}` — Full state snapshot emitted on startup, state changes, and once per second while recording (`recording_enabled`, `capturing`, `output_dir`, `output_format`, `bitrate_kbps`, `mpris_player`, `pipewire_target`, `enforce_unity_volume`, `track_end_grace_ms`, `pre_roll_ms`, `language`, `enrichment_enabled`, `musicbrainz`, `lrclib`, `deezer_itunes`, `player`, `pw_node`, `virtual_sink`, `track`, `index_count`).
 - `{"type":"track_saved","entry":{...},"index_count":42}` — Emitted after a complete track is encoded, tagged, and indexed.
 - `{"type":"recent_tracks","entries":[...],"total":42}` — Most recently recorded tracks (newest first).
 
@@ -287,6 +292,7 @@ Entries in `track_saved` and `recent_tracks` look like `{"track_id":"...","title
 - `{"cmd":"set_enrichment_providers","musicbrainz":true,"lrclib":true,"deezer_itunes":false}` — Toggle and persist individual enrichment providers; left-out fields stay unchanged.
 - `{"cmd":"set_target","mpris_player":"vlc","pipewire_target":"vlc"}` — Switch and persist target player and PipeWire stream live.
 - `{"cmd":"set_track_end_grace","track_end_grace_ms":3000}` — Update and persist `completeness.track_end_grace_ms` live (0 disables it).
+- `{"cmd":"set_pre_roll","pre_roll_ms":1500}` — Update and persist `audio.pre_roll_ms` live (clamped to 0..=5000; 0 disables pre-roll and frees its buffer).
 - `{"cmd":"set_output_dir","output_dir":"~/Music/Recordings"}` — Update and persist `output_dir` live.
 - `{"cmd":"set_language","language":"de"}` — Update and persist `language` live (`null` resets to system locale).
 - `{"cmd":"get_recent","limit":20}` — Request recent recorded entries from the index.

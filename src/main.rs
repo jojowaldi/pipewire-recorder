@@ -87,6 +87,10 @@ struct Cli {
     #[arg(long, global = true)]
     track_end_grace_ms: Option<u64>,
 
+    /// Override `audio.pre_roll_ms`: recent audio kept to recover late-announced intros, in ms (0 = off, max 5000)
+    #[arg(long, global = true)]
+    pre_roll_ms: Option<u64>,
+
     /// One-shot override for external metadata enrichment (`--enrichment` or `--enrichment=false`)
     #[arg(
         long,
@@ -352,6 +356,9 @@ async fn main() -> Result<()> {
     }
     if let Some(grace) = cli.track_end_grace_ms {
         cfg.completeness.track_end_grace_ms = grace;
+    }
+    if let Some(ms) = cli.pre_roll_ms {
+        cfg.audio.pre_roll_ms = ms.min(recorder::MAX_PRE_ROLL_MS);
     }
     if let Some(enr) = cli.enrichment {
         cfg.enrichment.enabled = enr;
