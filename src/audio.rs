@@ -658,12 +658,17 @@ impl PcmBuffer {
     /// Disk-backed buffer in `dir`. The file is unlinked right after creation, so it is
     /// freed when the buffer is dropped or the process dies.
     pub fn new_spooled(spec: PcmSpec, dir: &std::path::Path) -> std::io::Result<Self> {
+        static SPOOL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         std::fs::create_dir_all(dir)?;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
+        let seq = SPOOL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // `.tmp-` prefix: the startup temp sweep removes it if we crash before the unlink below.
-        let path = dir.join(format!(".tmp-spool-{}-{nanos}.pcm", std::process::id()));
+        let path = dir.join(format!(
+            ".tmp-spool-{}-{nanos}-{seq}.pcm",
+            std::process::id()
+        ));
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

@@ -130,6 +130,57 @@ fn validate_spool_dir(dir: &str) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
+/// Applies and persists only accepted `set_spool` fields so omitted fields keep CLI overrides off
+/// disk and rejected commands do not rewrite the config file. Returns `true` if anything changed.
+fn apply_set_spool(
+    config: &mut Config,
+    config_path: &Path,
+    emitter: Option<&IpcEmitter>,
+    spool_dir: Option<Option<String>>,
+    threshold_mib: Option<u64>,
+) -> bool {
+    let accepted_dir = match spool_dir.map(|d| d.map(|d| d.trim().to_string())) {
+        Some(Some(dir)) => match validate_spool_dir(&dir) {
+            Ok(()) => {
+                config.audio.spool_dir = Some(dir.clone());
+                Some(Some(dir))
+            }
+            Err(err) => {
+                warn!(dir, error = %err, "Rejected spool_dir via IPC");
+                if let Some(em) = emitter {
+                    em.emit_error(t!("error.invalid_spool_dir", dir = dir, err = err));
+                }
+                None
+            }
+        },
+        Some(None) => {
+            config.audio.spool_dir = None;
+            Some(None)
+        }
+        None => None,
+    };
+    if let Some(mib) = threshold_mib {
+        config.audio.spool_threshold_mib = mib;
+    }
+    if accepted_dir.is_none() && threshold_mib.is_none() {
+        return false;
+    }
+    persist_setting(config_path, "spool", emitter, |c| {
+        if let Some(ref dir) = accepted_dir {
+            c.audio.spool_dir = dir.clone();
+        }
+        if let Some(mib) = threshold_mib {
+            c.audio.spool_threshold_mib = mib;
+        }
+    });
+    info!(
+        spool_dir = %config.resolved_spool_dir().display(),
+        spool_threshold_mib = config.audio.spool_threshold_mib,
+        "Updated spool settings via IPC; applies to the next take"
+    );
+    true
+}
+
 /// Removes crash leftovers (`.tmp-spool-*` older than `max_age`) from the top level of the spool
 /// dir only: it is user-configurable, so the recursive `.tmp-*` output sweep is too broad here.
 fn sweep_stale_spool_files(dir: &Path, max_age: Duration) {
@@ -550,6 +601,10 @@ impl RecordingSession {
     /// Caps auto takes: repeat-one keeps the same session, so past the track length plus slack
     /// the take is either complete (keep it, drop further audio) or never will be (invalidate).
     pub fn exceeds_buffer_limit(&mut self, config: &Config) -> bool {
+        self.exceeds_buffer_limit_with_ram_cap(config, MAX_MANUAL_PCM_BYTES)
+    }
+
+    fn exceeds_buffer_limit_with_ram_cap(&mut self, config: &Config, max_ram_bytes: usize) -> bool {
         let c = &config.completeness;
         // without a plausible length yet (0 or Chromium's i64::MAX livestream sentinel),
         // wait long enough for late mpris:length while keeping livestreams bounded
@@ -562,9 +617,7 @@ impl RecordingSession {
                 .saturating_add(c.track_end_grace_ms)
                 .saturating_add(30_000)
         };
-        if self.manual
-            || (self.captured_ms() <= limit_ms && self.pcm.len_bytes() < MAX_MANUAL_PCM_BYTES)
-        {
+        if self.manual || (self.captured_ms() <= limit_ms && !self.pcm.is_full(max_ram_bytes)) {
             return false;
         }
         if let Err(reason) = validate_completeness(self, config) {
@@ -2317,32 +2370,15 @@ async fn run_daemon_inner(
                         spool_dir,
                         threshold_mib,
                     } => {
-                        match spool_dir.map(|d| d.map(|d| d.trim().to_string())) {
-                            Some(Some(dir)) => match validate_spool_dir(&dir) {
-                                Ok(()) => config.audio.spool_dir = Some(dir),
-                                Err(err) => {
-                                    warn!(dir, error = %err, "Rejected spool_dir via IPC");
-                                    if let Some(ref em) = emitter {
-                                        em.emit_error(t!("error.invalid_spool_dir", dir = dir, err = err));
-                                    }
-                                }
-                            },
-                            Some(None) => config.audio.spool_dir = None,
-                            None => {}
+                        if apply_set_spool(
+                            &mut config,
+                            &config_path,
+                            emitter.as_ref(),
+                            spool_dir,
+                            threshold_mib,
+                        ) {
+                            apply_spool_settings(&config);
                         }
-                        if let Some(mib) = threshold_mib {
-                            config.audio.spool_threshold_mib = mib;
-                        }
-                        apply_spool_settings(&config);
-                        persist_setting(&config_path, "spool", emitter.as_ref(), |c| {
-                            c.audio.spool_dir = config.audio.spool_dir.clone();
-                            c.audio.spool_threshold_mib = config.audio.spool_threshold_mib;
-                        });
-                        info!(
-                            spool_dir = %config.resolved_spool_dir().display(),
-                            spool_threshold_mib = config.audio.spool_threshold_mib,
-                            "Updated spool settings via IPC; applies to the next take"
-                        );
                     }
                     IpcCommand::SetLanguage { language } => {
                         config.language = crate::config::normalize_language(language.as_deref())
@@ -8707,6 +8743,114 @@ mod tests {
         sweep_stale_spool_files(dir.path(), Duration::ZERO);
         assert!(!spool.exists());
         assert!(other.exists() && deep.exists());
+    }
+
+    #[test]
+    fn spooled_auto_session_is_not_capped_by_ram_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+        let chunk = vec![1u8; 4096];
+
+        let mut spooled = RecordingSession::new(
+            test_meta(60_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        spooled.pcm = PcmBuffer::new_spooled(spec.clone(), dir.path()).unwrap();
+        spooled.push_bytes(&chunk);
+        assert!(!spooled.exceeds_buffer_limit_with_ram_cap(&cfg, 1024));
+        assert!(spooled.invalidated.is_none());
+
+        let mut ram = RecordingSession::new(
+            test_meta(60_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        ram.pcm = PcmBuffer::new(spec);
+        ram.push_bytes(&chunk);
+        assert!(ram.exceeds_buffer_limit_with_ram_cap(&cfg, 1024));
+        assert!(ram.invalidated.is_some());
+    }
+
+    #[test]
+    fn set_spool_persists_only_accepted_fields_and_skips_writes_on_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let saved_dir = dir.path().join("saved-spool");
+        let cli_dir = dir.path().join("cli-override");
+        let new_dir = dir.path().join("new-spool");
+
+        let mut disk_cfg = Config::default();
+        disk_cfg.audio.spool_dir = Some(saved_dir.to_string_lossy().into_owned());
+        disk_cfg.audio.spool_threshold_mib = 64;
+        disk_cfg.save(&cfg_path).unwrap();
+
+        // Simulate a one-shot CLI override of spool_dir in live memory.
+        let mut live_cfg = disk_cfg.clone();
+        live_cfg.audio.spool_dir = Some(cli_dir.to_string_lossy().into_owned());
+
+        // Rejected spool_dir with no threshold must not touch disk or live config.
+        let before = std::fs::read(&cfg_path).unwrap();
+        assert!(!apply_set_spool(
+            &mut live_cfg,
+            &cfg_path,
+            None,
+            Some(Some("relative/path".to_string())),
+            None,
+        ));
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), before);
+        let on_disk = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(on_disk.audio.spool_dir, disk_cfg.audio.spool_dir);
+        assert_eq!(on_disk.audio.spool_threshold_mib, 64);
+
+        // Updating only threshold_mib must not leak the live CLI spool_dir override onto disk.
+        assert!(apply_set_spool(
+            &mut live_cfg,
+            &cfg_path,
+            None,
+            None,
+            Some(128)
+        ));
+        let on_disk = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(on_disk.audio.spool_dir, disk_cfg.audio.spool_dir);
+        assert_eq!(on_disk.audio.spool_threshold_mib, 128);
+        assert_eq!(live_cfg.audio.spool_threshold_mib, 128);
+
+        // Accepted spool_dir updates both live config and disk without clobbering threshold_mib.
+        assert!(apply_set_spool(
+            &mut live_cfg,
+            &cfg_path,
+            None,
+            Some(Some(new_dir.to_string_lossy().into_owned())),
+            None,
+        ));
+        let on_disk = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(
+            on_disk.audio.spool_dir.as_deref(),
+            Some(new_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(on_disk.audio.spool_threshold_mib, 128);
+
+        // Explicit null resets spool_dir to None on disk.
+        assert!(apply_set_spool(
+            &mut live_cfg,
+            &cfg_path,
+            None,
+            Some(None),
+            None,
+        ));
+        let on_disk = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(on_disk.audio.spool_dir, None);
+        assert_eq!(live_cfg.audio.spool_dir, None);
     }
 
     #[test]
