@@ -455,22 +455,6 @@ impl RecordingSession {
         self.pcm.duration_ms()
     }
 
-    /// When the track should end by its last known position; `None` while its length is unknown,
-    /// the position is past it, or the position is stale (paused, recording off, after a seek).
-    fn predicted_track_end(&self) -> Option<Instant> {
-        if self.manual
-            || self.meta.length_us == 0
-            || self.meta.length_us >= i64::MAX as u64
-            || self.last_known_position_us.max(0) as u64 >= self.meta.length_us
-            || self.last_position_at.elapsed() > PRE_ROLL_POSITION_MAX_AGE
-        {
-            return None;
-        }
-        let remaining_us =
-            (self.meta.length_us as i64).saturating_sub(self.last_known_position_us.max(0));
-        Some(self.last_position_at + Duration::from_micros(remaining_us.max(0) as u64))
-    }
-
     pub fn just_started(&self) -> bool {
         self.captured_ms() <= JUST_STARTED_MS
     }
@@ -1234,12 +1218,14 @@ fn frames_duration(frames: u64, spec: &PcmSpec) -> Duration {
 }
 
 /// `capture` is the running single-node capture as (capture id, spec); `None` for multi-stream.
-/// `session` is the active session the chunk arrives during, if any.
+/// `session` is the active session the chunk arrives during, if any; `paused` is whether playback
+/// is currently paused/stopped.
 fn feed_pre_roll(
     pre_roll: &mut Option<PreRoll>,
     pre_roll_ms: u64,
     capture: Option<(u64, &PcmSpec)>,
     session: Option<&RecordingSession>,
+    paused: bool,
     bytes: &[u8],
     captured_at: Instant,
 ) {
@@ -1287,35 +1273,37 @@ fn feed_pre_roll(
     p.last_capture_at = captured_at;
     if let Some(s) = session {
         let pos = s.last_known_position_us;
+        let pos_u64 = pos.max(0) as u64;
         let same_session_recent_end = p.track_pos.is_some_and(|(key, _)| {
             key == s.started_at
                 && captured_at.saturating_duration_since(p.track_end)
                     <= Duration::from_millis(MAX_PRE_ROLL_MS)
         });
-        match (s.predicted_track_end(), p.track_pos) {
-            // same session but the position went back (wrap at the track change, repeat): keep
-            // the earlier end and its position, the new track's audio may already be flowing.
-            // Once that end is further back than any pre-roll, follow the session again (repeat).
-            (Some(_), Some((_, last))) if same_session_recent_end && pos < last => {}
-            // position reached or passed the track's length while the next track's metadata is
-            // still late: keep the predicted end until it ages past MAX_PRE_ROLL_MS.
-            (None, Some(_))
-                if same_session_recent_end
-                    && !s.manual
-                    && s.meta.length_us > 0
-                    && s.meta.length_us < i64::MAX as u64
-                    && (pos.max(0) as u64) >= s.meta.length_us
-                    && captured_at.saturating_duration_since(s.last_position_at)
-                        <= PRE_ROLL_POSITION_MAX_AGE => {}
-            (Some(end), _) => {
-                p.track_end = end;
+        let fresh_known_length = !paused
+            && !s.manual
+            && s.meta.length_us > 0
+            && s.meta.length_us < i64::MAX as u64
+            && captured_at.saturating_duration_since(s.last_position_at)
+                <= PRE_ROLL_POSITION_MAX_AGE;
+        if fresh_known_length && pos_u64 < s.meta.length_us {
+            // Same session wrapped back near 0 (track change or repeat): keep the earlier end
+            // until it ages past MAX_PRE_ROLL_MS so the new track's intro stays recoverable.
+            let wrapped_to_start = same_session_recent_end
+                && p.track_pos.is_some_and(|(_, last)| pos < last)
+                && pos <= JUST_STARTED_MS as i64 * 1000;
+            if !wrapped_to_start {
+                let remaining_us = s.meta.length_us - pos_u64;
+                p.track_end = s.last_position_at + Duration::from_micros(remaining_us);
                 p.track_pos = Some((s.started_at, pos));
             }
-            // end unknown: nothing buffered so far is known to be from a later track
-            (None, _) => {
-                p.track_end = captured_at;
-                p.track_pos = None;
-            }
+        } else if fresh_known_length && same_session_recent_end {
+            // Position reached or passed track length while the next track's metadata is still
+            // late: keep the predicted end until it ages past MAX_PRE_ROLL_MS.
+        } else {
+            // End unknown (paused, stale position, no length, manual, or bogus short length):
+            // nothing buffered so far is known to be from a later track.
+            p.track_end = captured_at;
+            p.track_pos = None;
         }
     }
 }
@@ -1373,6 +1361,9 @@ fn apply_pre_roll(
     pre_roll_ms: u64,
     at: Instant,
 ) {
+    if pre_roll_ms == 0 || session.skip_buffering || session.invalidated.is_some() {
+        return;
+    }
     let Some((p, in_flight_ms, max_ms)) = usable_pre_roll(pre_roll, capture, &session.pcm.spec, at)
     else {
         return;
@@ -1395,6 +1386,12 @@ fn apply_pre_roll(
             recovered_ms,
             "Prepended pre-roll audio to late-announced track"
         );
+    } else if want_ms == 0
+        && max_ms > 0
+        && in_flight_ms > 0
+        && !p.ring.tail(pre_roll_ms.min(max_ms)).0.is_empty()
+    {
+        session.started_at_offset_ms = session.started_at_offset_ms.saturating_sub(in_flight_ms);
     }
 }
 
@@ -2526,6 +2523,7 @@ async fn run_daemon_inner(
                                 config.audio.pre_roll_ms,
                                 pw.single_capture(),
                                 active_session.as_ref(),
+                                paused_since.is_some(),
                                 &bytes,
                                 captured_at,
                             );
@@ -3752,21 +3750,22 @@ async fn handle_snapshot(
                 }
             }
 
+            let spec = negotiate_pcm_spec(config, current_pw_node.as_ref(), Some(current_clock));
             let offset_ms = (snap.position_us.max(0) as u64) / 1000;
-            // part of a late start the pre-roll can still prepend (only from a capture of this node)
+            // part of a late start the pre-roll can still prepend (only from a capture of this node and spec)
             let late_start_coverage_ms = active_pw
                 .as_ref()
                 .filter(|(pw, _)| {
                     current_pw_node
                         .as_ref()
-                        .is_some_and(|n| pw.matches_single(n.serial, pw.spec()))
+                        .is_some_and(|n| pw.matches_single(n.serial, &spec))
                 })
                 .and_then(|(pw, _)| pw.single_capture())
                 .map_or(0, |capture| {
                     pre_roll_coverage_ms(
                         pre_roll,
                         Some(capture),
-                        capture.1,
+                        &spec,
                         config.audio.pre_roll_ms,
                         snap_at,
                     )
@@ -3798,7 +3797,6 @@ async fn handle_snapshot(
                 maybe_match_clock_rate(config, node, current_clock, forced_clock_rate).await;
             }
 
-            let spec = negotiate_pcm_spec(config, current_pw_node.as_ref(), Some(current_clock));
             let (st_opt, detail_opt) =
                 audit_bit_exact(config, current_pw_node.as_ref(), &spec, current_clock);
             *bit_exact_status = st_opt.clone();
@@ -3918,6 +3916,7 @@ async fn handle_snapshot(
                 };
                 info!(title = %session.meta.title, reason = %reason, "Skipping track");
                 session.invalidate(reason);
+                maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
             }
             *active_session = Some(session);
         }
@@ -5471,6 +5470,7 @@ mod tests {
             1500,
             Some((7, &spec)),
             Some(&prev),
+            false,
             &vec![1u8; 2000 * 2],
             now,
         );
@@ -5481,6 +5481,33 @@ mod tests {
         apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500, snap_at);
         assert_eq!(s.captured_ms(), 350);
         assert_eq!(s.started_at_offset_ms, 0);
+
+        // entire offset still in flight (80 ms offset, 90 ms in flight): nothing prepended from
+        // ring, but started_at_offset_ms still drops to 0 so a tight max_start_offset_ms passes
+        let snap_in_flight = now + Duration::from_millis(90);
+        let mut s = new_session(80);
+        apply_pre_roll(
+            &mut s,
+            pre_roll.as_ref(),
+            Some((7, &spec)),
+            1500,
+            snap_in_flight,
+        );
+        assert_eq!(s.captured_ms(), 0);
+        assert_eq!(s.started_at_offset_ms, 0);
+
+        // skipped/invalidated sessions never have their offset reduced or audio prepended
+        let mut skipped = new_session(80);
+        skipped.skip_buffering = true;
+        apply_pre_roll(
+            &mut skipped,
+            pre_roll.as_ref(),
+            Some((7, &spec)),
+            1500,
+            snap_in_flight,
+        );
+        assert_eq!(skipped.captured_ms(), 0);
+        assert_eq!(skipped.started_at_offset_ms, 80);
 
         // never more than pre_roll_ms
         let mut s = new_session(2000);
@@ -5495,13 +5522,21 @@ mod tests {
         }
 
         // a new pw-record process clears the ring before new audio lands in it
-        feed_pre_roll(&mut pre_roll, 1500, Some((8, &spec)), None, &[1u8; 20], now);
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((8, &spec)),
+            None,
+            false,
+            &[1u8; 20],
+            now,
+        );
         let mut s = new_session(400);
         apply_pre_roll(&mut s, pre_roll.as_ref(), Some((8, &spec)), 1500, now);
         assert_eq!(s.captured_ms(), 10);
 
         // multi-stream capture drops the ring
-        feed_pre_roll(&mut pre_roll, 1500, None, None, &[1u8; 20], now);
+        feed_pre_roll(&mut pre_roll, 1500, None, None, false, &[1u8; 20], now);
         assert!(pre_roll.is_none());
     }
 
@@ -5529,6 +5564,7 @@ mod tests {
             1500,
             Some((7, &spec)),
             Some(&prev),
+            false,
             &vec![1u8; 2000 * 2],
             now,
         );
@@ -5541,6 +5577,7 @@ mod tests {
             1500,
             Some((7, &spec)),
             Some(&prev),
+            false,
             &[1u8; 2],
             now,
         );
@@ -5560,6 +5597,7 @@ mod tests {
             1500,
             Some((7, &spec)),
             Some(&playing),
+            false,
             &vec![1u8; 2000 * 2],
             now,
         );
@@ -5572,7 +5610,7 @@ mod tests {
         assert_eq!(s.captured_ms(), 0);
         assert_eq!(s.started_at_offset_ms, 2000);
 
-        // stale position (paused, recording off, after a seek) or a manual session: no end known
+        // stale position (recording off, after a seek) or a manual session: no end known
         let mut stale = session_ended(now, Duration::from_millis(200));
         stale.last_position_at = now - Duration::from_secs(5);
         let mut manual = session_ended(now, Duration::from_millis(200));
@@ -5584,6 +5622,7 @@ mod tests {
                 1500,
                 Some((7, &spec)),
                 Some(&prev),
+                false,
                 &vec![1u8; 4000],
                 now,
             );
@@ -5592,6 +5631,104 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn pre_roll_rewind_pause_and_delayed_chunk_use_accurate_track_end() {
+        let spec = PcmSpec::new(1000, 1, crate::audio::SampleFormat::S16);
+        let now = Instant::now();
+
+        // 1. Small rewind near track end (59 s -> 57.5 s): must push track_end out instead of
+        //    keeping the earlier end and leaking Track 1 audio into Track 2
+        let mut pre_roll = None;
+        let mut prev = session_ended(now, Duration::ZERO);
+        prev.last_known_position_us = 59_000_000;
+        prev.last_position_at = now;
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &spec)),
+            Some(&prev),
+            false,
+            &vec![1u8; 1000 * 2],
+            now,
+        );
+        let t_rewound = now + Duration::from_millis(1200);
+        prev.last_known_position_us = 57_500_000;
+        prev.last_position_at = t_rewound;
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &spec)),
+            Some(&prev),
+            false,
+            &vec![2u8; 1000 * 2],
+            t_rewound,
+        );
+        assert_eq!(
+            pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500, t_rewound),
+            0
+        );
+
+        // 2. Paused active session near track end must not pretend playback kept advancing,
+        //    while paused with session == None (stopped after a finished track) still recovers
+        let mut pre_roll = None;
+        let mut paused_track = session_ended(now, Duration::ZERO);
+        paused_track.last_known_position_us = 59_200_000;
+        paused_track.last_position_at = now;
+        let t_paused = now + Duration::from_millis(1400);
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &spec)),
+            Some(&paused_track),
+            true,
+            &vec![1u8; 1500 * 2],
+            t_paused,
+        );
+        assert_eq!(
+            pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500, t_paused),
+            0
+        );
+        let mut pre_roll = None;
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &spec)),
+            None,
+            true,
+            &vec![1u8; 400 * 2],
+            t_paused,
+        );
+        assert_eq!(
+            pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500, t_paused),
+            400
+        );
+
+        // 3. Queued chunk processed after a main-loop stall judges position age against
+        //    captured_at (not wall-clock Instant::now)
+        let mut pre_roll = None;
+        let old_capture = now - Duration::from_secs(4);
+        let old_prev = session_ended(old_capture, Duration::from_millis(500));
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &spec)),
+            Some(&old_prev),
+            false,
+            &vec![1u8; 1000 * 2],
+            old_capture,
+        );
+        assert_eq!(
+            pre_roll_coverage_ms(
+                pre_roll.as_ref(),
+                Some((7, &spec)),
+                &spec,
+                1500,
+                old_capture
+            ),
+            500
+        );
     }
 
     #[test]
@@ -5607,6 +5744,7 @@ mod tests {
             1500,
             Some((7, &spec)),
             Some(&prev),
+            false,
             &[1u8; 100 * 2],
             now,
         );
@@ -5620,6 +5758,7 @@ mod tests {
             1500,
             Some((7, &spec)),
             Some(&prev),
+            false,
             &vec![2u8; 500 * 2],
             t1,
         );
@@ -5633,6 +5772,7 @@ mod tests {
             1500,
             Some((7, &spec)),
             Some(&prev),
+            false,
             &vec![3u8; 500 * 2],
             t2,
         );
@@ -5663,6 +5803,7 @@ mod tests {
             1500,
             Some((7, &spec)),
             Some(&prev),
+            false,
             &[4u8; 100 * 2],
             t_late,
         );
@@ -5687,6 +5828,7 @@ mod tests {
                 1500,
                 Some((7, &spec)),
                 None,
+                false,
                 &[1u8; 100 * 2],
                 t,
             );
@@ -5726,6 +5868,7 @@ mod tests {
             1500,
             Some((7, &spec)),
             None,
+            false,
             &[1u8; 100 * 2],
             now,
         );
@@ -5751,6 +5894,7 @@ mod tests {
             1500,
             Some((7, &spec)),
             Some(&early),
+            false,
             &[1u8; 100 * 2],
             now,
         );
@@ -5760,6 +5904,7 @@ mod tests {
             1500,
             Some((7, &spec)),
             None,
+            false,
             &[2u8; 100 * 2],
             after_stall,
         );
@@ -5793,6 +5938,7 @@ mod tests {
             1500,
             Some((7, &s16)),
             None,
+            false,
             &[1u8; 1000 * 2],
             now,
         );
@@ -5802,6 +5948,7 @@ mod tests {
             1500,
             Some((7, &s32)),
             None,
+            false,
             &[2u8; 10 * 4],
             now,
         );
@@ -5830,6 +5977,7 @@ mod tests {
             1500,
             Some((7, &spec)),
             Some(&prev),
+            false,
             &vec![1u8; 2000 * 2],
             now,
         );
