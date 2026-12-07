@@ -1102,9 +1102,9 @@ impl ActivePwCapture {
         }
     }
 
-    fn single_capture(&self) -> Option<(u32, &PcmSpec)> {
+    fn single_capture(&self) -> Option<(u64, &PcmSpec)> {
         match self {
-            Self::Single(pw) => Some((pw.pid()?, &pw.spec)),
+            Self::Single(pw) => Some((pw.capture_id(), &pw.spec)),
             Self::Multi(_) => None,
         }
     }
@@ -1217,14 +1217,10 @@ impl LiveLevelMeter {
 /// arrives late can get back the intro that was already captured.
 struct PreRoll {
     ring: PcmRingBuffer,
-    /// pw-record pid: a respawn (even same node and format) must not splice old and new audio
-    capture_id: u32,
-    last_push: Instant,
-    /// Audio clock of the current run: frames pushed since the last clear, and the earliest
-    /// `push time - pushed duration` seen. Chunks handled late (event loop busy) do not move
-    /// it, so `anchor + frames` estimates when the newest buffered audio was captured.
-    frames: u64,
-    anchor: Instant,
+    /// Monotonic capture id: a respawn (even same node and format) must not splice old and new audio.
+    capture_id: u64,
+    /// When `pw-record`'s reader task received the newest buffered chunk.
+    last_capture_at: Instant,
     /// Audio captured before this instant belongs to an earlier track (the predicted end of the
     /// last auto session seen while feeding), so it is never prepended to a new one, even when
     /// the player reports a stale position at the track change.
@@ -1233,22 +1229,19 @@ struct PreRoll {
     track_pos: Option<(Instant, i64)>,
 }
 
-impl PreRoll {
-    fn audio_duration(&self, frames: u64) -> Duration {
-        Duration::from_micros(
-            frames.saturating_mul(1_000_000) / self.ring.spec().sample_rate.max(1) as u64,
-        )
-    }
+fn frames_duration(frames: u64, spec: &PcmSpec) -> Duration {
+    Duration::from_micros(frames.saturating_mul(1_000_000) / spec.sample_rate.max(1) as u64)
 }
 
-/// `capture` is the running single-node capture as (pw-record pid, spec); `None` for multi-stream.
+/// `capture` is the running single-node capture as (capture id, spec); `None` for multi-stream.
 /// `session` is the active session the chunk arrives during, if any.
 fn feed_pre_roll(
     pre_roll: &mut Option<PreRoll>,
     pre_roll_ms: u64,
-    capture: Option<(u32, &PcmSpec)>,
+    capture: Option<(u64, &PcmSpec)>,
     session: Option<&RecordingSession>,
     bytes: &[u8],
+    captured_at: Instant,
 ) {
     let Some((capture_id, spec)) = capture else {
         *pre_roll = None;
@@ -1257,16 +1250,19 @@ fn feed_pre_roll(
     if pre_roll_ms == 0 {
         return;
     }
-    let now = Instant::now();
+    let chunk_frames = (bytes.len() / spec.bytes_per_frame().max(1)) as u64;
+    let chunk_start = captured_at
+        .checked_sub(frames_duration(chunk_frames, spec))
+        .unwrap_or(captured_at);
     let p = match pre_roll {
         // other process or a stall: buffered audio is not the lead-in of what plays now
         Some(p) if same_single_capture_spec(p.ring.spec(), spec) => {
             if p.capture_id != capture_id
-                || now.saturating_duration_since(p.last_push) > PRE_ROLL_MAX_GAP
+                || captured_at.saturating_duration_since(p.last_capture_at) > PRE_ROLL_MAX_GAP
             {
                 p.ring.clear();
-                p.frames = 0;
-                p.anchor = now;
+                p.track_end = chunk_start;
+                p.track_pos = None;
             }
             p
         }
@@ -1280,99 +1276,104 @@ fn feed_pre_roll(
             pre_roll.insert(PreRoll {
                 ring: PcmRingBuffer::new(spec.clone(), max_ms),
                 capture_id,
-                last_push: now,
-                frames: 0,
-                anchor: now,
-                track_end: now,
+                last_capture_at: captured_at,
+                track_end: chunk_start,
                 track_pos: None,
             })
         }
     };
     p.ring.push(bytes);
     p.capture_id = capture_id;
-    p.last_push = now;
-    p.frames += (bytes.len() / spec.bytes_per_frame().max(1)) as u64;
-    if let Some(candidate) = now.checked_sub(p.audio_duration(p.frames)) {
-        p.anchor = p.anchor.min(candidate);
-    }
+    p.last_capture_at = captured_at;
     if let Some(s) = session {
         let pos = s.last_known_position_us;
+        let same_session_recent_end = p.track_pos.is_some_and(|(key, _)| {
+            key == s.started_at
+                && captured_at.saturating_duration_since(p.track_end)
+                    <= Duration::from_millis(MAX_PRE_ROLL_MS)
+        });
         match (s.predicted_track_end(), p.track_pos) {
             // same session but the position went back (wrap at the track change, repeat): keep
             // the earlier end and its position, the new track's audio may already be flowing.
             // Once that end is further back than any pre-roll, follow the session again (repeat).
-            (Some(_), Some((key, last)))
-                if key == s.started_at
-                    && pos < last
-                    && now.saturating_duration_since(p.track_end)
-                        <= Duration::from_millis(MAX_PRE_ROLL_MS) => {}
+            (Some(_), Some((_, last))) if same_session_recent_end && pos < last => {}
+            // position reached or passed the track's length while the next track's metadata is
+            // still late: keep the predicted end until it ages past MAX_PRE_ROLL_MS.
+            (None, Some(_))
+                if same_session_recent_end
+                    && !s.manual
+                    && s.meta.length_us > 0
+                    && s.meta.length_us < i64::MAX as u64
+                    && (pos.max(0) as u64) >= s.meta.length_us
+                    && captured_at.saturating_duration_since(s.last_position_at)
+                        <= PRE_ROLL_POSITION_MAX_AGE => {}
             (Some(end), _) => {
                 p.track_end = end;
                 p.track_pos = Some((s.started_at, pos));
             }
             // end unknown: nothing buffered so far is known to be from a later track
             (None, _) => {
-                p.track_end = now;
+                p.track_end = captured_at;
                 p.track_pos = None;
             }
         }
     }
 }
 
-/// The pre-roll if it belongs to the running `capture`, still ends at "now" and matches `spec`,
-/// plus the ms of audio captured after its newest frame (still queued, reaches the session next)
-/// and the most it may give back: only audio captured after the previous track's end.
+/// The pre-roll if it belongs to the running `capture`, still ends near `at` and matches `spec`,
+/// plus the ms of audio captured after its newest frame up to `at` (still queued, reaches the
+/// session next) and the most it may give back: only audio captured after the previous track's end.
 fn usable_pre_roll<'a>(
     pre_roll: Option<&'a PreRoll>,
-    capture: Option<(u32, &PcmSpec)>,
+    capture: Option<(u64, &PcmSpec)>,
     spec: &PcmSpec,
+    at: Instant,
 ) -> Option<(&'a PreRoll, u64, u64)> {
     let (p, (capture_id, capture_spec)) = (pre_roll?, capture?);
     if p.capture_id != capture_id
-        || p.last_push.elapsed() > PRE_ROLL_MAX_GAP
+        || at.saturating_duration_since(p.last_capture_at) > PRE_ROLL_MAX_GAP
         || !same_single_capture_spec(p.ring.spec(), capture_spec)
         || !same_single_capture_spec(p.ring.spec(), spec)
     {
         return None;
     }
-    let in_flight_ms = (p.anchor + p.audio_duration(p.frames))
-        .elapsed()
+    let in_flight_ms = at.saturating_duration_since(p.last_capture_at).as_millis() as u64;
+    let max_ms = p
+        .last_capture_at
+        .saturating_duration_since(p.track_end)
         .as_millis() as u64;
-    let since_track_end_ms = p.track_end.elapsed().as_millis() as u64;
-    Some((
-        p,
-        in_flight_ms,
-        since_track_end_ms.saturating_sub(in_flight_ms),
-    ))
+    Some((p, in_flight_ms, max_ms))
 }
 
-/// How much of a late start `apply_pre_roll` would take off `started_at_offset_ms` right now
+/// How much of a late start `apply_pre_roll` would take off `started_at_offset_ms` at `at`
 /// (0 when the ring is off, empty or belongs to another capture/format).
 fn pre_roll_coverage_ms(
     pre_roll: Option<&PreRoll>,
-    capture: Option<(u32, &PcmSpec)>,
+    capture: Option<(u64, &PcmSpec)>,
     spec: &PcmSpec,
     pre_roll_ms: u64,
+    at: Instant,
 ) -> u64 {
-    let Some((p, in_flight_ms, max_ms)) = usable_pre_roll(pre_roll, capture, spec) else {
+    let Some((p, in_flight_ms, max_ms)) = usable_pre_roll(pre_roll, capture, spec, at) else {
         return 0;
     };
     let (older, newer) = p.ring.tail(pre_roll_ms.min(max_ms));
     let frames = (older.len() + newer.len()) / spec.bytes_per_frame().max(1);
-    match p.audio_duration(frames as u64).as_millis() as u64 {
+    match frames_duration(frames as u64, p.ring.spec()).as_millis() as u64 {
         0 => 0,
         buffered_ms => buffered_ms + in_flight_ms,
     }
 }
 
-/// Prepends the part of the track that played before its late `Playing` announcement.
+/// Prepends the part of the track that played before its late `Playing` announcement at `at`.
 fn apply_pre_roll(
     session: &mut RecordingSession,
     pre_roll: Option<&PreRoll>,
-    capture: Option<(u32, &PcmSpec)>,
+    capture: Option<(u64, &PcmSpec)>,
     pre_roll_ms: u64,
+    at: Instant,
 ) {
-    let Some((p, in_flight_ms, max_ms)) = usable_pre_roll(pre_roll, capture, &session.pcm.spec)
+    let Some((p, in_flight_ms, max_ms)) = usable_pre_roll(pre_roll, capture, &session.pcm.spec, at)
     else {
         return;
     };
@@ -1638,6 +1639,7 @@ async fn run_daemon_inner(
     mut cmd_rx: Option<tokio::sync::mpsc::UnboundedReceiver<IpcCommand>>,
     mut recording_enabled: bool,
 ) -> Result<()> {
+    config.audio.pre_roll_ms = config.audio.pre_roll_ms.min(MAX_PRE_ROLL_MS);
     let conn = Connection::session().await?;
     let index_path = config.resolved_index_path();
     let initial_index = RecordedIndex::load(&index_path)?;
@@ -2505,7 +2507,7 @@ async fn run_daemon_inner(
                     PwStreamEvent::Ended(Some("pw-record stream channel closed".to_string()))
                 });
                 match pw_event {
-                    PwStreamEvent::Bytes(bytes) => {
+                    PwStreamEvent::Bytes(bytes, captured_at) => {
                         if let (Some(em), Some((pw, _))) = (emitter.as_ref(), active_pw.as_ref())
                             && let Some(ev) = level_meter.on_chunk(
                                 pw.id(),
@@ -2525,6 +2527,7 @@ async fn run_daemon_inner(
                                 pw.single_capture(),
                                 active_session.as_ref(),
                                 &bytes,
+                                captured_at,
                             );
                         }
                         let mut hit_manual_limit = false;
@@ -3620,6 +3623,7 @@ async fn handle_snapshot(
     active_session: &mut Option<RecordingSession>,
     paused_since: &mut Option<Instant>,
 ) {
+    let snap_at = Instant::now();
     if let Some(session) = active_session.as_mut()
         && session.manual
     {
@@ -3764,6 +3768,7 @@ async fn handle_snapshot(
                         Some(capture),
                         capture.1,
                         config.audio.pre_roll_ms,
+                        snap_at,
                     )
                 });
             let early_skip_reason = if !recording_enabled {
@@ -3900,6 +3905,7 @@ async fn handle_snapshot(
                 pre_roll,
                 active_pw.as_ref().and_then(|(pw, _)| pw.single_capture()),
                 config.audio.pre_roll_ms,
+                snap_at,
             );
             // the capture was respawned or changed format after the early check: less was recoverable
             if recording_enabled
@@ -5285,7 +5291,7 @@ pub async fn run_manual_record_cli(
             }
             ev = rx.recv() => {
                 match ev {
-                    Some(PwStreamEvent::Bytes(bytes)) => {
+                    Some(PwStreamEvent::Bytes(bytes, _)) => {
                         pcm.push_bytes_capped(&bytes, MAX_MANUAL_PCM_BYTES);
                         if pcm
                             .len_bytes()
@@ -5426,8 +5432,8 @@ mod tests {
         }
     }
 
-    /// A previous auto session whose track (by a fresh position 50 ms before its end) ended `ago`.
-    fn session_ended(ago: Duration) -> RecordingSession {
+    /// A previous auto session whose track (by a fresh position 50 ms before its end) ended `ago` before `now`.
+    fn session_ended(now: Instant, ago: Duration) -> RecordingSession {
         let mut s = RecordingSession::new(
             test_meta(60_000),
             PcmSpec::new(1000, 1, crate::audio::SampleFormat::S16),
@@ -5438,7 +5444,7 @@ mod tests {
             crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
         );
         s.last_known_position_us = 60_000_000 - 50_000;
-        s.last_position_at = Instant::now() - ago - Duration::from_millis(50);
+        s.last_position_at = now - ago - Duration::from_millis(50);
         s
     }
 
@@ -5457,46 +5463,45 @@ mod tests {
                 crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
             )
         };
+        let now = Instant::now();
         let mut pre_roll = None;
-        let prev = session_ended(Duration::from_millis(1600));
+        let prev = session_ended(now, Duration::from_millis(1600));
         feed_pre_roll(
             &mut pre_roll,
             1500,
             Some((7, &spec)),
             Some(&prev),
             &vec![1u8; 2000 * 2],
+            now,
         );
 
-        // announced 400 ms in: ~400 ms recovered (minus time since the last push), offset reduced
+        // announced 400 ms in, 50 ms after the last chunk: 350 ms recovered from ring, 50 ms in flight
+        let snap_at = now + Duration::from_millis(50);
         let mut s = new_session(400);
-        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500);
-        assert!(
-            (350..=400).contains(&s.captured_ms()),
-            "{}",
-            s.captured_ms()
-        );
-        assert!(s.started_at_offset_ms <= 400 - s.captured_ms());
+        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500, snap_at);
+        assert_eq!(s.captured_ms(), 350);
+        assert_eq!(s.started_at_offset_ms, 0);
 
         // never more than pre_roll_ms
         let mut s = new_session(2000);
-        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500);
+        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500, now);
         assert_eq!(s.captured_ms(), 1500);
 
         // other pw-record process, multi-stream capture or offset 0: nothing prepended
         for (offset, capture) in [(400, Some((8, &spec))), (400, None), (0, Some((7, &spec)))] {
             let mut s = new_session(offset);
-            apply_pre_roll(&mut s, pre_roll.as_ref(), capture, 1500);
+            apply_pre_roll(&mut s, pre_roll.as_ref(), capture, 1500, now);
             assert_eq!(s.captured_ms(), 0);
         }
 
         // a new pw-record process clears the ring before new audio lands in it
-        feed_pre_roll(&mut pre_roll, 1500, Some((8, &spec)), None, &[1u8; 20]);
+        feed_pre_roll(&mut pre_roll, 1500, Some((8, &spec)), None, &[1u8; 20], now);
         let mut s = new_session(400);
-        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((8, &spec)), 1500);
+        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((8, &spec)), 1500, now);
         assert_eq!(s.captured_ms(), 10);
 
         // multi-stream capture drops the ring
-        feed_pre_roll(&mut pre_roll, 1500, None, None, &[1u8; 20]);
+        feed_pre_roll(&mut pre_roll, 1500, None, None, &[1u8; 20], now);
         assert!(pre_roll.is_none());
     }
 
@@ -5516,37 +5521,39 @@ mod tests {
                 crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
             )
         };
+        let now = Instant::now();
         let mut pre_roll = None;
-        let mut prev = session_ended(Duration::from_millis(200));
+        let mut prev = session_ended(now, Duration::from_millis(200));
         feed_pre_roll(
             &mut pre_roll,
             1500,
             Some((7, &spec)),
             Some(&prev),
             &vec![1u8; 2000 * 2],
+            now,
         );
         // a later chunk where the old session's position already wrapped to the new track's
         // keeps the earlier end, so the real intro is still recoverable
         prev.last_known_position_us = 100_000;
-        prev.last_position_at = Instant::now();
+        prev.last_position_at = now;
         feed_pre_roll(
             &mut pre_roll,
             1500,
             Some((7, &spec)),
             Some(&prev),
             &[1u8; 2],
+            now,
         );
 
-        let coverage = pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500);
-        assert!(coverage <= 210, "{coverage}");
+        let coverage = pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500, now);
+        assert_eq!(coverage, 200);
         let mut s = new_session();
-        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500);
-        assert!(s.captured_ms() <= 200, "{}", s.captured_ms());
-        assert!(s.captured_ms() >= 150, "{}", s.captured_ms());
+        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500, now);
+        assert_eq!(s.captured_ms(), 200);
 
         // previous track not over yet (user skipped mid-track): nothing is prepended
         let mut pre_roll = None;
-        let mut playing = session_ended(Duration::ZERO);
+        let mut playing = session_ended(now, Duration::ZERO);
         playing.last_known_position_us = 30_000_000;
         feed_pre_roll(
             &mut pre_roll,
@@ -5554,20 +5561,21 @@ mod tests {
             Some((7, &spec)),
             Some(&playing),
             &vec![1u8; 2000 * 2],
+            now,
         );
         assert_eq!(
-            pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500),
+            pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500, now),
             0
         );
         let mut s = new_session();
-        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500);
+        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500, now);
         assert_eq!(s.captured_ms(), 0);
         assert_eq!(s.started_at_offset_ms, 2000);
 
         // stale position (paused, recording off, after a seek) or a manual session: no end known
-        let mut stale = session_ended(Duration::from_millis(200));
-        stale.last_position_at = Instant::now() - Duration::from_secs(5);
-        let mut manual = session_ended(Duration::from_millis(200));
+        let mut stale = session_ended(now, Duration::from_millis(200));
+        stale.last_position_at = now - Duration::from_secs(5);
+        let mut manual = session_ended(now, Duration::from_millis(200));
         manual.manual = true;
         for prev in [stale, manual] {
             let mut pre_roll = None;
@@ -5577,29 +5585,233 @@ mod tests {
                 Some((7, &spec)),
                 Some(&prev),
                 &vec![1u8; 4000],
+                now,
             );
             assert_eq!(
-                pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500),
+                pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500, now),
                 0
             );
         }
     }
 
     #[test]
+    fn pre_roll_keeps_predicted_end_when_position_reaches_or_passes_length() {
+        // 1 kHz mono S16. Track 1 ends at t0; player polls position == length and > length
+        // before announcing Track 2 at t0 + 1200 ms.
+        let spec = PcmSpec::new(1000, 1, crate::audio::SampleFormat::S16);
+        let now = Instant::now();
+        let mut pre_roll = None;
+        let mut prev = session_ended(now, Duration::ZERO);
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &spec)),
+            Some(&prev),
+            &[1u8; 100 * 2],
+            now,
+        );
+
+        // 500 ms later: player clamps position at track length, audio for Track 2 keeps arriving
+        let t1 = now + Duration::from_millis(500);
+        prev.last_known_position_us = 60_000_000;
+        prev.last_position_at = t1;
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &spec)),
+            Some(&prev),
+            &vec![2u8; 500 * 2],
+            t1,
+        );
+
+        // 1000 ms after end: player reports position past track length
+        let t2 = now + Duration::from_millis(1000);
+        prev.last_known_position_us = 60_500_000;
+        prev.last_position_at = t2;
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &spec)),
+            Some(&prev),
+            &vec![3u8; 500 * 2],
+            t2,
+        );
+
+        let mut s = RecordingSession::new(
+            test_meta(60_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            1200,
+            1_200_000,
+            None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        let snap_at = t2 + Duration::from_millis(200);
+        assert_eq!(
+            pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500, snap_at),
+            1200
+        );
+        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500, snap_at);
+        assert_eq!(s.captured_ms(), 1000);
+        assert_eq!(s.started_at_offset_ms, 0);
+
+        // bogus short length: once the predicted end is older than MAX_PRE_ROLL_MS, stop trusting it
+        let t_late = now + Duration::from_millis(MAX_PRE_ROLL_MS + 100);
+        prev.last_position_at = t_late;
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &spec)),
+            Some(&prev),
+            &[4u8; 100 * 2],
+            t_late,
+        );
+        assert_eq!(
+            pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500, t_late),
+            0
+        );
+    }
+
+    #[test]
+    fn pre_roll_short_gaps_and_slow_track_start_do_not_drift_or_eat_intro() {
+        let spec = PcmSpec::new(1000, 1, crate::audio::SampleFormat::S16);
+        let t0 = Instant::now();
+        let mut pre_roll = None;
+
+        // Six 100 ms chunks separated by 350 ms total (250 ms silent gap each, < PRE_ROLL_MAX_GAP)
+        let mut t = t0;
+        for _ in 0..6 {
+            t += Duration::from_millis(350);
+            feed_pre_roll(
+                &mut pre_roll,
+                1500,
+                Some((7, &spec)),
+                None,
+                &[1u8; 100 * 2],
+                t,
+            );
+        }
+        // Only 600 ms of audio is buffered and the newest chunk arrived at `t`, so at `t + 50 ms`
+        // in_flight_ms is 50 ms (not drifted by 6 * 250 ms = 1500 ms).
+        let snap_at = t + Duration::from_millis(50);
+        assert_eq!(
+            pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500, snap_at),
+            650
+        );
+        // Even if handle_snapshot awaits subprocesses for 200 ms after snap_at, passing snap_at
+        // recovers the full 100 ms before snap_at rather than subtracting the 200 ms wait.
+        let mut s = RecordingSession::new(
+            test_meta(60_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            150,
+            150_000,
+            None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500, snap_at);
+        assert_eq!(s.captured_ms(), 100);
+        assert_eq!(s.started_at_offset_ms, 0);
+    }
+
+    #[test]
+    fn pre_roll_fresh_buffer_and_post_stall_clear_recover_first_chunk() {
+        let spec = PcmSpec::new(1000, 1, crate::audio::SampleFormat::S16);
+        let now = Instant::now();
+
+        // Fresh buffer with no active session keeps the entire first chunk recoverable
+        let mut pre_roll = None;
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &spec)),
+            None,
+            &[1u8; 100 * 2],
+            now,
+        );
+        let mut s = RecordingSession::new(
+            test_meta(60_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            100,
+            100_000,
+            None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500, now);
+        assert_eq!(s.captured_ms(), 100);
+
+        // Previous track finalized 2.5 s before its nominal length (leaving track_end in the
+        // future), then capture stalls > 500 ms with session == None: stall resets track_end
+        let mut early = session_ended(now, Duration::ZERO);
+        early.last_known_position_us = 57_500_000;
+        early.last_position_at = now;
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &spec)),
+            Some(&early),
+            &[1u8; 100 * 2],
+            now,
+        );
+        let after_stall = now + Duration::from_millis(800);
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &spec)),
+            None,
+            &[2u8; 100 * 2],
+            after_stall,
+        );
+        let mut s = RecordingSession::new(
+            test_meta(60_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            100,
+            100_000,
+            None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        apply_pre_roll(
+            &mut s,
+            pre_roll.as_ref(),
+            Some((7, &spec)),
+            1500,
+            after_stall,
+        );
+        assert_eq!(s.captured_ms(), 100);
+    }
+
+    #[test]
     fn pre_roll_resets_on_capture_format_change() {
         let s16 = PcmSpec::new(1000, 1, crate::audio::SampleFormat::S16);
         let s32 = PcmSpec::new(1000, 1, crate::audio::SampleFormat::S32);
+        let now = Instant::now();
         let mut pre_roll = None;
-        feed_pre_roll(&mut pre_roll, 1500, Some((7, &s16)), None, &[1u8; 1000 * 2]);
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &s16)),
+            None,
+            &[1u8; 1000 * 2],
+            now,
+        );
         // same process, new format: old frames must not be read as the new format
-        feed_pre_roll(&mut pre_roll, 1500, Some((7, &s32)), None, &[2u8; 10 * 4]);
+        feed_pre_roll(
+            &mut pre_roll,
+            1500,
+            Some((7, &s32)),
+            None,
+            &[2u8; 10 * 4],
+            now,
+        );
         let p = pre_roll.as_ref().expect("ring kept");
         assert!(same_single_capture_spec(p.ring.spec(), &s32));
         let (a, b) = p.ring.tail(1500);
         assert_eq!([a, b].concat(), vec![2u8; 10 * 4]);
         // and a session in the old format gets nothing from it
         assert_eq!(
-            pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &s32)), &s16, 1500),
+            pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &s32)), &s16, 1500, now),
             0
         );
     }
@@ -5610,18 +5822,20 @@ mod tests {
         let spec = PcmSpec::new(1000, 1, crate::audio::SampleFormat::S16);
         let config = Config::default();
         let max_ms = config.completeness.max_start_offset_ms;
+        let now = Instant::now();
         let mut pre_roll = None;
-        let prev = session_ended(Duration::from_millis(1600));
+        let prev = session_ended(now, Duration::from_millis(1600));
         feed_pre_roll(
             &mut pre_roll,
             1500,
             Some((7, &spec)),
             Some(&prev),
             &vec![1u8; 2000 * 2],
+            now,
         );
 
-        let coverage = pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500);
-        assert!((1500..1600).contains(&coverage), "{coverage}");
+        let coverage = pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500, now);
+        assert_eq!(coverage, 1500);
         assert!(3000u64.saturating_sub(coverage) <= max_ms);
         // apply_pre_roll then brings the session within the limit, so validate_completeness agrees
         let mut s = RecordingSession::new(
@@ -5633,7 +5847,7 @@ mod tests {
             None,
             crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
         );
-        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500);
+        apply_pre_roll(&mut s, pre_roll.as_ref(), Some((7, &spec)), 1500, now);
         assert!(
             s.started_at_offset_ms <= max_ms,
             "{}",
@@ -5642,19 +5856,22 @@ mod tests {
 
         // pre-roll off, other capture, or not enough buffered: no credit, still skipped
         assert_eq!(
-            pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 0),
+            pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 0, now),
             0
         );
         assert_eq!(
-            pre_roll_coverage_ms(pre_roll.as_ref(), Some((8, &spec)), &spec, 1500),
+            pre_roll_coverage_ms(pre_roll.as_ref(), Some((8, &spec)), &spec, 1500, now),
             0
         );
         assert_eq!(
-            pre_roll_coverage_ms(pre_roll.as_ref(), None, &spec, 1500),
+            pre_roll_coverage_ms(pre_roll.as_ref(), None, &spec, 1500, now),
             0
         );
-        assert_eq!(pre_roll_coverage_ms(None, Some((7, &spec)), &spec, 1500), 0);
-        let coverage = pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500);
+        assert_eq!(
+            pre_roll_coverage_ms(None, Some((7, &spec)), &spec, 1500, now),
+            0
+        );
+        let coverage = pre_roll_coverage_ms(pre_roll.as_ref(), Some((7, &spec)), &spec, 1500, now);
         assert!(5000u64.saturating_sub(coverage) > max_ms);
     }
 
