@@ -91,6 +91,14 @@ struct Cli {
     #[arg(long, global = true)]
     pre_roll_ms: Option<u64>,
 
+    /// Override `audio.spool_dir`, the directory for temporary raw PCM spool files
+    #[arg(long, global = true)]
+    spool_dir: Option<String>,
+
+    /// Override `audio.spool_threshold_mib`: auto takes spill to disk above this size (0 = only manual takes)
+    #[arg(long, global = true)]
+    spool_threshold_mib: Option<u64>,
+
     /// One-shot override for external metadata enrichment (`--enrichment` or `--enrichment=false`)
     #[arg(
         long,
@@ -359,6 +367,12 @@ async fn main() -> Result<()> {
     }
     if let Some(ms) = cli.pre_roll_ms {
         cfg.audio.pre_roll_ms = ms.min(recorder::MAX_PRE_ROLL_MS);
+    }
+    if let Some(dir) = cli.spool_dir {
+        cfg.audio.spool_dir = Some(dir);
+    }
+    if let Some(mib) = cli.spool_threshold_mib {
+        cfg.audio.spool_threshold_mib = mib;
     }
     if let Some(enr) = cli.enrichment {
         cfg.enrichment.enabled = enr;

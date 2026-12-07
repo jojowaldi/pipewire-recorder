@@ -105,6 +105,10 @@ audio:
   # Recent capture audio (ms, max 5000) kept while pw-record runs; prepended to a track whose
   # player reports Playing late (position > 0). 0 = disabled.
   pre_roll_ms: 0
+  # Directory for temporary raw PCM spool files (null = $XDG_CACHE_HOME/pipewire-recorder/spool)
+  spool_dir: null
+  # Auto takes move from RAM to a spool file once they exceed this many MiB (0 = only manual takes spool)
+  spool_threshold_mib: 64
 
 # Optional external metadata enrichment (disabled by default; toggle with `pipewire-recorder enrichment on|off|toggle`)
 enrichment:

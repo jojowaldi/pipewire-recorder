@@ -42,6 +42,9 @@ reason:
   stream_silent_pcm:
     en: "audio stream is silent for %{duration}, skipping silent take"
     de: "Audiostream ist seit %{duration} stumm, leere Aufnahme wird verworfen"
+  spool_write_failed:
+    en: "failed writing audio spool to disk, discarding incomplete take"
+    de: "Schreiben in den Spool fehlgeschlagen, unvollständige Aufnahme wird verworfen"
 error:
   save_index:
     en: "could not save the recordings index: %{err}"
@@ -64,6 +67,9 @@ error:
   split_recording:
     en: "could not split \"%{path}\": %{err}"
     de: "„%{path}“ konnte nicht aufgeteilt werden: %{err}"
+  invalid_spool_dir:
+    en: "spool directory \"%{dir}\" is not usable: %{err}"
+    de: "Spool-Ordner „%{dir}“ ist nicht nutzbar: %{err}"
   no_pipewire_target:
     en: "no PipeWire target selected"
     de: "kein PipeWire-Ziel ausgewählt"
@@ -73,6 +79,9 @@ error:
   empty_manual_recording:
     en: "manual recording captured no audio"
     de: "manuelle Aufnahme enthält kein Audio"
+  manual_buffer_full:
+    en: "manual recording stopped: buffer full or disk write failed; saving audio captured so far"
+    de: "manuelle Aufnahme gestoppt: Puffer voll oder Schreiben auf die Platte fehlgeschlagen; bisheriges Audio wird gespeichert"
   no_ports_for_target:
     en: "no capturable PipeWire ports found for \"%{target}\""
     de: "keine aufnehmbaren PipeWire-Ports für „%{target}“ gefunden"

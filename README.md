@@ -208,6 +208,16 @@ Supported placeholders: `{artist}`, `{album}`, `{album_artist}`, `{track_number}
 
 Some players announce a new track a few hundred ms after its audio has started. With `audio.pre_roll_ms` (e.g. `1500`, max `5000`, default `0` = off) the daemon keeps that much recent audio while `pw-record` is attached and prepends the missed part (up to the reported start position) to the new track. Recoverable audio also counts toward `completeness.max_start_offset_ms`: a track announced 3 s in with 1.5 s of pre-roll is treated as starting ~1.5 s late and is not skipped. Only audio captured after the previous track's predicted end (from its last known position and length) is ever prepended, so a stale position report at a track change cannot pull in the end of the previous track.
 
+### PCM Spooling
+
+```yaml
+audio:
+  spool_dir: null          # null = $XDG_CACHE_HOME/pipewire-recorder/spool (temp dir if unset)
+  spool_threshold_mib: 64  # auto takes move from RAM to a spool file above this size; 0 = only manual takes spool
+```
+
+Manual takes always buffer raw PCM in an unlinked temp file in `spool_dir`, so they have no length limit and a crash leaves no file behind. Encoders read the buffer in 64 KiB chunks (format conversion and mixdown included), so RAM stays flat while saving long takes.
+
 ---
 
 ## CLI Reference
@@ -253,6 +263,8 @@ pipewire-recorder verify-index         # Prune entries whose FLAC files no longe
 | `--enforce-unity-volume[=true\|false]` | Override `stream.enforce_unity_volume` |
 | `--track-end-grace-ms <MS>` | Override `completeness.track_end_grace_ms` (0 = off) |
 | `--pre-roll-ms <MS>` | Override `audio.pre_roll_ms` (0 = off, clamped to 5000) |
+| `--spool-dir <PATH>` | Override `audio.spool_dir` |
+| `--spool-threshold-mib <N>` | Override `audio.spool_threshold_mib` (0 = only manual takes spool) |
 | `--output-format <FMT>` | One-shot override for `audio.format` (`flac`, `mp3`, `opus`, `ogg`, `m4a`, `wav`) |
 | `--enrichment[=true\|false]` | One-shot override for `enrichment.enabled` |
 | `--musicbrainz[=true\|false]` | One-shot override for `enrichment.musicbrainz` (MusicBrainz + Cover Art Archive) |
@@ -269,7 +281,7 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 
 ### Events (`stdout`, daemon → client)
 
-- `{"type":"snapshot", ...}` — Full state snapshot emitted on startup, state changes, and once per second while recording (`recording_enabled`, `capturing`, `output_dir`, `output_format`, `bitrate_kbps`, `mpris_player`, `pipewire_target`, `enforce_unity_volume`, `track_end_grace_ms`, `pre_roll_ms`, `language`, `enrichment_enabled`, `musicbrainz`, `lrclib`, `deezer_itunes`, `player`, `pw_node`, `virtual_sink`, `track`, `index_count`).
+- `{"type":"snapshot", ...}` — Full state snapshot emitted on startup, state changes, and once per second while recording (`capabilities`, `recording_enabled`, `capturing`, `output_dir`, `output_format`, `bitrate_kbps`, `mpris_player`, `pipewire_target`, `enforce_unity_volume`, `track_end_grace_ms`, `pre_roll_ms`, `spool_dir` (`null` = default dir), `spool_threshold_mib`, `language`, `enrichment_enabled`, `musicbrainz`, `lrclib`, `deezer_itunes`, `player`, `pw_node`, `virtual_sink`, `track`, `index_count`). `track.spool_bytes` is the raw PCM size captured so far for the active recording (disk spool for manual takes; RAM for auto takes until they pass `audio.spool_threshold_mib`, then disk). It is set whenever `track` is present; when idle, `track` itself is `null`.
 - `{"type":"track_saved","entry":{...},"index_count":42}` — Emitted after a complete track is encoded, tagged, and indexed.
 - `{"type":"recent_tracks","entries":[...],"total":42}` — Most recently recorded tracks (newest first).
 
@@ -280,7 +292,7 @@ Entries in `track_saved` and `recent_tracks` look like `{"track_id":"...","title
 - `{"type":"error","message":"..."}` — Runtime error notification.
 - `{"type":"audio_levels","peak_dbfs":-12.4,"peak_hold_dbfs":-3.2,"rms_dbfs":-18.7,"clipping":false,"channels":[{"index":0,"peak_dbfs":-12.4,"peak_hold_dbfs":-3.2,"rms_dbfs":-18.7,"clipping":false}],"sources":[{"name":"USB Microphone","peak_dbfs":-9.1,"peak_hold_dbfs":-3.2,"rms_dbfs":-15.2,"clipping":false,"silent":false}]}` — Live level meter, only after `set_level_meter` opted in and only while capturing. Levels are dBFS over the last interval, clamped to `-120..0`; `peak_hold_dbfs` is the highest peak of the last 1.5 s, then drops to the current peak; `clipping` is set at `>= -0.1 dBFS` and held for 1.5 s; `sources` is filled for multi-stream captures only (`silent` uses `completeness.silence_detection.threshold_db`). One frame with all levels at `-120` is sent when capture stops, is replaced by another capture, or delivers no audio for at least two intervals (minimum 500 ms, checked once per second); it keeps the capture's `sources` names with `silent: true`. Advertised as `"level_meter"` in `snapshot.capabilities`.
 
-`snapshot.capabilities` lists optional features this daemon supports: `"bit_exact"`, `"silence_detection"`, `"multi_stream"`, `"split_recording"`, `"level_meter"`. Clients should only offer `split_recording` when `"split_recording"` is present.
+`snapshot.capabilities` lists optional features this daemon supports: `"bit_exact"`, `"silence_detection"`, `"multi_stream"`, `"split_recording"`, `"level_meter"`, `"disk_spool"`. Clients should only offer `split_recording` when `"split_recording"` is present; `"disk_spool"` means manual takes spool PCM to disk, falling back to RAM if the spool file cannot be created.
 
 ### Commands (`stdin`, client → daemon)
 
@@ -294,6 +306,7 @@ Entries in `track_saved` and `recent_tracks` look like `{"track_id":"...","title
 - `{"cmd":"set_track_end_grace","track_end_grace_ms":3000}` — Update and persist `completeness.track_end_grace_ms` live (0 disables it).
 - `{"cmd":"set_pre_roll","pre_roll_ms":1500}` — Update and persist `audio.pre_roll_ms` live (clamped to 0..=5000; 0 disables pre-roll and frees its buffer).
 - `{"cmd":"set_output_dir","output_dir":"~/Music/Recordings"}` — Update and persist `output_dir` live.
+- `{"cmd":"set_spool","spool_dir":"/abs/path","threshold_mib":64}` — Update and persist `audio.spool_dir` / `audio.spool_threshold_mib`; applies to the next take. Both fields are optional (left out = unchanged); `"spool_dir":null` resets to the default directory. `spool_dir` must be absolute and is created if missing; otherwise an `error` event is emitted and the old directory is kept.
 - `{"cmd":"set_language","language":"de"}` — Update and persist `language` live (`null` resets to system locale).
 - `{"cmd":"get_recent","limit":20}` — Request recent recorded entries from the index.
 - `{"cmd":"list_streams"}` — Request active MPRIS players and PipeWire output streams.

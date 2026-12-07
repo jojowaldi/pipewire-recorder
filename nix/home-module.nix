@@ -269,6 +269,16 @@ in
               default = 0;
               description = "Recent capture audio (ms, max 5000) prepended to a track whose player reports Playing late (0 = disabled).";
             };
+            spool_dir = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Directory for temporary raw PCM spool files (null = $XDG_CACHE_HOME/pipewire-recorder/spool).";
+            };
+            spool_threshold_mib = lib.mkOption {
+              type = lib.types.ints.unsigned;
+              default = 64;
+              description = "Auto takes move from RAM to a spool file once they exceed this many MiB (0 = only manual takes spool).";
+            };
           };
 
           enrichment = {

@@ -13,8 +13,8 @@ use zbus::message::Type;
 use zbus::{Connection, MatchRule, MessageStream};
 
 use crate::audio::{
-    BitExactStatus, DEFAULT_FALLBACK_CHANNELS, LevelMeter, PcmBuffer, PcmRingBuffer, PcmSpec,
-    SilenceTracker, negotiate_multi_pcm_spec, negotiate_pcm_spec,
+    BitExactStatus, DEFAULT_FALLBACK_CHANNELS, LevelMeter, PcmBuffer, PcmRingBuffer, PcmSource,
+    PcmSpec, SilenceTracker, negotiate_multi_pcm_spec, negotiate_pcm_spec, trim_silence_source,
 };
 use crate::config::{
     Config, MultiStreamLayout, OutputFormat, expand_path, normalize_manual_targets,
@@ -71,8 +71,158 @@ fn is_seek(
 /// Minimum continuous silence (ms) before reporting `stream_silent: true` in IPC track state.
 pub const STREAM_SILENT_WARNING_MS: u64 = 2_000;
 
-// shortcut: manual takes buffer PCM in RAM (~512 MiB cap); stream to a temp file if multi-hour manual sessions are needed
+// Manual takes spool PCM to disk (see `manual_pcm_buffer`); this RAM cap (~512 MiB) only applies
+// when the spool file cannot be created and the take falls back to an in-memory buffer.
 const MAX_MANUAL_PCM_BYTES: usize = 512 * 1024 * 1024;
+
+/// `(spool dir, auto spill threshold in MiB)` for the next take; set from config at startup and by
+/// IPC `set_spool`. Global so every buffer constructor sees it without threading `Config` through.
+static SPOOL_SETTINGS: LazyLock<std::sync::RwLock<(PathBuf, u64)>> =
+    LazyLock::new(|| std::sync::RwLock::new(spool_settings_from(&Config::default())));
+
+fn spool_settings_from(config: &Config) -> (PathBuf, u64) {
+    (
+        config.resolved_spool_dir(),
+        config.audio.spool_threshold_mib,
+    )
+}
+
+pub fn apply_spool_settings(config: &Config) {
+    *SPOOL_SETTINGS.write().unwrap_or_else(|e| e.into_inner()) = spool_settings_from(config);
+}
+
+fn spool_settings() -> (PathBuf, u64) {
+    SPOOL_SETTINGS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn spool_dir() -> PathBuf {
+    spool_settings().0
+}
+
+/// Clamps the spill threshold below `max_ram_bytes` so auto takes always spill before the RAM cap trips.
+fn auto_spill_threshold_bytes(mib: u64, spec: &PcmSpec, max_ram_bytes: usize) -> usize {
+    let requested = usize::try_from(mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+    requested.min(max_ram_bytes.saturating_sub(spec.bytes_per_frame()))
+}
+
+/// Auto takes stay in RAM up to `audio.spool_threshold_mib`, then move to a disk spool (0 = never).
+fn auto_pcm_buffer(spec: PcmSpec) -> PcmBuffer {
+    match spool_settings() {
+        (_, 0) => PcmBuffer::new(spec),
+        (dir, mib) => {
+            let bytes = auto_spill_threshold_bytes(mib, &spec, MAX_MANUAL_PCM_BYTES);
+            PcmBuffer::with_spill(spec, bytes, dir)
+        }
+    }
+}
+
+/// IPC `set_spool` paths must be absolute; the directory is created if missing and must be writable
+/// (an unusable dir would silently push manual takes back to the capped RAM buffer).
+fn validate_spool_dir(dir: &str) -> Result<(), String> {
+    if !Path::new(dir).is_absolute() {
+        return Err("path must be absolute".to_string());
+    }
+    let probe = PcmSpec {
+        sample_rate: 48_000,
+        channels: 1,
+        format: crate::audio::SampleFormat::S16,
+        channel_positions: Vec::new(),
+    };
+    PcmBuffer::new_spooled(probe, Path::new(dir))
+        .map(drop)
+        .map_err(|err| err.to_string())
+}
+
+/// Applies and persists only accepted `set_spool` fields so omitted fields keep CLI overrides off
+/// disk and rejected commands do not rewrite the config file. Returns `true` if anything changed.
+fn apply_set_spool(
+    config: &mut Config,
+    config_path: &Path,
+    emitter: Option<&IpcEmitter>,
+    spool_dir: Option<Option<String>>,
+    threshold_mib: Option<u64>,
+) -> bool {
+    let accepted_dir = match spool_dir.map(|d| d.map(|d| d.trim().to_string())) {
+        Some(Some(dir)) => match validate_spool_dir(&dir) {
+            Ok(()) => {
+                config.audio.spool_dir = Some(dir.clone());
+                Some(Some(dir))
+            }
+            Err(err) => {
+                warn!(dir, error = %err, "Rejected spool_dir via IPC");
+                if let Some(em) = emitter {
+                    em.emit_error(t!("error.invalid_spool_dir", dir = dir, err = err));
+                }
+                None
+            }
+        },
+        Some(None) => {
+            config.audio.spool_dir = None;
+            Some(None)
+        }
+        None => None,
+    };
+    if let Some(mib) = threshold_mib {
+        config.audio.spool_threshold_mib = mib;
+    }
+    if accepted_dir.is_none() && threshold_mib.is_none() {
+        return false;
+    }
+    persist_setting(config_path, "spool", emitter, |c| {
+        if let Some(ref dir) = accepted_dir {
+            c.audio.spool_dir = dir.clone();
+        }
+        if let Some(mib) = threshold_mib {
+            c.audio.spool_threshold_mib = mib;
+        }
+    });
+    info!(
+        spool_dir = %config.resolved_spool_dir().display(),
+        spool_threshold_mib = config.audio.spool_threshold_mib,
+        "Updated spool settings via IPC; applies to the next take"
+    );
+    true
+}
+
+/// Removes crash leftovers (`.tmp-spool-*` older than `max_age`) from the top level of the spool
+/// dir only: it is user-configurable, so the recursive `.tmp-*` output sweep is too broad here.
+fn sweep_stale_spool_files(dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp-spool-")
+            && entry.metadata().is_ok_and(|md| {
+                md.is_file()
+                    && md
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|age| age > max_age)
+            });
+        if stale && let Err(err) = std::fs::remove_file(entry.path()) {
+            debug!(path = %entry.path().display(), error = %err, "Spool sweep failed removing file");
+        }
+    }
+}
+
+/// Manual takes have no length limit, so their PCM goes to a disk spool instead of RAM.
+fn manual_pcm_buffer(spec: PcmSpec) -> PcmBuffer {
+    let dir = spool_dir();
+    match PcmBuffer::new_spooled(spec.clone(), &dir) {
+        Ok(buf) => buf,
+        Err(err) => {
+            warn!(dir = %dir.display(), error = %err, "Cannot create PCM spool; buffering manual take in RAM");
+            PcmBuffer::new(spec)
+        }
+    }
+}
 
 /// Auto takes with no track length buffer at most this long (~230 MB at 48 kHz f32 stereo).
 const NO_LENGTH_BUFFER_LIMIT_MS: u64 = 10 * 60 * 1000;
@@ -158,6 +308,7 @@ pub enum InvalidationReason {
         silent_ms: u64,
         no_audio_stream: bool,
     },
+    SpoolWriteFailed,
 }
 
 impl std::fmt::Display for InvalidationReason {
@@ -224,6 +375,7 @@ impl InvalidationReason {
                 locale = locale,
                 duration = secs(*silent_ms as i64)
             ),
+            Self::SpoolWriteFailed => t!("reason.spool_write_failed", locale = locale),
         }
         .into_owned()
     }
@@ -249,7 +401,7 @@ fn format_seconds(ms: i64, locale: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RecordingSession {
     pub meta: TrackMetadata,
     pub pcm: PcmBuffer,
@@ -283,7 +435,7 @@ impl RecordingSession {
         let skip_buffering = skip_reason.is_some();
         Self {
             meta,
-            pcm: PcmBuffer::new(spec),
+            pcm: auto_pcm_buffer(spec),
             bit_exact,
             started_at: now,
             last_pcm_at: None,
@@ -335,7 +487,7 @@ impl RecordingSession {
         let now = Instant::now();
         Self {
             meta,
-            pcm: PcmBuffer::new(spec),
+            pcm: manual_pcm_buffer(spec),
             bit_exact,
             started_at: now,
             last_pcm_at: None,
@@ -359,6 +511,10 @@ impl RecordingSession {
             self.pcm.push_bytes_capped(bytes, MAX_MANUAL_PCM_BYTES);
         } else if !self.skip_buffering && self.invalidated.is_none() {
             self.pcm.push_bytes(bytes);
+            if self.pcm.write_failed() {
+                self.invalidate(InvalidationReason::SpoolWriteFailed);
+                return;
+            }
         } else {
             return;
         }
@@ -415,12 +571,7 @@ impl RecordingSession {
     }
 
     pub fn is_at_manual_limit(&self) -> bool {
-        self.manual
-            && self
-                .pcm
-                .len_bytes()
-                .saturating_add(self.pcm.spec.bytes_per_frame())
-                > MAX_MANUAL_PCM_BYTES
+        self.manual && self.pcm.is_full(MAX_MANUAL_PCM_BYTES)
     }
 
     pub fn invalidate(&mut self, reason: InvalidationReason) {
@@ -462,6 +613,10 @@ impl RecordingSession {
     /// Caps auto takes: repeat-one keeps the same session, so past the track length plus slack
     /// the take is either complete (keep it, drop further audio) or never will be (invalidate).
     pub fn exceeds_buffer_limit(&mut self, config: &Config) -> bool {
+        self.exceeds_buffer_limit_with_ram_cap(config, MAX_MANUAL_PCM_BYTES)
+    }
+
+    fn exceeds_buffer_limit_with_ram_cap(&mut self, config: &Config, max_ram_bytes: usize) -> bool {
         let c = &config.completeness;
         // without a plausible length yet (0 or Chromium's i64::MAX livestream sentinel),
         // wait long enough for late mpris:length while keeping livestreams bounded
@@ -474,9 +629,7 @@ impl RecordingSession {
                 .saturating_add(c.track_end_grace_ms)
                 .saturating_add(30_000)
         };
-        if self.manual
-            || (self.captured_ms() <= limit_ms && self.pcm.len_bytes() < MAX_MANUAL_PCM_BYTES)
-        {
+        if self.manual || (self.captured_ms() <= limit_ms && !self.pcm.is_full(max_ram_bytes)) {
             return false;
         }
         if let Err(reason) = validate_completeness(self, config) {
@@ -500,7 +653,11 @@ impl RecordingSession {
     }
 
     pub fn reset_spec(&mut self, spec: PcmSpec, bit_exact: BitExactStatus) {
-        self.pcm = PcmBuffer::new(spec);
+        self.pcm = if self.manual {
+            manual_pcm_buffer(spec)
+        } else {
+            auto_pcm_buffer(spec)
+        };
         self.bit_exact = bit_exact;
         self.silence.reset();
         self.started_at = Instant::now();
@@ -514,6 +671,10 @@ pub fn validate_completeness(
 ) -> std::result::Result<(), InvalidationReason> {
     if let Some(ref reason) = session.invalidated {
         return Err(reason.clone());
+    }
+
+    if !session.manual && session.pcm.write_failed() {
+        return Err(InvalidationReason::SpoolWriteFailed);
     }
 
     if session.meta.is_advertisement() {
@@ -1595,6 +1756,8 @@ async fn emit_snapshot_if_changed(
         silence_detection_enabled,
         track_end_grace_ms: config.completeness.track_end_grace_ms,
         pre_roll_ms: config.audio.pre_roll_ms,
+        spool_dir: config.audio.spool_dir.clone(),
+        spool_threshold_mib: config.audio.spool_threshold_mib,
         language: rust_i18n::locale().to_string(),
         enrichment_enabled: config.enrichment.enabled,
         musicbrainz: config.enrichment.musicbrainz,
@@ -1644,9 +1807,12 @@ async fn run_daemon_inner(
     let art_cache = Arc::new(Mutex::new(CoverArtCache::default()));
     let enrichment_client = Arc::new(EnrichmentClient::new());
 
+    apply_spool_settings(&config);
     let sweep_dir = config.resolved_output_dir();
+    let spool_sweep_dir = spool_dir();
     tokio::spawn(async move {
         crate::tagger::sweep_stale_temp_files(&sweep_dir, Duration::from_secs(3600)).await;
+        sweep_stale_spool_files(&spool_sweep_dir, Duration::from_secs(3600));
     });
 
     info!(
@@ -2216,6 +2382,20 @@ async fn run_daemon_inner(
                             );
                         }
                     }
+                    IpcCommand::SetSpool {
+                        spool_dir,
+                        threshold_mib,
+                    } => {
+                        if apply_set_spool(
+                            &mut config,
+                            &config_path,
+                            emitter.as_ref(),
+                            spool_dir,
+                            threshold_mib,
+                        ) {
+                            apply_spool_settings(&config);
+                        }
+                    }
                     IpcCommand::SetLanguage { language } => {
                         config.language = crate::config::normalize_language(language.as_deref())
                             .map(str::to_owned);
@@ -2573,8 +2753,11 @@ async fn run_daemon_inner(
                         } else if hit_manual_limit {
                             warn!(
                                 max_bytes = MAX_MANUAL_PCM_BYTES,
-                                "Manual recording reached in-memory buffer limit; saving and stopping"
+                                "Manual recording buffer full (RAM limit or spool write failed); saving and stopping"
                             );
+                            if let Some(em) = emitter.as_ref() {
+                                em.emit_error(t!("error.manual_buffer_full"));
+                            }
                             stop_manual_recording(
                                 &config,
                                 &index,
@@ -3985,7 +4168,9 @@ fn classify_paused_or_stopped_session(
     match validate_completeness(session, config) {
         Ok(()) => PausedOrStoppedAction::Finalize,
         Err(
-            reason @ (InvalidationReason::StreamSilent { .. } | InvalidationReason::Advertisement),
+            reason @ (InvalidationReason::StreamSilent { .. }
+            | InvalidationReason::Advertisement
+            | InvalidationReason::SpoolWriteFailed),
         ) => PausedOrStoppedAction::Invalidate(reason),
         Err(reason @ InvalidationReason::MissingMetadata) => {
             if *status == PlaybackStatus::Stopped && session.just_started() {
@@ -4211,18 +4396,28 @@ fn multi_stream_source_names(
     kept.into_iter().map(source_display_name).collect()
 }
 
-fn select_pcm_bytes_for_encoding<'a>(pcm: &'a PcmBuffer, config: &Config) -> &'a [u8] {
+fn select_pcm_bytes_for_encoding<'a>(pcm: &'a PcmBuffer, config: &Config) -> PcmSource<'a> {
     if !config.audio.trim_silence {
-        return pcm.as_bytes();
+        return pcm.source();
     }
-    let trimmed =
-        pcm.trim_silence_frames(config.audio.silence_threshold_db, config.audio.max_trim_ms);
+    let trimmed = match trim_silence_source(
+        pcm.source(),
+        &pcm.spec,
+        config.audio.silence_threshold_db,
+        config.audio.max_trim_ms,
+    ) {
+        Ok(trimmed) => trimmed,
+        Err(err) => {
+            warn!(error = %err, "Failed reading PCM spool for silence trimming; using untrimmed PCM");
+            return pcm.source();
+        }
+    };
     if trimmed.is_empty() && !pcm.is_empty() {
         warn!(
             raw_bytes = pcm.len_bytes(),
             "Silence trimming removed all frames; falling back to untrimmed PCM"
         );
-        pcm.as_bytes()
+        pcm.source()
     } else {
         trimmed
     }
@@ -4292,7 +4487,7 @@ fn spawn_save_session(
             }
         }
 
-        let pcm_slice: &[u8] = select_pcm_bytes_for_encoding(&session.pcm, &cfg);
+        let pcm_slice = select_pcm_bytes_for_encoding(&session.pcm, &cfg);
 
         match encode_and_tag_audio_with_plan(
             pcm_slice,
@@ -4408,7 +4603,7 @@ fn spawn_save_session(
 
 /// A manual take cannot be replayed, so keep the raw audio when the configured encoder fails.
 async fn write_manual_wav_fallback(
-    pcm: &[u8],
+    pcm: PcmSource<'_>,
     spec: &PcmSpec,
     meta: &TrackMetadata,
     sources: &[ChannelSource],
@@ -5101,6 +5296,7 @@ pub async fn run_manual_record_cli(
     requested_output: Option<PathBuf>,
     duration_secs: Option<u64>,
 ) -> Result<()> {
+    apply_spool_settings(&config);
     let targets = resolve_effective_manual_targets(&requested_targets, &config);
     if targets.is_empty() {
         anyhow::bail!(
@@ -5259,7 +5455,7 @@ pub async fn run_manual_record_cli(
         println!("Press Ctrl+C to stop and save...");
     }
 
-    let mut pcm = PcmBuffer::new(spec.clone());
+    let mut pcm = manual_pcm_buffer(spec.clone());
 
     let stop_signal = wait_for_shutdown_signal();
     tokio::pin!(stop_signal);
@@ -5292,14 +5488,10 @@ pub async fn run_manual_record_cli(
                 match ev {
                     Some(PwStreamEvent::Bytes(bytes, _)) => {
                         pcm.push_bytes_capped(&bytes, MAX_MANUAL_PCM_BYTES);
-                        if pcm
-                            .len_bytes()
-                            .saturating_add(pcm.spec.bytes_per_frame())
-                            > MAX_MANUAL_PCM_BYTES
-                        {
+                        if pcm.is_full(MAX_MANUAL_PCM_BYTES) {
                             warn!(
                                 max_bytes = MAX_MANUAL_PCM_BYTES,
-                                "Manual recording reached in-memory buffer limit; stopping and saving"
+                                "Manual recording buffer full (RAM limit or spool write failed); stopping and saving"
                             );
                             break;
                         }
@@ -6149,15 +6341,17 @@ mod tests {
         let meta = test_meta(100);
         let cfg = Config::default();
 
-        let first = write_manual_wav_fallback(&pcm, &spec, &meta, &[], &cfg, &out)
-            .await
-            .unwrap();
+        let first =
+            write_manual_wav_fallback(PcmSource::Bytes(&pcm), &spec, &meta, &[], &cfg, &out)
+                .await
+                .unwrap();
         assert_eq!(first, dir.path().join("take.wav"));
         assert!(std::fs::metadata(&first).unwrap().len() > 44);
 
-        let second = write_manual_wav_fallback(&pcm, &spec, &meta, &[], &cfg, &out)
-            .await
-            .unwrap();
+        let second =
+            write_manual_wav_fallback(PcmSource::Bytes(&pcm), &spec, &meta, &[], &cfg, &out)
+                .await
+                .unwrap();
         assert_eq!(second, dir.path().join("take.fallback.wav"));
         assert!(std::fs::metadata(&second).unwrap().len() > 44);
     }
@@ -7089,7 +7283,9 @@ mod tests {
     fn s16_bytes(sample_rate: u32, duration_ms: u64, sample_val: i16) -> Vec<u8> {
         let frames = (sample_rate as u64 * duration_ms / 1000) as usize;
         let samples = vec![sample_val; frames * 2];
-        PcmBuffer::from_i16_samples(sample_rate, 2, &samples).data
+        PcmBuffer::from_i16_samples(sample_rate, 2, &samples)
+            .as_bytes()
+            .to_vec()
     }
 
     #[test]
@@ -8546,6 +8742,211 @@ mod tests {
     }
 
     #[test]
+    fn spool_dir_validation_and_sweep_stay_narrow() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(validate_spool_dir("relative/spool").is_err());
+        let nested = dir.path().join("a/b");
+        assert!(validate_spool_dir(nested.to_str().unwrap()).is_ok());
+        assert_eq!(std::fs::read_dir(&nested).unwrap().count(), 0);
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(validate_spool_dir(file.to_str().unwrap()).is_err());
+
+        let spool = dir.path().join(".tmp-spool-1-2.pcm");
+        let other = dir.path().join(".tmp-other");
+        let deep = nested.join(".tmp-spool-3-4.pcm");
+        for p in [&spool, &other, &deep] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        sweep_stale_spool_files(dir.path(), Duration::ZERO);
+        assert!(!spool.exists());
+        assert!(other.exists() && deep.exists());
+    }
+
+    #[test]
+    fn spooled_auto_session_is_not_capped_by_ram_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+        let chunk = vec![1u8; 4096];
+
+        let mut spooled = RecordingSession::new(
+            test_meta(60_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        spooled.pcm = PcmBuffer::new_spooled(spec.clone(), dir.path()).unwrap();
+        spooled.push_bytes(&chunk);
+        assert!(!spooled.exceeds_buffer_limit_with_ram_cap(&cfg, 1024));
+        assert!(spooled.invalidated.is_none());
+
+        let mut ram = RecordingSession::new(
+            test_meta(60_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        ram.pcm = PcmBuffer::new(spec);
+        ram.push_bytes(&chunk);
+        assert!(ram.exceeds_buffer_limit_with_ram_cap(&cfg, 1024));
+        assert!(ram.invalidated.is_some());
+    }
+
+    #[test]
+    fn high_spill_threshold_still_spills_before_ram_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        for (spec, mib) in [
+            (
+                PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16),
+                512,
+            ),
+            (
+                PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S24),
+                1024,
+            ),
+        ] {
+            let max_ram = 1024;
+            let threshold = auto_spill_threshold_bytes(mib, &spec, max_ram);
+            let mut session = RecordingSession::new(
+                test_meta(60_000),
+                spec.clone(),
+                BitExactStatus::Verified,
+                0,
+                0,
+                None,
+                crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+            );
+            session.pcm = PcmBuffer::with_spill(spec.clone(), threshold, dir.path().to_path_buf());
+            let frame = vec![1u8; spec.bytes_per_frame()];
+            for _ in 0..(max_ram / frame.len() + 10) {
+                assert!(!session.exceeds_buffer_limit_with_ram_cap(&cfg, max_ram));
+                session.push_bytes(&frame);
+            }
+            assert!(session.pcm.is_spooled());
+            assert!(session.invalidated.is_none());
+            assert!(session.pcm.len_bytes() > max_ram);
+        }
+    }
+
+    #[test]
+    fn spool_write_failure_invalidates_auto_take_even_near_track_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let spec = PcmSpec::new(1000, 2, crate::audio::SampleFormat::S16);
+        let mut session = RecordingSession::new(
+            test_meta(60_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        session.pcm = PcmBuffer::new_spooled(spec, dir.path()).unwrap();
+        // 59 s of 60 s track: within the 3 s duration tolerance, so it would pass without the write check.
+        let audible = s16_bytes(1000, 59_000, 8000);
+        session.push_bytes(&audible);
+        assert!(validate_completeness(&session, &cfg).is_ok());
+
+        session.pcm.mark_write_failed();
+        assert_eq!(
+            validate_completeness(&session, &cfg),
+            Err(InvalidationReason::SpoolWriteFailed)
+        );
+        assert_eq!(
+            classify_paused_or_stopped_session(&session, &cfg, &PlaybackStatus::Stopped),
+            PausedOrStoppedAction::Invalidate(InvalidationReason::SpoolWriteFailed)
+        );
+
+        session.push_bytes(&audible[..4]);
+        assert_eq!(
+            session.invalidated,
+            Some(InvalidationReason::SpoolWriteFailed)
+        );
+        assert!(session.pcm.is_empty());
+    }
+
+    #[test]
+    fn set_spool_persists_only_accepted_fields_and_skips_writes_on_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let saved_dir = dir.path().join("saved-spool");
+        let cli_dir = dir.path().join("cli-override");
+        let new_dir = dir.path().join("new-spool");
+
+        let mut disk_cfg = Config::default();
+        disk_cfg.audio.spool_dir = Some(saved_dir.to_string_lossy().into_owned());
+        disk_cfg.audio.spool_threshold_mib = 64;
+        disk_cfg.save(&cfg_path).unwrap();
+
+        // Simulate a one-shot CLI override of spool_dir in live memory.
+        let mut live_cfg = disk_cfg.clone();
+        live_cfg.audio.spool_dir = Some(cli_dir.to_string_lossy().into_owned());
+
+        // Rejected spool_dir with no threshold must not touch disk or live config.
+        let before = std::fs::read(&cfg_path).unwrap();
+        assert!(!apply_set_spool(
+            &mut live_cfg,
+            &cfg_path,
+            None,
+            Some(Some("relative/path".to_string())),
+            None,
+        ));
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), before);
+        let on_disk = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(on_disk.audio.spool_dir, disk_cfg.audio.spool_dir);
+        assert_eq!(on_disk.audio.spool_threshold_mib, 64);
+
+        // Updating only threshold_mib must not leak the live CLI spool_dir override onto disk.
+        assert!(apply_set_spool(
+            &mut live_cfg,
+            &cfg_path,
+            None,
+            None,
+            Some(128)
+        ));
+        let on_disk = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(on_disk.audio.spool_dir, disk_cfg.audio.spool_dir);
+        assert_eq!(on_disk.audio.spool_threshold_mib, 128);
+        assert_eq!(live_cfg.audio.spool_threshold_mib, 128);
+
+        // Accepted spool_dir updates both live config and disk without clobbering threshold_mib.
+        assert!(apply_set_spool(
+            &mut live_cfg,
+            &cfg_path,
+            None,
+            Some(Some(new_dir.to_string_lossy().into_owned())),
+            None,
+        ));
+        let on_disk = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(
+            on_disk.audio.spool_dir.as_deref(),
+            Some(new_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(on_disk.audio.spool_threshold_mib, 128);
+
+        // Explicit null resets spool_dir to None on disk.
+        assert!(apply_set_spool(
+            &mut live_cfg,
+            &cfg_path,
+            None,
+            Some(None),
+            None,
+        ));
+        let on_disk = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(on_disk.audio.spool_dir, None);
+        assert_eq!(live_cfg.audio.spool_dir, None);
+    }
+
+    #[test]
     fn select_pcm_bytes_for_encoding_falls_back_when_trim_empties_buffer() {
         let mut cfg = Config::default();
         cfg.audio.trim_silence = true;
@@ -8556,7 +8957,7 @@ mod tests {
                 .is_empty()
         );
         let selected = select_pcm_bytes_for_encoding(&pcm, &cfg);
-        assert_eq!(selected.len(), pcm.len_bytes());
+        assert_eq!(selected.len(), pcm.len_bytes() as u64);
         assert!(!selected.is_empty());
     }
 

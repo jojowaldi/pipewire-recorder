@@ -399,6 +399,16 @@ fn channel_pan_weights(
     }
 }
 
+/// Output spec of `mixdown_to_stereo`.
+pub fn stereo_mix_spec(spec: &PcmSpec) -> PcmSpec {
+    PcmSpec {
+        sample_rate: spec.sample_rate.max(1),
+        channels: 2,
+        format: spec.format,
+        channel_positions: vec!["FL".to_string(), "FR".to_string()],
+    }
+}
+
 /// Downmix a multi-stream / multi-channel raw LE PCM buffer into stereo (`2` channels)
 /// with safe gain scaling so summing full-scale sources never clips.
 pub fn mixdown_to_stereo(
@@ -406,12 +416,7 @@ pub fn mixdown_to_stereo(
     spec: &PcmSpec,
     sources: &[ChannelSource],
 ) -> (Vec<u8>, PcmSpec) {
-    let stereo_spec = PcmSpec {
-        sample_rate: spec.sample_rate.max(1),
-        channels: 2,
-        format: spec.format,
-        channel_positions: vec!["FL".to_string(), "FR".to_string()],
-    };
+    let stereo_spec = stereo_mix_spec(spec);
 
     let in_frame_bytes = spec.bytes_per_frame().max(1);
     let total_frames = pcm_bytes.len() / in_frame_bytes;
@@ -546,19 +551,139 @@ impl fmt::Display for BitExactStatus {
     }
 }
 
+/// Bytes per read when streaming PCM out of a buffer (encoder input, silence trimming).
+pub const PCM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Read-only view of frame-aligned PCM, in RAM or in a spool file. Spool reads use `pread`,
+/// so a view never moves the write position of the buffer it came from.
+#[derive(Debug, Clone, Copy)]
+pub enum PcmSource<'a> {
+    Bytes(&'a [u8]),
+    File {
+        file: &'a std::fs::File,
+        start: u64,
+        len: u64,
+    },
+}
+
+impl<'a> PcmSource<'a> {
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(data) => data.len() as u64,
+            Self::File { len, .. } => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Sub-range `start..end`, relative to this view.
+    pub fn slice(self, start: u64, end: u64) -> Self {
+        match self {
+            Self::Bytes(data) => Self::Bytes(&data[start as usize..end as usize]),
+            Self::File {
+                file,
+                start: base,
+                len,
+            } => {
+                assert!(start <= end && end <= len, "PcmSource::slice out of range");
+                Self::File {
+                    file,
+                    start: base + start,
+                    len: end - start,
+                }
+            }
+        }
+    }
+
+    /// `len` bytes at `offset`: borrowed for RAM, read into `buf` for a spool.
+    pub fn chunk<'b>(
+        &self,
+        offset: u64,
+        len: usize,
+        buf: &'b mut Vec<u8>,
+    ) -> std::io::Result<&'b [u8]>
+    where
+        'a: 'b,
+    {
+        match *self {
+            Self::Bytes(data) => Ok(&data[offset as usize..offset as usize + len]),
+            Self::File { file, start, .. } => {
+                buf.resize(len, 0);
+                std::os::unix::fs::FileExt::read_exact_at(file, buf, start + offset)?;
+                Ok(buf)
+            }
+        }
+    }
+}
+
 /// Frame-aligned raw little-endian PCM buffer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct PcmBuffer {
     pub spec: PcmSpec,
-    pub data: Vec<u8>,
+    storage: PcmStorage,
+    /// RAM buffer moves to a spool in `dir` once it holds more than this many bytes (one attempt).
+    spill: Option<(usize, std::path::PathBuf)>,
+}
+
+#[derive(Debug)]
+enum PcmStorage {
+    Memory(Vec<u8>),
+    /// Unlinked temp file: RAM stays flat during long takes and a crash leaves nothing behind.
+    Spool {
+        file: std::fs::File,
+        len: usize,
+        write_failed: bool,
+    },
 }
 
 impl PcmBuffer {
     pub fn new(spec: PcmSpec) -> Self {
         Self {
             spec,
-            data: Vec::new(),
+            storage: PcmStorage::Memory(Vec::new()),
+            spill: None,
         }
+    }
+
+    /// RAM buffer that moves to a disk spool in `dir` once it exceeds `threshold_bytes`.
+    pub fn with_spill(spec: PcmSpec, threshold_bytes: usize, dir: std::path::PathBuf) -> Self {
+        Self {
+            spill: Some((threshold_bytes, dir)),
+            ..Self::new(spec)
+        }
+    }
+
+    /// Disk-backed buffer in `dir`. The file is unlinked right after creation, so it is
+    /// freed when the buffer is dropped or the process dies.
+    pub fn new_spooled(spec: PcmSpec, dir: &std::path::Path) -> std::io::Result<Self> {
+        static SPOOL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        std::fs::create_dir_all(dir)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = SPOOL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // `.tmp-` prefix: the startup temp sweep removes it if we crash before the unlink below.
+        let path = dir.join(format!(
+            ".tmp-spool-{}-{nanos}-{seq}.pcm",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        std::fs::remove_file(&path)?;
+        Ok(Self {
+            spec,
+            storage: PcmStorage::Spool {
+                file,
+                len: 0,
+                write_failed: false,
+            },
+            spill: None,
+        })
     }
 
     #[cfg(test)]
@@ -566,7 +691,11 @@ impl PcmBuffer {
         let frame_bytes = spec.bytes_per_frame();
         let aligned = data.len() - (data.len() % frame_bytes);
         data.truncate(aligned);
-        Self { spec, data }
+        Self {
+            spec,
+            storage: PcmStorage::Memory(data),
+            spill: None,
+        }
     }
 
     #[cfg(test)]
@@ -583,18 +712,109 @@ impl PcmBuffer {
         let frame_bytes = self.spec.bytes_per_frame();
         let usable = bytes.len() - (bytes.len() % frame_bytes);
         if usable > 0 {
-            self.data.extend_from_slice(&bytes[..usable]);
+            self.append(&bytes[..usable]);
         }
     }
 
+    /// `max_bytes` caps RAM only; a disk spool takes everything until a write fails.
     pub fn push_bytes_capped(&mut self, bytes: &[u8], max_bytes: usize) {
+        if matches!(self.storage, PcmStorage::Spool { .. }) {
+            return self.push_bytes(bytes);
+        }
         let frame_bytes = self.spec.bytes_per_frame();
-        let remaining = max_bytes.saturating_sub(self.data.len());
+        let remaining = max_bytes.saturating_sub(self.len_bytes());
         let cap = remaining - (remaining % frame_bytes);
         let usable = bytes.len().min(cap);
         let aligned = usable - (usable % frame_bytes);
         if aligned > 0 {
-            self.data.extend_from_slice(&bytes[..aligned]);
+            self.append(&bytes[..aligned]);
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        match &mut self.storage {
+            PcmStorage::Memory(data) => {
+                data.extend_from_slice(bytes);
+                if self
+                    .spill
+                    .as_ref()
+                    .is_some_and(|(threshold, _)| data.len() > *threshold)
+                    && let Some((_, dir)) = self.spill.take()
+                {
+                    self.spill_to(&dir);
+                }
+            }
+            PcmStorage::Spool {
+                file,
+                len,
+                write_failed,
+            } => {
+                if *write_failed {
+                    return;
+                }
+                if let Err(err) = std::io::Write::write_all(file, bytes) {
+                    tracing::error!(error = %err, "Failed writing PCM spool; keeping audio captured so far");
+                    *write_failed = true;
+                    // Drop a partially written chunk so the spool stays frame-aligned.
+                    if let Err(err) = file.set_len(*len as u64).and_then(|()| {
+                        std::io::Seek::seek(file, std::io::SeekFrom::Start(*len as u64))
+                    }) {
+                        tracing::warn!(error = %err, "Failed rolling back partial PCM spool write");
+                    }
+                } else {
+                    *len += bytes.len();
+                }
+            }
+        }
+    }
+
+    /// Moves RAM contents to a new spool; on any error the audio stays in RAM.
+    // shortcut: one blocking write of up to `threshold` bytes on the caller's (async) thread, and no
+    // retry after a failure; move to a writer thread if slow disks stall capture.
+    fn spill_to(&mut self, dir: &std::path::Path) {
+        let PcmStorage::Memory(data) = &self.storage else {
+            return;
+        };
+        match Self::new_spooled(self.spec.clone(), dir) {
+            Ok(mut spooled) => {
+                spooled.append(data);
+                if spooled.is_full(0) {
+                    tracing::warn!(dir = %dir.display(), "Failed spilling PCM to disk; keeping take in RAM");
+                } else {
+                    tracing::debug!(dir = %dir.display(), bytes = data.len(), "Spilled PCM buffer to disk");
+                    self.storage = spooled.storage;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(dir = %dir.display(), error = %err, "Cannot create PCM spool; keeping take in RAM");
+            }
+        }
+    }
+
+    /// Memory buffer: next frame would pass `max_bytes`. Spool: a write failed (e.g. disk full).
+    pub fn is_full(&self, max_bytes: usize) -> bool {
+        match &self.storage {
+            PcmStorage::Memory(data) => {
+                data.len().saturating_add(self.spec.bytes_per_frame()) > max_bytes
+            }
+            PcmStorage::Spool { write_failed, .. } => *write_failed,
+        }
+    }
+
+    pub fn write_failed(&self) -> bool {
+        matches!(
+            self.storage,
+            PcmStorage::Spool {
+                write_failed: true,
+                ..
+            }
+        )
+    }
+
+    #[cfg(test)]
+    pub fn mark_write_failed(&mut self) {
+        if let PcmStorage::Spool { write_failed, .. } = &mut self.storage {
+            *write_failed = true;
         }
     }
 
@@ -603,16 +823,41 @@ impl PcmBuffer {
     }
 
     pub fn len_bytes(&self) -> usize {
-        self.data.len()
+        match &self.storage {
+            PcmStorage::Memory(data) => data.len(),
+            PcmStorage::Spool { len, .. } => *len,
+        }
     }
 
+    #[cfg(test)]
+    pub fn is_spooled(&self) -> bool {
+        matches!(self.storage, PcmStorage::Spool { .. })
+    }
+
+    /// Everything captured so far, for streaming to an encoder in bounded chunks.
+    pub fn source(&self) -> PcmSource<'_> {
+        match &self.storage {
+            PcmStorage::Memory(data) => PcmSource::Bytes(data),
+            PcmStorage::Spool { file, len, .. } => PcmSource::File {
+                file,
+                start: 0,
+                len: *len as u64,
+            },
+        }
+    }
+
+    /// RAM buffers only; panics on a spool (use `source`).
+    #[cfg(test)]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.data
+        match &self.storage {
+            PcmStorage::Memory(data) => data,
+            PcmStorage::Spool { .. } => panic!("PcmBuffer::as_bytes on a spool; use source()"),
+        }
     }
 
     pub fn frames(&self) -> u64 {
         let frame_bytes = self.spec.bytes_per_frame();
-        (self.data.len() / frame_bytes) as u64
+        (self.len_bytes() / frame_bytes) as u64
     }
 
     pub fn duration_ms(&self) -> u64 {
@@ -625,20 +870,41 @@ impl PcmBuffer {
         let max_bytes = usize::try_from(max_frames)
             .unwrap_or(usize::MAX)
             .saturating_mul(frame_bytes);
-        self.data.truncate(max_bytes);
+        self.truncate_bytes(max_bytes);
+    }
+
+    fn truncate_bytes(&mut self, max_bytes: usize) {
+        match &mut self.storage {
+            PcmStorage::Memory(data) => data.truncate(max_bytes),
+            PcmStorage::Spool { file, len, .. } => {
+                if max_bytes >= *len {
+                    return;
+                }
+                if let Err(err) = file.set_len(max_bytes as u64).and_then(|()| {
+                    std::io::Seek::seek(file, std::io::SeekFrom::Start(max_bytes as u64))
+                }) {
+                    tracing::warn!(error = %err, "Failed truncating PCM spool");
+                    return;
+                }
+                *len = max_bytes;
+            }
+        }
     }
 
     pub fn clear(&mut self) {
-        self.data.clear();
+        self.truncate_bytes(0);
     }
 
     pub fn clear_and_shrink(&mut self) {
-        self.data.clear();
-        self.data.shrink_to_fit();
+        self.truncate_bytes(0);
+        if let PcmStorage::Memory(data) = &mut self.storage {
+            data.shrink_to_fit();
+        }
     }
 
+    #[cfg(test)]
     pub fn trim_silence_frames(&self, threshold_db: f32, max_trim_ms: u64) -> &[u8] {
-        trim_silence_bytes(&self.data, &self.spec, threshold_db, max_trim_ms)
+        trim_silence_bytes(self.as_bytes(), &self.spec, threshold_db, max_trim_ms)
     }
 }
 
@@ -779,45 +1045,61 @@ pub fn pack_s32le_to_s24le(s32_bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Trim leading and trailing digital silence from frame-aligned raw LE PCM bytes.
+#[cfg(test)]
 pub fn trim_silence_bytes<'a>(
     data: &'a [u8],
     spec: &PcmSpec,
     threshold_db: f32,
     max_trim_ms: u64,
 ) -> &'a [u8] {
+    match trim_silence_source(PcmSource::Bytes(data), spec, threshold_db, max_trim_ms) {
+        Ok(PcmSource::Bytes(trimmed)) => trimmed,
+        _ => unreachable!("RAM sources never fail to read"),
+    }
+}
+
+/// Trim leading and trailing digital silence, reading at most `PCM_CHUNK_BYTES` at a time.
+pub fn trim_silence_source<'a>(
+    src: PcmSource<'a>,
+    spec: &PcmSpec,
+    threshold_db: f32,
+    max_trim_ms: u64,
+) -> std::io::Result<PcmSource<'a>> {
     let frame_bytes = spec.bytes_per_frame();
-    let total_frames = data.len() / frame_bytes;
-    if total_frames == 0 {
-        return &data[..0];
-    }
-
-    let aligned = &data[..total_frames * frame_bytes];
+    let fb = frame_bytes as u64;
+    let total_frames = src.len() / fb;
     let threshold_linear = db_to_linear(threshold_db);
-    let max_frames =
-        usize::try_from((spec.sample_rate.max(1) as u64).saturating_mul(max_trim_ms) / 1000)
-            .unwrap_or(usize::MAX);
+    let max_frames = (spec.sample_rate.max(1) as u64).saturating_mul(max_trim_ms) / 1000;
+    let chunk_frames = (PCM_CHUNK_BYTES / frame_bytes).max(1) as u64;
+    let mut buf = Vec::new();
 
-    let mut start_frame = 0usize;
-    while start_frame < total_frames && start_frame < max_frames {
-        let frame = &aligned[start_frame * frame_bytes..(start_frame + 1) * frame_bytes];
-        if frame_exceeds_threshold(frame, spec.format, threshold_linear) {
-            break;
+    let lead_limit = total_frames.min(max_frames);
+    let mut start_frame = 0u64;
+    'lead: while start_frame < lead_limit {
+        let n = chunk_frames.min(lead_limit - start_frame);
+        let chunk = src.chunk(start_frame * fb, (n * fb) as usize, &mut buf)?;
+        for frame in chunk.chunks_exact(frame_bytes) {
+            if frame_exceeds_threshold(frame, spec.format, threshold_linear) {
+                break 'lead;
+            }
+            start_frame += 1;
         }
-        start_frame += 1;
     }
 
+    let tail_limit = start_frame.max(total_frames.saturating_sub(max_frames));
     let mut end_frame = total_frames;
-    let mut trimmed_end = 0usize;
-    while end_frame > start_frame && trimmed_end < max_frames {
-        let frame = &aligned[(end_frame - 1) * frame_bytes..end_frame * frame_bytes];
-        if frame_exceeds_threshold(frame, spec.format, threshold_linear) {
-            break;
+    'tail: while end_frame > tail_limit {
+        let n = chunk_frames.min(end_frame - tail_limit);
+        let chunk = src.chunk((end_frame - n) * fb, (n * fb) as usize, &mut buf)?;
+        for frame in chunk.chunks_exact(frame_bytes).rev() {
+            if frame_exceeds_threshold(frame, spec.format, threshold_linear) {
+                break 'tail;
+            }
+            end_frame -= 1;
         }
-        end_frame -= 1;
-        trimmed_end += 1;
     }
 
-    &aligned[start_frame * frame_bytes..end_frame * frame_bytes]
+    Ok(src.slice(start_frame * fb, end_frame * fb))
 }
 
 pub const DEFAULT_SILENCE_THRESHOLD_DB: f32 = -80.0;
@@ -1185,6 +1467,93 @@ mod tests {
         assert_eq!(buf.frames(), 24_000);
         assert_eq!(buf.duration_ms(), 500);
         assert_eq!(buf.len_bytes(), 24_000 * 6);
+    }
+
+    #[test]
+    fn spooled_buffer_roundtrips_truncates_and_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = PcmSpec::new(48_000, 2, SampleFormat::S24);
+        let mut spool = PcmBuffer::new_spooled(spec.clone(), dir.path()).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let chunk: Vec<u8> = (0..6 * 1000 + 5).map(|i| i as u8).collect();
+        for _ in 0..300 {
+            spool.push_bytes_capped(&chunk, 6); // RAM cap must not limit the spool
+        }
+        assert_eq!(spool.frames(), 300_000);
+        assert!(!spool.is_full(6));
+
+        spool.truncate_frames(1500);
+        spool.push_bytes(&chunk[..6]);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&chunk[..6000]);
+        expected.extend_from_slice(&chunk[..3000]);
+        expected.extend_from_slice(&chunk[..6]);
+        let src = spool.source();
+        let mut buf = Vec::new();
+        assert_eq!(
+            src.chunk(0, src.len() as usize, &mut buf).unwrap(),
+            &expected[..]
+        );
+        assert_eq!(
+            src.slice(6, 12).chunk(0, 6, &mut buf).unwrap(),
+            &expected[6..12]
+        );
+
+        spool.clear();
+        assert!(spool.is_empty());
+        assert!(spool.source().is_empty());
+    }
+
+    #[test]
+    fn ram_buffer_spills_to_spool_past_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = PcmSpec::new(48_000, 2, SampleFormat::S16);
+        let mut buf = PcmBuffer::with_spill(spec, 1000, dir.path().to_path_buf());
+        let data: Vec<u8> = (0..4000u32).map(|i| i as u8).collect();
+        buf.push_bytes(&data[..800]);
+        assert!(!buf.is_spooled());
+        buf.push_bytes(&data[800..]);
+        assert!(buf.is_spooled());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let mut out = Vec::new();
+        assert_eq!(buf.source().chunk(0, 4000, &mut out).unwrap(), &data[..]);
+
+        // Unusable dir: one failed attempt, audio stays in RAM.
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"").unwrap();
+        let mut ram = PcmBuffer::with_spill(PcmSpec::new(48_000, 2, SampleFormat::S16), 4, file);
+        ram.push_bytes(&data[..8]);
+        ram.push_bytes(&data[8..16]);
+        assert!(!ram.is_spooled());
+        assert_eq!(ram.as_bytes(), &data[..16]);
+    }
+
+    #[test]
+    fn trim_silence_source_on_spool_matches_ram_across_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        // 9-byte frames do not divide PCM_CHUNK_BYTES; ~2 s of silence on each side spans many chunks.
+        let spec = PcmSpec::new(48_000, 3, SampleFormat::S24);
+        let mut data = vec![0u8; 100_000 * 9];
+        for b in &mut data[40_000 * 9..60_000 * 9] {
+            *b = 0x40;
+        }
+        let mut spool = PcmBuffer::new_spooled(spec.clone(), dir.path()).unwrap();
+        spool.push_bytes(&data);
+        for max_trim_ms in [0, 100, 500, 1500, 5000] {
+            let ram = trim_silence_bytes(&data, &spec, -60.0, max_trim_ms);
+            let trimmed = trim_silence_source(spool.source(), &spec, -60.0, max_trim_ms).unwrap();
+            let mut buf = Vec::new();
+            assert_eq!(
+                trimmed.chunk(0, trimmed.len() as usize, &mut buf).unwrap(),
+                ram,
+                "max_trim_ms={max_trim_ms}"
+            );
+        }
+        assert_eq!(
+            trim_silence_bytes(&data, &spec, -60.0, 5000),
+            &data[40_000 * 9..60_000 * 9]
+        );
     }
 
     #[test]
