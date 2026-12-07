@@ -102,12 +102,18 @@ fn spool_dir() -> PathBuf {
     spool_settings().0
 }
 
+/// Clamps the spill threshold below `max_ram_bytes` so auto takes always spill before the RAM cap trips.
+fn auto_spill_threshold_bytes(mib: u64, spec: &PcmSpec, max_ram_bytes: usize) -> usize {
+    let requested = usize::try_from(mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+    requested.min(max_ram_bytes.saturating_sub(spec.bytes_per_frame()))
+}
+
 /// Auto takes stay in RAM up to `audio.spool_threshold_mib`, then move to a disk spool (0 = never).
 fn auto_pcm_buffer(spec: PcmSpec) -> PcmBuffer {
     match spool_settings() {
         (_, 0) => PcmBuffer::new(spec),
         (dir, mib) => {
-            let bytes = usize::try_from(mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+            let bytes = auto_spill_threshold_bytes(mib, &spec, MAX_MANUAL_PCM_BYTES);
             PcmBuffer::with_spill(spec, bytes, dir)
         }
     }
@@ -302,6 +308,7 @@ pub enum InvalidationReason {
         silent_ms: u64,
         no_audio_stream: bool,
     },
+    SpoolWriteFailed,
 }
 
 impl std::fmt::Display for InvalidationReason {
@@ -368,6 +375,7 @@ impl InvalidationReason {
                 locale = locale,
                 duration = secs(*silent_ms as i64)
             ),
+            Self::SpoolWriteFailed => t!("reason.spool_write_failed", locale = locale),
         }
         .into_owned()
     }
@@ -503,6 +511,10 @@ impl RecordingSession {
             self.pcm.push_bytes_capped(bytes, MAX_MANUAL_PCM_BYTES);
         } else if !self.skip_buffering && self.invalidated.is_none() {
             self.pcm.push_bytes(bytes);
+            if self.pcm.write_failed() {
+                self.invalidate(InvalidationReason::SpoolWriteFailed);
+                return;
+            }
         } else {
             return;
         }
@@ -659,6 +671,10 @@ pub fn validate_completeness(
 ) -> std::result::Result<(), InvalidationReason> {
     if let Some(ref reason) = session.invalidated {
         return Err(reason.clone());
+    }
+
+    if !session.manual && session.pcm.write_failed() {
+        return Err(InvalidationReason::SpoolWriteFailed);
     }
 
     if session.meta.is_advertisement() {
@@ -4152,7 +4168,9 @@ fn classify_paused_or_stopped_session(
     match validate_completeness(session, config) {
         Ok(()) => PausedOrStoppedAction::Finalize,
         Err(
-            reason @ (InvalidationReason::StreamSilent { .. } | InvalidationReason::Advertisement),
+            reason @ (InvalidationReason::StreamSilent { .. }
+            | InvalidationReason::Advertisement
+            | InvalidationReason::SpoolWriteFailed),
         ) => PausedOrStoppedAction::Invalidate(reason),
         Err(reason @ InvalidationReason::MissingMetadata) => {
             if *status == PlaybackStatus::Stopped && session.just_started() {
@@ -8779,6 +8797,81 @@ mod tests {
         ram.push_bytes(&chunk);
         assert!(ram.exceeds_buffer_limit_with_ram_cap(&cfg, 1024));
         assert!(ram.invalidated.is_some());
+    }
+
+    #[test]
+    fn high_spill_threshold_still_spills_before_ram_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        for (spec, mib) in [
+            (
+                PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16),
+                512,
+            ),
+            (
+                PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S24),
+                1024,
+            ),
+        ] {
+            let max_ram = 1024;
+            let threshold = auto_spill_threshold_bytes(mib, &spec, max_ram);
+            let mut session = RecordingSession::new(
+                test_meta(60_000),
+                spec.clone(),
+                BitExactStatus::Verified,
+                0,
+                0,
+                None,
+                crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+            );
+            session.pcm = PcmBuffer::with_spill(spec.clone(), threshold, dir.path().to_path_buf());
+            let frame = vec![1u8; spec.bytes_per_frame()];
+            for _ in 0..(max_ram / frame.len() + 10) {
+                assert!(!session.exceeds_buffer_limit_with_ram_cap(&cfg, max_ram));
+                session.push_bytes(&frame);
+            }
+            assert!(session.pcm.is_spooled());
+            assert!(session.invalidated.is_none());
+            assert!(session.pcm.len_bytes() > max_ram);
+        }
+    }
+
+    #[test]
+    fn spool_write_failure_invalidates_auto_take_even_near_track_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let spec = PcmSpec::new(1000, 2, crate::audio::SampleFormat::S16);
+        let mut session = RecordingSession::new(
+            test_meta(60_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            crate::audio::DEFAULT_SILENCE_THRESHOLD_DB,
+        );
+        session.pcm = PcmBuffer::new_spooled(spec, dir.path()).unwrap();
+        // 59 s of 60 s track: within the 3 s duration tolerance, so it would pass without the write check.
+        let audible = s16_bytes(1000, 59_000, 8000);
+        session.push_bytes(&audible);
+        assert!(validate_completeness(&session, &cfg).is_ok());
+
+        session.pcm.mark_write_failed();
+        assert_eq!(
+            validate_completeness(&session, &cfg),
+            Err(InvalidationReason::SpoolWriteFailed)
+        );
+        assert_eq!(
+            classify_paused_or_stopped_session(&session, &cfg, &PlaybackStatus::Stopped),
+            PausedOrStoppedAction::Invalidate(InvalidationReason::SpoolWriteFailed)
+        );
+
+        session.push_bytes(&audible[..4]);
+        assert_eq!(
+            session.invalidated,
+            Some(InvalidationReason::SpoolWriteFailed)
+        );
+        assert!(session.pcm.is_empty());
     }
 
     #[test]

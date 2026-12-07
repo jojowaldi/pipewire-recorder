@@ -42,6 +42,9 @@ reason:
   stream_silent_pcm:
     en: "audio stream is silent for %{duration}, skipping silent take"
     de: "Audiostream ist seit %{duration} stumm, leere Aufnahme wird verworfen"
+  spool_write_failed:
+    en: "failed writing audio spool to disk, discarding incomplete take"
+    de: "Schreiben in den Spool fehlgeschlagen, unvollständige Aufnahme wird verworfen"
 error:
   save_index:
     en: "could not save the recordings index: %{err}"

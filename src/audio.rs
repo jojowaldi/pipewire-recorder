@@ -801,6 +801,23 @@ impl PcmBuffer {
         }
     }
 
+    pub fn write_failed(&self) -> bool {
+        matches!(
+            self.storage,
+            PcmStorage::Spool {
+                write_failed: true,
+                ..
+            }
+        )
+    }
+
+    #[cfg(test)]
+    pub fn mark_write_failed(&mut self) {
+        if let PcmStorage::Spool { write_failed, .. } = &mut self.storage {
+            *write_failed = true;
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.frames() == 0
     }
