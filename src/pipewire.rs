@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::process::Stdio;
@@ -153,11 +154,84 @@ pub struct ChannelSource {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct PipeWireSnapshot {
+pub struct PwGraphSnapshot {
     pub nodes: Vec<PipeWireNode>,
+    pub sinks: Vec<PipeWireSink>,
+    pub sink_owner_pids: HashMap<u32, u32>,
+    pub loopbacks: Vec<PipeWireNode>,
     pub ports: Vec<PipeWirePort>,
     pub links: Vec<PipeWireLink>,
     pub clock: PipeWireClockInfo,
+}
+
+pub type PipeWireSnapshot = PwGraphSnapshot;
+
+impl PwGraphSnapshot {
+    pub fn from_json(json: &str) -> Result<Self> {
+        let objects: Vec<RawPwObject> =
+            serde_json::from_str(json).context("failed to parse pw-dump JSON output")?;
+        Ok(Self::from_objects(objects.iter()))
+    }
+
+    pub(crate) fn from_objects<'a>(objects: impl IntoIterator<Item = &'a RawPwObject>) -> Self {
+        let mut refs: Vec<&RawPwObject> = objects.into_iter().collect();
+        refs.sort_by_key(|obj| obj.id);
+
+        let nodes = parse_nodes_from_objects(&refs);
+        let sinks_with_pid = parse_sinks_with_pid(&refs);
+        let mut sinks = Vec::with_capacity(sinks_with_pid.len());
+        let mut sink_owner_pids = HashMap::new();
+        for (sink, pid) in sinks_with_pid {
+            if let Some(pid) = pid {
+                sink_owner_pids.insert(sink.id, pid);
+            }
+            sinks.push(sink);
+        }
+        let loopbacks = parse_loopback_playbacks_from_objects(&refs);
+        let ports = parse_ports_from_objects(&refs);
+        let links = parse_links_from_objects(&refs);
+        let clock = parse_clock_from_objects(&refs);
+
+        Self {
+            nodes,
+            sinks,
+            sink_owner_pids,
+            loopbacks,
+            ports,
+            links,
+            clock,
+        }
+    }
+
+    pub async fn fetch_once() -> Result<Self> {
+        let stdout = run_pw_dump().await?;
+        Self::from_json(&stdout)
+    }
+
+    pub fn find_sink_by_name(&self, sink_name: &str) -> Option<PipeWireSink> {
+        self.find_sink_by_name_for_owner(sink_name, None)
+    }
+
+    pub fn find_sink_by_name_for_owner(
+        &self,
+        sink_name: &str,
+        owner_pid: Option<u32>,
+    ) -> Option<PipeWireSink> {
+        self.sinks
+            .iter()
+            .find(|s| {
+                s.node_name == sink_name
+                    && owner_pid.is_none_or(|p| self.sink_owner_pids.get(&s.id).copied() == Some(p))
+            })
+            .cloned()
+    }
+
+    pub fn find_loopback_by_name(&self, node_name: &str) -> Option<PipeWireNode> {
+        self.loopbacks
+            .iter()
+            .find(|n| n.node_name == node_name)
+            .cloned()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -381,17 +455,45 @@ pub fn evaluate_bit_exact_status(
     (BitExactStatus::Verified, None)
 }
 
-#[derive(Debug, Deserialize)]
-struct RawPwObject {
+#[derive(Debug, Clone, Default)]
+enum RawPwInfoField {
+    #[default]
+    Absent,
+    Null,
+    Present(Box<RawPwInfo>),
+}
+
+impl RawPwInfoField {
+    fn as_ref(&self) -> Option<&RawPwInfo> {
+        match self {
+            Self::Present(info) => Some(info),
+            Self::Absent | Self::Null => None,
+        }
+    }
+}
+
+fn deserialize_raw_pw_info<'de, D>(deserializer: D) -> std::result::Result<RawPwInfoField, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<RawPwInfo>::deserialize(deserializer)? {
+        Some(info) => Ok(RawPwInfoField::Present(Box::new(info))),
+        None => Ok(RawPwInfoField::Null),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawPwObject {
     id: u32,
     #[serde(rename = "type")]
     obj_type: Option<String>,
     props: Option<serde_json::Value>,
     metadata: Option<Vec<RawPwMetadataEntry>>,
-    info: Option<RawPwInfo>,
+    #[serde(default, deserialize_with = "deserialize_raw_pw_info")]
+    info: RawPwInfoField,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct RawPwMetadataEntry {
     #[serde(default)]
     subject: u32,
@@ -399,7 +501,7 @@ struct RawPwMetadataEntry {
     value: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct RawPwInfo {
     state: Option<String>,
     direction: Option<String>,
@@ -415,7 +517,7 @@ struct RawPwInfo {
     params: Option<RawPwParams>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct RawPwParams {
     #[serde(rename = "Props")]
     props: Option<Vec<serde_json::Value>>,
@@ -669,13 +771,14 @@ fn extract_volume_and_mute(params: Option<&RawPwParams>) -> (Vec<f64>, bool) {
     (channel_volumes, mute)
 }
 
-fn parse_clock_from_objects(objects: &[RawPwObject]) -> PipeWireClockInfo {
+fn parse_clock_from_objects<T: Borrow<RawPwObject>>(objects: &[T]) -> PipeWireClockInfo {
     let mut clock = PipeWireClockInfo::default();
     let mut seen_settings_allowed = false;
     let mut fallback_rate: Option<u32> = None;
     let mut fallback_allowed: Vec<u32> = Vec::new();
 
-    for obj in objects {
+    for item in objects {
+        let obj = item.borrow();
         match obj.obj_type.as_deref() {
             Some("PipeWire:Interface:Metadata") => {
                 let name_top = obj
@@ -742,10 +845,11 @@ fn parse_clock_from_objects(objects: &[RawPwObject]) -> PipeWireClockInfo {
 }
 
 /// `(id, info, props)` of every node object that carries info props.
-fn node_objects(
-    objects: &[RawPwObject],
-) -> impl Iterator<Item = (u32, &RawPwInfo, &serde_json::Value)> {
-    objects.iter().filter_map(|obj| {
+fn node_objects<'a, T: Borrow<RawPwObject> + 'a>(
+    objects: &'a [T],
+) -> impl Iterator<Item = (u32, &'a RawPwInfo, &'a serde_json::Value)> {
+    objects.iter().filter_map(|item| {
+        let obj = item.borrow();
         if obj
             .obj_type
             .as_deref()
@@ -803,7 +907,7 @@ fn build_node(id: u32, info: &RawPwInfo, props: &serde_json::Value) -> PipeWireN
     }
 }
 
-fn parse_nodes_from_objects(objects: &[RawPwObject]) -> Vec<PipeWireNode> {
+fn parse_nodes_from_objects<T: Borrow<RawPwObject>>(objects: &[T]) -> Vec<PipeWireNode> {
     node_objects(objects)
         .filter(|(_, _, props)| {
             let role = json_str(props, RECORDER_ROLE_PROP);
@@ -820,13 +924,16 @@ fn parse_nodes_from_objects(objects: &[RawPwObject]) -> Vec<PipeWireNode> {
         .collect()
 }
 
-fn parse_ports_from_objects(objects: &[RawPwObject]) -> Vec<PipeWirePort> {
+fn parse_ports_from_objects<T: Borrow<RawPwObject>>(objects: &[T]) -> Vec<PipeWirePort> {
     let mut ports = Vec::new();
-    for obj in objects {
+    for item in objects {
+        let obj = item.borrow();
         if obj.obj_type.as_deref() != Some("PipeWire:Interface:Port") {
             continue;
         }
-        let Some(ref info) = obj.info else { continue };
+        let Some(info) = obj.info.as_ref() else {
+            continue;
+        };
         let Some(ref props) = info.props else {
             continue;
         };
@@ -869,13 +976,16 @@ fn parse_ports_from_objects(objects: &[RawPwObject]) -> Vec<PipeWirePort> {
     ports
 }
 
-fn parse_links_from_objects(objects: &[RawPwObject]) -> Vec<PipeWireLink> {
+fn parse_links_from_objects<T: Borrow<RawPwObject>>(objects: &[T]) -> Vec<PipeWireLink> {
     let mut links = Vec::new();
-    for obj in objects {
+    for item in objects {
+        let obj = item.borrow();
         if obj.obj_type.as_deref() != Some("PipeWire:Interface:Link") {
             continue;
         }
-        let Some(ref info) = obj.info else { continue };
+        let Some(info) = obj.info.as_ref() else {
+            continue;
+        };
         let (Some(out_node), Some(out_port), Some(in_node), Some(in_port)) = (
             info.output_node_id,
             info.output_port_id,
@@ -1054,28 +1164,22 @@ pub fn build_channel_sources(
     sources
 }
 
+#[cfg(test)]
 pub fn parse_pw_dump_output(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
-    let objects: Vec<RawPwObject> =
-        serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
-    Ok(parse_nodes_from_objects(&objects))
+    PwGraphSnapshot::from_json(json_str_raw).map(|snap| snap.nodes)
 }
 
+#[cfg(test)]
 pub fn parse_pw_dump_snapshot(json_str_raw: &str) -> Result<PipeWireSnapshot> {
-    let objects: Vec<RawPwObject> =
-        serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
-    Ok(PipeWireSnapshot {
-        nodes: parse_nodes_from_objects(&objects),
-        ports: parse_ports_from_objects(&objects),
-        links: parse_links_from_objects(&objects),
-        clock: parse_clock_from_objects(&objects),
-    })
+    PwGraphSnapshot::from_json(json_str_raw)
 }
 
 /// `client.id -> pid` from `PipeWire:Interface:Client` objects (nodes like `pw-loopback`
 /// carry `client.id` rather than `application.process.id` directly).
-fn client_pids(objects: &[RawPwObject]) -> HashMap<u32, u32> {
+fn client_pids<T: Borrow<RawPwObject>>(objects: &[T]) -> HashMap<u32, u32> {
     objects
         .iter()
+        .map(Borrow::borrow)
         .filter(|obj| obj.obj_type.as_deref() == Some("PipeWire:Interface:Client"))
         .filter_map(|obj| {
             let props = obj.info.as_ref()?.props.as_ref()?;
@@ -1092,7 +1196,7 @@ fn node_owner_pid(props: &serde_json::Value, clients: &HashMap<u32, u32>) -> Opt
 }
 
 /// Audio sinks with the PID of the process that owns them.
-fn parse_sinks_with_pid(objects: &[RawPwObject]) -> Vec<(PipeWireSink, Option<u32>)> {
+fn parse_sinks_with_pid<T: Borrow<RawPwObject>>(objects: &[T]) -> Vec<(PipeWireSink, Option<u32>)> {
     let clients = client_pids(objects);
     node_objects(objects)
         .filter(|(_, _, props)| json_str(props, "media.class") == "Audio/Sink")
@@ -1113,25 +1217,622 @@ fn parse_sinks_with_pid(objects: &[RawPwObject]) -> Vec<(PipeWireSink, Option<u3
         .collect()
 }
 
-pub fn parse_pw_dump_sinks(json_str_raw: &str) -> Result<Vec<PipeWireSink>> {
-    let objects: Vec<RawPwObject> =
-        serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
-    Ok(parse_sinks_with_pid(&objects)
-        .into_iter()
-        .map(|(sink, _)| sink)
-        .collect())
-}
-
-pub fn parse_pw_dump_loopback_playbacks(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
-    let objects: Vec<RawPwObject> =
-        serde_json::from_str(json_str_raw).context("failed to parse pw-dump JSON output")?;
-    Ok(node_objects(&objects)
+fn parse_loopback_playbacks_from_objects<T: Borrow<RawPwObject>>(
+    objects: &[T],
+) -> Vec<PipeWireNode> {
+    node_objects(objects)
         .filter(|(_, _, props)| {
             json_str(props, "media.class") == "Stream/Output/Audio"
                 && json_str(props, RECORDER_ROLE_PROP) == LOOPBACK_PLAYBACK_ROLE
         })
         .map(|(id, info, props)| build_node(id, info, props))
-        .collect())
+        .collect()
+}
+
+#[cfg(test)]
+pub fn parse_pw_dump_sinks(json_str_raw: &str) -> Result<Vec<PipeWireSink>> {
+    PwGraphSnapshot::from_json(json_str_raw).map(|snap| snap.sinks)
+}
+
+#[cfg(test)]
+pub fn parse_pw_dump_loopback_playbacks(json_str_raw: &str) -> Result<Vec<PipeWireNode>> {
+    PwGraphSnapshot::from_json(json_str_raw).map(|snap| snap.loopbacks)
+}
+
+const MAX_PW_DUMP_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MONITOR_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const MONITOR_MAX_BACKOFF: Duration = Duration::from_secs(10);
+const MONITOR_HEALTHY_DURATION: Duration = Duration::from_secs(5);
+
+/// Incremental byte-level framer for `pw-dump --monitor` stdout, which emits a
+/// continuous stream of pretty-printed multi-line JSON arrays `[ ... ]`.
+/// Operates on raw UTF-8 bytes so arbitrary chunk boundaries (including splits
+/// inside multi-byte UTF-8 sequences or `\"` escapes) never corrupt framing.
+#[derive(Debug, Default)]
+pub(crate) struct JsonArrayFramer {
+    buf: Vec<u8>,
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+}
+
+impl JsonArrayFramer {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.buf.clear();
+        self.buf.shrink_to_fit();
+        self.depth = 0;
+        self.in_string = false;
+        self.escape = false;
+    }
+
+    pub(crate) fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let mut frames = Vec::new();
+        for &b in chunk {
+            if self.depth == 0 {
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                if b == b'[' {
+                    self.buf.clear();
+                    self.buf.push(b);
+                    self.depth = 1;
+                    self.in_string = false;
+                    self.escape = false;
+                } else {
+                    self.reset();
+                    anyhow::bail!(
+                        "unexpected byte 0x{b:02x} outside top-level JSON array in pw-dump --monitor output"
+                    );
+                }
+                continue;
+            }
+
+            if self.buf.len() >= MAX_PW_DUMP_FRAME_BYTES {
+                self.reset();
+                anyhow::bail!(
+                    "pw-dump --monitor JSON frame exceeded {} bytes limit",
+                    MAX_PW_DUMP_FRAME_BYTES
+                );
+            }
+
+            self.buf.push(b);
+            if self.in_string {
+                if self.escape {
+                    self.escape = false;
+                } else if b == b'\\' {
+                    self.escape = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => self.in_string = true,
+                    b'[' => self.depth += 1,
+                    b']' => {
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            frames.push(std::mem::take(&mut self.buf));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(frames)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PwGraphChanges {
+    pub initial: bool,
+    pub nodes: bool,
+    pub sinks: bool,
+    pub loopbacks: bool,
+    pub ports: bool,
+    pub links: bool,
+    pub clock: bool,
+}
+
+impl PwGraphChanges {
+    pub fn any(self) -> bool {
+        self.initial
+            || self.nodes
+            || self.sinks
+            || self.loopbacks
+            || self.ports
+            || self.links
+            || self.clock
+    }
+
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            initial: self.initial || other.initial,
+            nodes: self.nodes || other.nodes,
+            sinks: self.sinks || other.sinks,
+            loopbacks: self.loopbacks || other.loopbacks,
+            ports: self.ports || other.ports,
+            links: self.links || other.links,
+            clock: self.clock || other.clock,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PwGraphUpdate {
+    pub snapshot: PwGraphSnapshot,
+    pub changes: PwGraphChanges,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PwGraphEvent {
+    Updated(Box<PwGraphUpdate>),
+    Disconnected,
+}
+
+fn coalesce_graph_events(prev: PwGraphEvent, next: PwGraphEvent) -> PwGraphEvent {
+    match (prev, next) {
+        (PwGraphEvent::Updated(u1), PwGraphEvent::Updated(mut u2)) => {
+            u2.changes = u1.changes.merge(u2.changes);
+            PwGraphEvent::Updated(u2)
+        }
+        (_, PwGraphEvent::Disconnected) => PwGraphEvent::Disconnected,
+        (PwGraphEvent::Disconnected, PwGraphEvent::Updated(mut u2)) => {
+            u2.changes.initial = true;
+            PwGraphEvent::Updated(u2)
+        }
+    }
+}
+
+fn is_relevant_object_type(obj_type: Option<&str>) -> bool {
+    matches!(
+        obj_type,
+        None | Some("PipeWire:Interface:Node")
+            | Some("PipeWire:Interface:Port")
+            | Some("PipeWire:Interface:Link")
+            | Some("PipeWire:Interface:Client")
+            | Some("PipeWire:Interface:Metadata")
+            | Some("PipeWire:Interface:Core")
+    )
+}
+
+fn is_settings_metadata(obj: &RawPwObject) -> bool {
+    let name_top = obj
+        .props
+        .as_ref()
+        .and_then(|p| p.get("metadata.name"))
+        .and_then(|v| v.as_str());
+    let name_info = obj
+        .info
+        .as_ref()
+        .and_then(|i| i.props.as_ref())
+        .and_then(|p| p.get("metadata.name"))
+        .and_then(|v| v.as_str());
+    name_top == Some("settings") || name_info == Some("settings")
+}
+
+fn merge_metadata_entries(
+    existing: &[RawPwMetadataEntry],
+    incoming: Vec<RawPwMetadataEntry>,
+) -> Vec<RawPwMetadataEntry> {
+    let mut merged = existing.to_vec();
+    for entry in incoming {
+        if entry.key.is_none() {
+            merged.retain(|e| e.subject != entry.subject);
+        } else if entry.value.as_ref().is_none_or(serde_json::Value::is_null) {
+            merged.retain(|e| !(e.subject == entry.subject && e.key == entry.key));
+        } else if let Some(slot) = merged
+            .iter_mut()
+            .find(|e| e.subject == entry.subject && e.key == entry.key)
+        {
+            *slot = entry;
+        } else {
+            merged.push(entry);
+        }
+    }
+    merged
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PwFrameOutcome {
+    pub(crate) update: Option<PwGraphUpdate>,
+    pub(crate) needs_metadata_refresh: bool,
+}
+
+/// Live in-memory PipeWire object cache updated incrementally from `pw-dump --monitor` frames.
+#[derive(Debug, Default)]
+pub(crate) struct PwGraphCache {
+    objects: HashMap<u32, RawPwObject>,
+    last_snapshot: Option<PwGraphSnapshot>,
+}
+
+impl PwGraphCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.objects.clear();
+        self.last_snapshot = None;
+    }
+
+    fn diff_and_commit(&mut self) -> Option<PwGraphUpdate> {
+        let snapshot = PwGraphSnapshot::from_objects(self.objects.values());
+        let changes = match &self.last_snapshot {
+            None => PwGraphChanges {
+                initial: true,
+                nodes: !snapshot.nodes.is_empty(),
+                sinks: !snapshot.sinks.is_empty(),
+                loopbacks: !snapshot.loopbacks.is_empty(),
+                ports: !snapshot.ports.is_empty(),
+                links: !snapshot.links.is_empty(),
+                clock: snapshot.clock != PipeWireClockInfo::default(),
+            },
+            Some(prev) => {
+                let c = PwGraphChanges {
+                    initial: false,
+                    nodes: prev.nodes != snapshot.nodes,
+                    sinks: prev.sinks != snapshot.sinks
+                        || prev.sink_owner_pids != snapshot.sink_owner_pids,
+                    loopbacks: prev.loopbacks != snapshot.loopbacks,
+                    ports: prev.ports != snapshot.ports,
+                    links: prev.links != snapshot.links,
+                    clock: prev.clock != snapshot.clock,
+                };
+                if !c.any() {
+                    return None;
+                }
+                c
+            }
+        };
+
+        self.last_snapshot = Some(snapshot.clone());
+        Some(PwGraphUpdate { snapshot, changes })
+    }
+
+    /// Replace all cached `PipeWire:Interface:Metadata` objects from an authoritative
+    /// full `pw-dump` output (used when `pw-dump --monitor` emits an empty `"metadata": []`
+    /// delta after `pw-metadata -d` without a tombstone entry).
+    pub(crate) fn replace_metadata_from_json(
+        &mut self,
+        raw: &str,
+    ) -> Result<Option<PwGraphUpdate>> {
+        let objects: Vec<RawPwObject> = serde_json::from_str(raw)
+            .context("failed to parse one-shot pw-dump metadata refresh")?;
+        let fresh_meta: HashMap<u32, RawPwObject> = objects
+            .into_iter()
+            .filter(|obj| obj.obj_type.as_deref() == Some("PipeWire:Interface:Metadata"))
+            .map(|obj| (obj.id, obj))
+            .collect();
+
+        self.objects.retain(|id, obj| {
+            obj.obj_type.as_deref() != Some("PipeWire:Interface:Metadata")
+                || fresh_meta.contains_key(id)
+        });
+        for (id, obj) in fresh_meta {
+            self.objects.insert(id, obj);
+        }
+
+        Ok(self.diff_and_commit())
+    }
+
+    pub(crate) fn apply_frame_bytes(&mut self, frame: &[u8]) -> Result<PwFrameOutcome> {
+        let updates: Vec<RawPwObject> = serde_json::from_slice(frame)
+            .context("failed to parse pw-dump --monitor JSON frame")?;
+
+        if updates.is_empty() && self.last_snapshot.is_some() {
+            return Ok(PwFrameOutcome::default());
+        }
+
+        let mut mutated = false;
+        let mut needs_metadata_refresh = false;
+
+        for mut obj in updates {
+            let is_removal = matches!(obj.info, RawPwInfoField::Null)
+                || (matches!(obj.info, RawPwInfoField::Absent) && obj.metadata.is_none());
+
+            if is_removal {
+                if self.objects.remove(&obj.id).is_some() {
+                    mutated = true;
+                }
+                continue;
+            }
+
+            let prev_is_metadata = self
+                .objects
+                .get(&obj.id)
+                .is_some_and(|p| p.obj_type.as_deref() == Some("PipeWire:Interface:Metadata"));
+            let incoming_is_metadata = obj.obj_type.as_deref()
+                == Some("PipeWire:Interface:Metadata")
+                || (obj.obj_type.is_none() && obj.metadata.is_some() && prev_is_metadata);
+
+            if incoming_is_metadata && prev_is_metadata {
+                if let Some(prev) = self.objects.get(&obj.id) {
+                    if obj.obj_type.is_none() {
+                        obj.obj_type = prev.obj_type.clone();
+                    }
+                    if obj.props.is_none() {
+                        obj.props = prev.props.clone();
+                    }
+                    if matches!(obj.info, RawPwInfoField::Absent) {
+                        obj.info = prev.info.clone();
+                    }
+                    let existing_entries = prev.metadata.as_deref().unwrap_or(&[]);
+                    match obj.metadata.take() {
+                        Some(incoming) if incoming.is_empty() => {
+                            // pw-dump --monitor emits `"metadata": []` without a tombstone on
+                            // `pw-metadata -d`; preserve current entries and request an
+                            // authoritative one-shot refresh so deleted keys don't linger.
+                            if !existing_entries.is_empty()
+                                && (is_settings_metadata(&obj) || is_settings_metadata(prev))
+                            {
+                                needs_metadata_refresh = true;
+                            }
+                            obj.metadata = prev.metadata.clone();
+                        }
+                        Some(incoming) => {
+                            obj.metadata = Some(merge_metadata_entries(existing_entries, incoming));
+                        }
+                        None => {
+                            obj.metadata = prev.metadata.clone();
+                        }
+                    }
+                }
+            } else if !is_relevant_object_type(obj.obj_type.as_deref()) {
+                if self.objects.remove(&obj.id).is_some() {
+                    mutated = true;
+                }
+                continue;
+            }
+
+            self.objects.insert(obj.id, obj);
+            mutated = true;
+        }
+
+        if !mutated && self.last_snapshot.is_some() {
+            return Ok(PwFrameOutcome {
+                update: None,
+                needs_metadata_refresh,
+            });
+        }
+
+        Ok(PwFrameOutcome {
+            update: self.diff_and_commit(),
+            needs_metadata_refresh,
+        })
+    }
+}
+
+async fn pump_monitor_stream_with_refresh<R, F, Fut>(
+    mut reader: R,
+    framer: &mut JsonArrayFramer,
+    cache: &mut PwGraphCache,
+    tx: &mpsc::Sender<PwGraphEvent>,
+    had_snapshot: &mut bool,
+    mut refresh_dump: F,
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = tokio::select! {
+            _ = tx.closed() => return Ok(()),
+            res = reader.read(&mut buf) => res.context("failed reading pw-dump --monitor stdout")?,
+        };
+        if n == 0 {
+            anyhow::bail!("pw-dump --monitor closed stdout (EOF)");
+        }
+        let frames = framer.push_bytes(&buf[..n])?;
+        for frame in frames {
+            let outcome = cache.apply_frame_bytes(&frame)?;
+            if let Some(update) = outcome.update {
+                *had_snapshot = true;
+                if tx
+                    .send(PwGraphEvent::Updated(Box::new(update)))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            }
+            if outcome.needs_metadata_refresh {
+                match refresh_dump().await {
+                    Ok(raw) => match cache.replace_metadata_from_json(&raw) {
+                        Ok(Some(update)) => {
+                            *had_snapshot = true;
+                            if tx
+                                .send(PwGraphEvent::Updated(Box::new(update)))
+                                .await
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!(error = %err, "Failed parsing refreshed PipeWire metadata");
+                        }
+                    },
+                    Err(err) => {
+                        warn!(error = %err, "One-shot pw-dump metadata refresh failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_graph_monitor_loop(tx: mpsc::Sender<PwGraphEvent>) {
+    let mut framer = JsonArrayFramer::new();
+    let mut cache = PwGraphCache::new();
+    let mut backoff = MONITOR_INITIAL_BACKOFF;
+
+    loop {
+        if tx.is_closed() {
+            return;
+        }
+
+        framer.reset();
+        cache.clear();
+
+        let child = match Command::new("pw-dump")
+            .args(["--monitor", "--no-colors"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    retry_ms = backoff.as_millis() as u64,
+                    "Failed to spawn pw-dump --monitor; retrying"
+                );
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(MONITOR_MAX_BACKOFF);
+                continue;
+            }
+        };
+
+        let mut proc = PwChild::new(child);
+        if let Some(stderr) = proc.child.stderr.take() {
+            proc.stderr_task = Some(tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if !line.trim().is_empty() {
+                        debug!(target: "pw-dump", "{}", line);
+                    }
+                }
+            }));
+        }
+
+        let Some(stdout) = proc.child.stdout.take() else {
+            proc.stop().await;
+            warn!("pw-dump --monitor missing stdout pipe; retrying");
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(MONITOR_MAX_BACKOFF);
+            continue;
+        };
+
+        debug!("Started persistent pw-dump --monitor graph watcher");
+        let started_at = Instant::now();
+        let mut had_snapshot = false;
+        let res = pump_monitor_stream_with_refresh(
+            stdout,
+            &mut framer,
+            &mut cache,
+            &tx,
+            &mut had_snapshot,
+            run_pw_dump,
+        )
+        .await;
+        proc.stop().await;
+
+        if tx.is_closed() {
+            debug!("Stopped pw-dump --monitor graph watcher");
+            return;
+        }
+
+        if started_at.elapsed() >= MONITOR_HEALTHY_DURATION {
+            backoff = MONITOR_INITIAL_BACKOFF;
+        }
+
+        if let Err(err) = res {
+            warn!(
+                error = %err,
+                retry_ms = backoff.as_millis() as u64,
+                "pw-dump --monitor exited unexpectedly; reconnecting"
+            );
+            if had_snapshot && tx.send(PwGraphEvent::Disconnected).await.is_err() {
+                return;
+            }
+        }
+
+        tokio::select! {
+            _ = tx.closed() => return,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(MONITOR_MAX_BACKOFF);
+    }
+}
+
+/// Persistent event-driven PipeWire graph monitor backed by `pw-dump --monitor --no-colors`.
+pub struct PipeWireGraphMonitor {
+    rx: Option<mpsc::Receiver<PwGraphEvent>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PipeWireGraphMonitor {
+    pub fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel(64);
+        let task = tokio::spawn(run_graph_monitor_loop(tx));
+        Self {
+            rx: Some(rx),
+            task: Some(task),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_receiver(rx: mpsc::Receiver<PwGraphEvent>) -> Self {
+        Self {
+            rx: Some(rx),
+            task: None,
+        }
+    }
+
+    /// Wait for the next graph event, coalescing any additional already-queued events
+    /// so the caller receives the freshest snapshot with merged change flags (or `Disconnected`).
+    pub async fn recv_latest(&mut self) -> Option<PwGraphEvent> {
+        let rx = self.rx.as_mut()?;
+        let mut latest = rx.recv().await?;
+        while let Ok(newer) = rx.try_recv() {
+            latest = coalesce_graph_events(latest, newer);
+        }
+        Some(latest)
+    }
+
+    /// Non-blocking drain of any already-queued graph events.
+    pub fn try_recv_latest(&mut self) -> Option<PwGraphEvent> {
+        let rx = self.rx.as_mut()?;
+        let mut latest: Option<PwGraphEvent> = None;
+        while let Ok(newer) = rx.try_recv() {
+            latest = Some(match latest {
+                None => newer,
+                Some(prev) => coalesce_graph_events(prev, newer),
+            });
+        }
+        latest
+    }
+
+    pub async fn stop(mut self) {
+        self.rx.take();
+        if let Some(task) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
+    }
+}
+
+impl Drop for PipeWireGraphMonitor {
+    fn drop(&mut self) {
+        self.rx.take();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 /// First `Running` node among `matches`, else the first match.
@@ -1203,6 +1904,7 @@ pub fn find_matching_node(nodes: &[PipeWireNode], target: &str) -> Option<PipeWi
 
 async fn run_pw_dump() -> Result<String> {
     let output = Command::new("pw-dump")
+        .arg("--no-colors")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -1215,16 +1917,6 @@ async fn run_pw_dump() -> Result<String> {
     }
 
     String::from_utf8(output.stdout).context("pw-dump returned non-UTF-8 output")
-}
-
-pub async fn list_audio_output_streams() -> Result<Vec<PipeWireNode>> {
-    let stdout = run_pw_dump().await?;
-    parse_pw_dump_output(&stdout)
-}
-
-pub async fn query_pipewire_snapshot() -> Result<PipeWireSnapshot> {
-    let stdout = run_pw_dump().await?;
-    parse_pw_dump_snapshot(&stdout)
 }
 
 pub async fn set_clock_force_rate(rate: u32) -> Result<()> {
@@ -1250,16 +1942,7 @@ pub async fn set_clock_force_rate(rate: u32) -> Result<()> {
     Ok(())
 }
 
-pub async fn list_audio_sinks() -> Result<Vec<PipeWireSink>> {
-    let stdout = run_pw_dump().await?;
-    parse_pw_dump_sinks(&stdout)
-}
-
-pub async fn list_loopback_playback_nodes() -> Result<Vec<PipeWireNode>> {
-    let stdout = run_pw_dump().await?;
-    parse_pw_dump_loopback_playbacks(&stdout)
-}
-
+#[cfg(test)]
 fn pick_sink_by_name(
     sinks: Vec<(PipeWireSink, Option<u32>)>,
     sink_name: &str,
@@ -1275,18 +1958,8 @@ async fn find_sink_by_name_for_owner(
     sink_name: &str,
     owner_pid: Option<u32>,
 ) -> Result<Option<PipeWireSink>> {
-    let stdout = run_pw_dump().await?;
-    let objects: Vec<RawPwObject> =
-        serde_json::from_str(&stdout).context("failed to parse pw-dump JSON output")?;
-    Ok(pick_sink_by_name(
-        parse_sinks_with_pid(&objects),
-        sink_name,
-        owner_pid,
-    ))
-}
-
-pub async fn find_sink_by_name(sink_name: &str) -> Result<Option<PipeWireSink>> {
-    find_sink_by_name_for_owner(sink_name, None).await
+    let snapshot = PwGraphSnapshot::fetch_once().await?;
+    Ok(snapshot.find_sink_by_name_for_owner(sink_name, owner_pid))
 }
 
 pub(crate) fn proc_comm(pid: u32) -> Option<String> {
@@ -3668,5 +4341,764 @@ mod tests {
         let node = snap.nodes.iter().find(|n| n.id == 310).unwrap();
         assert_eq!(node.native_channels, Some(4));
         assert_eq!(node.channel_positions, vec!["FL", "FR", "FC", "LFE"]);
+    }
+
+    const FULL_GRAPH_FIXTURE: &str = r#"[
+      {
+        "id": 0,
+        "type": "PipeWire:Interface:Core",
+        "info": {
+          "props": {
+            "default.clock.rate": 48000,
+            "default.clock.allowed-rates": "[ 44100, 48000 ]"
+          }
+        }
+      },
+      {
+        "id": 10,
+        "type": "PipeWire:Interface:Client",
+        "info": {
+          "props": {
+            "application.process.id": 4242
+          }
+        }
+      },
+      {
+        "id": 41,
+        "type": "PipeWire:Interface:Metadata",
+        "props": {
+          "metadata.name": "settings"
+        },
+        "metadata": [
+          { "subject": 0, "key": "clock.rate", "type": "", "value": 48000 },
+          { "subject": 0, "key": "clock.allowed-rates", "type": "", "value": "[ 44100, 48000, 96000 ]" },
+          { "subject": 0, "key": "clock.force-rate", "type": "", "value": 0 }
+        ]
+      },
+      {
+        "id": 55,
+        "type": "PipeWire:Interface:Device",
+        "info": {
+          "props": {
+            "device.name": "alsa_card.ignored"
+          }
+        }
+      },
+      {
+        "id": 77,
+        "type": "PipeWire:Interface:Node",
+        "info": {
+          "state": "idle",
+          "props": {
+            "media.class": "Stream/Output/Audio",
+            "object.serial": 188,
+            "application.name": "Amberol",
+            "application.process.binary": "amberol",
+            "node.name": "Amberol",
+            "media.name": "Live [Encore] \"Ü\" \\"
+          },
+          "params": {
+            "Format": [
+              {
+                "mediaType": "audio",
+                "mediaSubtype": "raw",
+                "format": "S16LE",
+                "rate": 44100,
+                "channels": 2,
+                "position": ["FL", "FR"]
+              }
+            ],
+            "Props": [
+              { "mute": false, "channelVolumes": [1.0, 1.0] }
+            ]
+          }
+        }
+      },
+      {
+        "id": 120,
+        "type": "PipeWire:Interface:Node",
+        "info": {
+          "props": {
+            "media.class": "Audio/Sink",
+            "object.serial": 300,
+            "node.name": "pipewire_recorder_capture",
+            "node.description": "PipeWire Recorder Capture (100%)",
+            "pipewire_recorder.role": "capture-sink",
+            "client.id": 10
+          },
+          "params": {
+            "Props": [
+              { "mute": false, "channelVolumes": [1.0, 1.0] }
+            ]
+          }
+        }
+      },
+      {
+        "id": 121,
+        "type": "PipeWire:Interface:Node",
+        "info": {
+          "state": "running",
+          "props": {
+            "media.class": "Stream/Output/Audio",
+            "object.serial": 301,
+            "application.name": "PipeWire Recorder Playback",
+            "node.name": "pipewire_recorder_capture.playback",
+            "pipewire_recorder.role": "loopback-playback"
+          },
+          "params": {
+            "Props": [
+              { "mute": false, "channelVolumes": [0.5, 0.5] }
+            ]
+          }
+        }
+      },
+      {
+        "id": 501,
+        "type": "PipeWire:Interface:Port",
+        "info": {
+          "direction": "output",
+          "props": {
+            "node.id": 77,
+            "port.direction": "out",
+            "audio.channel": "FL",
+            "port.name": "output_FL"
+          }
+        }
+      },
+      {
+        "id": 502,
+        "type": "PipeWire:Interface:Port",
+        "info": {
+          "direction": "output",
+          "props": {
+            "node.id": 77,
+            "port.direction": "out",
+            "audio.channel": "FR",
+            "port.name": "output_FR"
+          }
+        }
+      },
+      {
+        "id": 900,
+        "type": "PipeWire:Interface:Link",
+        "info": {
+          "output-node-id": 77,
+          "output-port-id": 501,
+          "input-node-id": 120,
+          "input-port-id": 601
+        }
+      }
+    ]"#;
+
+    #[test]
+    fn graph_snapshot_from_json_parses_all_entities_in_single_pass() {
+        let snap = PwGraphSnapshot::from_json(FULL_GRAPH_FIXTURE).unwrap();
+
+        assert_eq!(snap.nodes.len(), 1);
+        let amberol = &snap.nodes[0];
+        assert_eq!(amberol.id, 77);
+        assert_eq!(amberol.serial, 188);
+        assert_eq!(amberol.state, NodeState::Idle);
+        assert_eq!(amberol.media_name, "Live [Encore] \"Ü\" \\");
+        assert_eq!(amberol.native_rate, Some(44_100));
+        assert_eq!(amberol.native_format.as_deref(), Some("S16LE"));
+
+        assert_eq!(snap.sinks.len(), 1);
+        let sink = snap
+            .find_sink_by_name_for_owner("pipewire_recorder_capture", Some(4242))
+            .expect("virtual sink owned by client pid 4242");
+        assert_eq!(sink.id, 120);
+        assert_eq!(sink.serial, 300);
+        assert_eq!(sink.recorder_role.as_deref(), Some(CAPTURE_SINK_ROLE));
+        assert!(
+            snap.find_sink_by_name_for_owner("pipewire_recorder_capture", Some(9999))
+                .is_none()
+        );
+        assert_eq!(
+            snap.find_sink_by_name("pipewire_recorder_capture")
+                .unwrap()
+                .id,
+            120
+        );
+
+        assert_eq!(snap.loopbacks.len(), 1);
+        let lb = snap
+            .find_loopback_by_name("pipewire_recorder_capture.playback")
+            .expect("loopback playback node");
+        assert_eq!(lb.id, 121);
+        assert_eq!(lb.display_volume(), "50%");
+
+        assert_eq!(snap.ports.len(), 2);
+        assert_eq!(snap.ports[0].id, 501);
+        assert_eq!(snap.ports[1].id, 502);
+
+        assert_eq!(snap.links.len(), 1);
+        assert_eq!(snap.links[0].id, 900);
+
+        assert_eq!(snap.clock.rate, Some(48_000));
+        assert_eq!(snap.clock.allowed_rates, vec![44_100, 48_000, 96_000]);
+        assert_eq!(snap.clock.force_rate, None);
+    }
+
+    #[test]
+    fn json_array_framer_handles_multiline_escapes_brackets_empty_frames_and_arbitrary_splits() {
+        let stream = format!(
+            "\n  {}\n\n[]\n[ \n ]\n[{{\"id\": 77, \"info\": null}}]\n[{{\"id\": 88, \"type\": \"PipeWire:Interface:Node\", \"info\": {{\"props\": {{\"media.name\": \"a [b] \\\"c\\\\\\\" [d] — 🎵\"}}}}}}]\n",
+            FULL_GRAPH_FIXTURE
+        );
+        let bytes = stream.as_bytes();
+
+        // Test 1-byte chunks, 7-byte chunks, and whole-buffer chunks.
+        for chunk_size in [1usize, 7, 37, bytes.len()] {
+            let mut framer = JsonArrayFramer::new();
+            let mut frames = Vec::new();
+            for chunk in bytes.chunks(chunk_size) {
+                frames.extend(framer.push_bytes(chunk).expect("valid stream"));
+            }
+            assert_eq!(frames.len(), 5, "chunk_size={chunk_size}");
+            assert!(
+                serde_json::from_slice::<Vec<RawPwObject>>(&frames[0])
+                    .unwrap()
+                    .len()
+                    >= 9
+            );
+            assert!(
+                serde_json::from_slice::<Vec<RawPwObject>>(&frames[1])
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                serde_json::from_slice::<Vec<RawPwObject>>(&frames[2])
+                    .unwrap()
+                    .is_empty()
+            );
+            let del: Vec<RawPwObject> = serde_json::from_slice(&frames[3]).unwrap();
+            assert_eq!(del.len(), 1);
+            assert_eq!(del[0].id, 77);
+            assert!(matches!(del[0].info, RawPwInfoField::Null));
+
+            let tricky: Vec<RawPwObject> = serde_json::from_slice(&frames[4]).unwrap();
+            assert_eq!(tricky.len(), 1);
+            let name = json_str(
+                tricky[0].info.as_ref().unwrap().props.as_ref().unwrap(),
+                "media.name",
+            );
+            assert_eq!(name, "a [b] \"c\\\" [d] — 🎵");
+        }
+
+        // Unexpected non-whitespace outside top-level array returns an error and resets buffer.
+        let mut bad_framer = JsonArrayFramer::new();
+        assert!(bad_framer.push_bytes(b"{\"not\":\"an array\"}").is_err());
+        assert_eq!(bad_framer.buf.capacity(), 0);
+        assert_eq!(bad_framer.depth, 0);
+    }
+
+    #[test]
+    fn graph_cache_tracks_incremental_updates_deletions_and_clock_metadata() {
+        let mut cache = PwGraphCache::new();
+
+        // Frame 1: initial full dump
+        let initial = cache
+            .apply_frame_bytes(FULL_GRAPH_FIXTURE.as_bytes())
+            .unwrap()
+            .update
+            .expect("initial snapshot emitted");
+        assert!(initial.changes.initial);
+        assert!(initial.changes.nodes);
+        assert!(initial.changes.sinks);
+        assert!(initial.changes.loopbacks);
+        assert!(initial.changes.ports);
+        assert!(initial.changes.links);
+        assert!(initial.changes.clock);
+        assert_eq!(
+            initial.snapshot,
+            PwGraphSnapshot::from_json(FULL_GRAPH_FIXTURE).unwrap()
+        );
+
+        // Frame 2: empty [] frame produces no update
+        let empty = cache.apply_frame_bytes(b"[]").unwrap();
+        assert!(empty.update.is_none());
+        assert!(!empty.needs_metadata_refresh);
+
+        // Frame 3: irrelevant Device object update produces no update
+        let irrelevant = br#"[
+          {
+            "id": 55,
+            "type": "PipeWire:Interface:Device",
+            "info": { "props": { "device.name": "alsa_card.changed" } }
+          }
+        ]"#;
+        assert!(
+            cache
+                .apply_frame_bytes(irrelevant)
+                .unwrap()
+                .update
+                .is_none()
+        );
+
+        // Frame 4: incremental update to node 77 (state -> running, volume -> 0.5, rate -> 96000)
+        let node_update = br#"[
+          {
+            "id": 77,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "object.serial": 188,
+                "application.name": "Amberol",
+                "application.process.binary": "amberol",
+                "node.name": "Amberol",
+                "media.name": "Track [2] \"Remix\""
+              },
+              "params": {
+                "Format": [
+                  {
+                    "mediaType": "audio",
+                    "mediaSubtype": "raw",
+                    "format": "S24LE",
+                    "rate": 96000,
+                    "channels": 2,
+                    "position": ["FL", "FR"]
+                  }
+                ],
+                "Props": [
+                  { "mute": false, "channelVolumes": [0.5, 0.5] }
+                ]
+              }
+            }
+          }
+        ]"#;
+        let u4 = cache
+            .apply_frame_bytes(node_update)
+            .unwrap()
+            .update
+            .expect("node change emitted");
+        assert!(!u4.changes.initial);
+        assert!(u4.changes.nodes);
+        assert!(!u4.changes.sinks);
+        assert!(!u4.changes.loopbacks);
+        assert!(!u4.changes.ports);
+        assert!(!u4.changes.links);
+        assert!(!u4.changes.clock);
+        assert_eq!(u4.snapshot.nodes[0].state, NodeState::Running);
+        assert_eq!(u4.snapshot.nodes[0].native_rate, Some(96_000));
+        assert_eq!(u4.snapshot.nodes[0].native_format.as_deref(), Some("S24LE"));
+        assert!(!u4.snapshot.nodes[0].is_unity_volume());
+        // Unchanged entities remain intact in cache
+        assert_eq!(u4.snapshot.sinks.len(), 1);
+        assert_eq!(u4.snapshot.loopbacks.len(), 1);
+        assert_eq!(u4.snapshot.ports.len(), 2);
+        assert_eq!(u4.snapshot.links.len(), 1);
+
+        // Frame 5: single-key incremental settings metadata update (ONLY clock.force-rate, no props)
+        // must preserve clock.rate and clock.allowed-rates from the initial dump!
+        let clock_delta = br#"[
+          {
+            "id": 41,
+            "type": "PipeWire:Interface:Metadata",
+            "metadata": [
+              { "subject": 0, "key": "clock.force-rate", "type": "", "value": 96000 }
+            ]
+          }
+        ]"#;
+        let u5 = cache
+            .apply_frame_bytes(clock_delta)
+            .unwrap()
+            .update
+            .expect("clock change emitted");
+        assert!(u5.changes.clock);
+        assert!(!u5.changes.nodes);
+        assert!(!u5.changes.sinks);
+        assert_eq!(u5.snapshot.clock.rate, Some(48_000));
+        assert_eq!(
+            u5.snapshot.clock.allowed_rates,
+            vec![44_100, 48_000, 96_000]
+        );
+        assert_eq!(u5.snapshot.clock.force_rate, Some(96_000));
+
+        // Frame 5b: unrelated single-key settings metadata update (clock.quantum) preserves clock & emits None
+        let quantum_delta = br#"[
+          {
+            "id": 41,
+            "type": "PipeWire:Interface:Metadata",
+            "metadata": [
+              { "subject": 0, "key": "clock.quantum", "type": "", "value": 1024 }
+            ]
+          }
+        ]"#;
+        let o5b = cache.apply_frame_bytes(quantum_delta).unwrap();
+        assert!(o5b.update.is_none());
+        assert!(!o5b.needs_metadata_refresh);
+
+        // Frame 5c: explicit value: null tombstone deletes ONLY clock.force-rate, preserving rate & allowed-rates
+        let key_tombstone = br#"[
+          {
+            "id": 41,
+            "type": "PipeWire:Interface:Metadata",
+            "metadata": [
+              { "subject": 0, "key": "clock.force-rate", "value": null }
+            ]
+          }
+        ]"#;
+        let u5c = cache
+            .apply_frame_bytes(key_tombstone)
+            .unwrap()
+            .update
+            .expect("clock force-rate removal emitted");
+        assert!(u5c.changes.clock);
+        assert_eq!(u5c.snapshot.clock.rate, Some(48_000));
+        assert_eq!(
+            u5c.snapshot.clock.allowed_rates,
+            vec![44_100, 48_000, 96_000]
+        );
+        assert_eq!(u5c.snapshot.clock.force_rate, None);
+
+        // Frame 5d: re-set force-rate, then empty `"metadata": []` (pw-metadata -d quirk) triggers refresh without wiping clock
+        let _ = cache.apply_frame_bytes(clock_delta).unwrap();
+        let empty_meta_delta = br#"[
+          {
+            "id": 41,
+            "type": "PipeWire:Interface:Metadata",
+            "props": { "metadata.name": "settings" },
+            "metadata": []
+          }
+        ]"#;
+        let o5d = cache.apply_frame_bytes(empty_meta_delta).unwrap();
+        assert!(o5d.needs_metadata_refresh);
+        assert!(o5d.update.is_none());
+
+        // Authoritative refresh replaces metadata cleanly (clock.force-rate removed, others preserved)
+        let refreshed = cache
+            .replace_metadata_from_json(
+                r#"[
+                  {
+                    "id": 41,
+                    "type": "PipeWire:Interface:Metadata",
+                    "props": { "metadata.name": "settings" },
+                    "metadata": [
+                      { "subject": 0, "key": "clock.rate", "type": "", "value": 48000 },
+                      { "subject": 0, "key": "clock.allowed-rates", "type": "", "value": "[ 44100, 48000, 96000 ]" }
+                    ]
+                  }
+                ]"#,
+            )
+            .unwrap()
+            .expect("refreshed clock update emitted");
+        assert!(refreshed.changes.clock);
+        assert_eq!(refreshed.snapshot.clock.rate, Some(48_000));
+        assert_eq!(
+            refreshed.snapshot.clock.allowed_rates,
+            vec![44_100, 48_000, 96_000]
+        );
+        assert_eq!(refreshed.snapshot.clock.force_rate, None);
+
+        // Frame 5e: key: null clears all entries for subject 0 -> falls back to Core defaults
+        let clear_subject = br#"[
+          {
+            "id": 41,
+            "type": "PipeWire:Interface:Metadata",
+            "metadata": [
+              { "subject": 0, "key": null, "value": null }
+            ]
+          }
+        ]"#;
+        let u5e = cache
+            .apply_frame_bytes(clear_subject)
+            .unwrap()
+            .update
+            .expect("clearing subject 0 falls back to Core defaults");
+        assert!(u5e.changes.clock);
+        assert_eq!(u5e.snapshot.clock.rate, Some(48_000));
+        assert_eq!(u5e.snapshot.clock.allowed_rates, vec![44_100, 48_000]);
+
+        // Frame 6: "info": null deletions for node 77, port 502, link 900, sink 120, loopback 121
+        let deletions = br#"[
+          { "id": 77, "info": null },
+          { "id": 502, "info": null },
+          { "id": 900, "info": null },
+          { "id": 120, "info": null },
+          { "id": 121, "info": null }
+        ]"#;
+        let u6 = cache
+            .apply_frame_bytes(deletions)
+            .unwrap()
+            .update
+            .expect("deletions emitted");
+        assert!(u6.changes.nodes);
+        assert!(u6.changes.sinks);
+        assert!(u6.changes.loopbacks);
+        assert!(u6.changes.ports);
+        assert!(u6.changes.links);
+        assert!(!u6.changes.clock);
+        assert!(u6.snapshot.nodes.is_empty());
+        assert!(u6.snapshot.sinks.is_empty());
+        assert!(u6.snapshot.sink_owner_pids.is_empty());
+        assert!(u6.snapshot.loopbacks.is_empty());
+        assert_eq!(u6.snapshot.ports.len(), 1);
+        assert_eq!(u6.snapshot.ports[0].id, 501);
+        assert!(u6.snapshot.links.is_empty());
+
+        // Frame 7: missing-info deletion of remaining port 501 and "info": null removal of metadata 41
+        let final_deletions = br#"[
+          { "id": 501 },
+          { "id": 41, "info": null }
+        ]"#;
+        let u7 = cache
+            .apply_frame_bytes(final_deletions)
+            .unwrap()
+            .update
+            .expect("port removal emitted");
+        assert!(u7.changes.ports);
+        assert!(u7.snapshot.ports.is_empty());
+
+        // Cache clear (as on monitor reconnect) resets state so next frame is initial again
+        cache.clear();
+        let after_reset = cache
+            .apply_frame_bytes(b"[]")
+            .unwrap()
+            .update
+            .expect("initial empty snapshot after reset");
+        assert!(after_reset.changes.initial);
+        assert!(after_reset.snapshot.nodes.is_empty());
+    }
+
+    #[test]
+    fn graph_cache_handles_object_id_reuse_across_interface_types() {
+        let mut cache = PwGraphCache::new();
+        let initial = cache
+            .apply_frame_bytes(FULL_GRAPH_FIXTURE.as_bytes())
+            .unwrap()
+            .update
+            .expect("initial snapshot");
+        assert_eq!(initial.snapshot.nodes.len(), 1);
+        assert_eq!(initial.snapshot.nodes[0].id, 77);
+
+        // Case 1: Node ID 77 is reused as a Port without a prior removal frame
+        let reused_as_port = br#"[
+          {
+            "id": 77,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+              "direction": "output",
+              "props": {
+                "node.id": 120,
+                "port.direction": "out",
+                "port.monitor": true,
+                "audio.channel": "FL",
+                "port.name": "monitor_FL"
+              }
+            }
+          }
+        ]"#;
+        let u1 = cache
+            .apply_frame_bytes(reused_as_port)
+            .unwrap()
+            .update
+            .expect("id reuse as port emitted");
+        assert!(u1.changes.nodes);
+        assert!(u1.changes.ports);
+        assert!(u1.snapshot.nodes.is_empty());
+        assert!(
+            u1.snapshot
+                .ports
+                .iter()
+                .any(|p| p.id == 77 && p.node_id == 120)
+        );
+
+        // Case 2: Port ID 77 is reused as an irrelevant Device -> removed cleanly from cache
+        let reused_as_device = br#"[
+          {
+            "id": 77,
+            "type": "PipeWire:Interface:Device",
+            "info": { "props": { "device.name": "alsa_card.reused" } }
+          }
+        ]"#;
+        let u2 = cache
+            .apply_frame_bytes(reused_as_device)
+            .unwrap()
+            .update
+            .expect("id reuse as irrelevant device removes old port");
+        assert!(u2.changes.ports);
+        assert!(u2.snapshot.ports.iter().all(|p| p.id != 77));
+    }
+
+    #[tokio::test]
+    async fn graph_monitor_coalesces_queued_updates_and_preserves_disconnects() {
+        let (tx, rx) = mpsc::channel(16);
+        let mut monitor = PipeWireGraphMonitor::from_receiver(rx);
+
+        let snap1 = PwGraphSnapshot::from_json(FULL_GRAPH_FIXTURE).unwrap();
+        let mut snap2 = snap1.clone();
+        snap2.clock.force_rate = Some(96_000);
+
+        // Two queued updates coalesce into the latest snapshot with OR-merged change flags
+        tx.send(PwGraphEvent::Updated(Box::new(PwGraphUpdate {
+            snapshot: snap1.clone(),
+            changes: PwGraphChanges {
+                nodes: true,
+                ..Default::default()
+            },
+        })))
+        .await
+        .unwrap();
+        tx.send(PwGraphEvent::Updated(Box::new(PwGraphUpdate {
+            snapshot: snap2.clone(),
+            changes: PwGraphChanges {
+                clock: true,
+                ..Default::default()
+            },
+        })))
+        .await
+        .unwrap();
+
+        match monitor.recv_latest().await.expect("coalesced update") {
+            PwGraphEvent::Updated(u) => {
+                assert_eq!(u.snapshot, snap2);
+                assert!(u.changes.nodes);
+                assert!(u.changes.clock);
+                assert!(!u.changes.sinks);
+            }
+            PwGraphEvent::Disconnected => panic!("expected Updated"),
+        }
+
+        // Updated followed by Disconnected coalesces to Disconnected
+        tx.send(PwGraphEvent::Updated(Box::new(PwGraphUpdate {
+            snapshot: snap1.clone(),
+            changes: PwGraphChanges {
+                ports: true,
+                ..Default::default()
+            },
+        })))
+        .await
+        .unwrap();
+        tx.send(PwGraphEvent::Disconnected).await.unwrap();
+        assert_eq!(monitor.try_recv_latest(), Some(PwGraphEvent::Disconnected));
+
+        // Disconnected followed by Updated coalesces to Updated with initial=true
+        tx.send(PwGraphEvent::Disconnected).await.unwrap();
+        tx.send(PwGraphEvent::Updated(Box::new(PwGraphUpdate {
+            snapshot: snap1.clone(),
+            changes: PwGraphChanges {
+                nodes: true,
+                ..Default::default()
+            },
+        })))
+        .await
+        .unwrap();
+        match monitor.try_recv_latest().expect("reconnected update") {
+            PwGraphEvent::Updated(u) => {
+                assert!(u.changes.initial);
+                assert!(u.changes.nodes);
+                assert_eq!(u.snapshot, snap1);
+            }
+            PwGraphEvent::Disconnected => panic!("expected Updated after reconnect"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pump_monitor_stream_delivers_chunked_updates_refreshes_empty_metadata_and_cancels_on_drop()
+     {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let (tx, mut rx) = mpsc::channel(8);
+
+        let pump_task = tokio::spawn(async move {
+            let mut framer = JsonArrayFramer::new();
+            let mut cache = PwGraphCache::new();
+            let mut had_snapshot = false;
+            let res = pump_monitor_stream_with_refresh(
+                reader,
+                &mut framer,
+                &mut cache,
+                &tx,
+                &mut had_snapshot,
+                || async {
+                    Ok(r#"[
+                      {
+                        "id": 41,
+                        "type": "PipeWire:Interface:Metadata",
+                        "props": { "metadata.name": "settings" },
+                        "metadata": [
+                          { "subject": 0, "key": "clock.rate", "type": "", "value": 48000 },
+                          { "subject": 0, "key": "clock.allowed-rates", "type": "", "value": "[ 44100, 48000, 96000 ]" }
+                        ]
+                      }
+                    ]"#
+                    .to_string())
+                },
+            )
+            .await;
+            (res, had_snapshot)
+        });
+
+        let payload = format!(
+            "{}\n[]\n[{{\"id\": 41, \"type\": \"PipeWire:Interface:Metadata\", \"metadata\": [{{\"subject\": 0, \"key\": \"clock.force-rate\", \"value\": 96000}}]}}]\n[{{\"id\": 41, \"type\": \"PipeWire:Interface:Metadata\", \"props\": {{\"metadata.name\": \"settings\"}}, \"metadata\": []}}]\n[{{\"id\": 77, \"info\": null}}]\n",
+            FULL_GRAPH_FIXTURE
+        );
+        // Write in small chunks to exercise streaming framing across async read boundaries
+        for chunk in payload.as_bytes().chunks(19) {
+            writer.write_all(chunk).await.unwrap();
+        }
+        writer.flush().await.unwrap();
+
+        let PwGraphEvent::Updated(first) = rx.recv().await.expect("initial update") else {
+            panic!("expected initial Updated");
+        };
+        assert!(first.changes.initial);
+        assert_eq!(first.snapshot.nodes.len(), 1);
+        assert_eq!(first.snapshot.nodes[0].id, 77);
+
+        let PwGraphEvent::Updated(second) = rx.recv().await.expect("clock force-rate delta") else {
+            panic!("expected clock delta Updated");
+        };
+        assert!(second.changes.clock);
+        assert_eq!(second.snapshot.clock.force_rate, Some(96_000));
+        assert_eq!(second.snapshot.clock.rate, Some(48_000));
+
+        let PwGraphEvent::Updated(third) = rx.recv().await.expect("metadata refresh update") else {
+            panic!("expected refreshed Updated");
+        };
+        assert!(third.changes.clock);
+        assert_eq!(third.snapshot.clock.force_rate, None);
+        assert_eq!(third.snapshot.clock.rate, Some(48_000));
+
+        let PwGraphEvent::Updated(fourth) = rx.recv().await.expect("deletion update") else {
+            panic!("expected deletion Updated");
+        };
+        assert!(!fourth.changes.initial);
+        assert!(fourth.changes.nodes);
+        assert!(fourth.snapshot.nodes.is_empty());
+
+        // Closing writer triggers EOF error with had_snapshot=true so monitor loop emits Disconnected
+        drop(writer);
+        let (res, had_snapshot) = pump_task.await.unwrap();
+        assert!(res.is_err(), "EOF must return Err to trigger reconnect");
+        assert!(had_snapshot);
+
+        // Dropping receiver while stream is open terminates pump cleanly with Ok(())
+        let (_writer2, reader2) = tokio::io::duplex(64);
+        let (tx2, rx2) = mpsc::channel(8);
+        let pump_task2 = tokio::spawn(async move {
+            let mut framer = JsonArrayFramer::new();
+            let mut cache = PwGraphCache::new();
+            let mut had_snapshot = false;
+            pump_monitor_stream_with_refresh(
+                reader2,
+                &mut framer,
+                &mut cache,
+                &tx2,
+                &mut had_snapshot,
+                || async { Ok("[]".to_string()) },
+            )
+            .await
+        });
+        drop(rx2);
+        let res2 = tokio::time::timeout(Duration::from_secs(1), pump_task2)
+            .await
+            .expect("pump should exit immediately when receiver drops")
+            .unwrap();
+        assert!(res2.is_ok());
     }
 }
