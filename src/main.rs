@@ -22,11 +22,14 @@ use crate::config::{
     Config, ConfigFormat, MultiStreamLayout, OutputFormat, normalize_language, pick_language,
 };
 use crate::index::RecordedIndex;
-use crate::mpris::{find_active_player_bus, list_mpris_players, query_player_snapshot};
+use crate::mpris::{
+    find_active_player_bus, list_mpris_players, mpris_short_name, query_player_snapshot,
+    resolve_bus_pid,
+};
 use crate::pipewire::{
-    CAPTURE_SINK_ROLE, evaluate_bit_exact_status, find_matching_node, find_sink_by_name,
-    list_audio_output_streams, list_audio_sinks, list_loopback_playback_nodes,
-    query_pipewire_snapshot,
+    CAPTURE_SINK_ROLE, evaluate_bit_exact_status, find_matching_node,
+    find_matching_node_for_player, find_sink_by_name, list_audio_output_streams, list_audio_sinks,
+    list_loopback_playback_nodes, query_pipewire_snapshot,
 };
 use crate::tagger::check_format_requirements;
 
@@ -52,6 +55,16 @@ struct Cli {
     /// Override target PipeWire stream matcher (app name, binary, node.name, or serial)
     #[arg(long, global = true)]
     pipewire_target: Option<String>,
+
+    /// Override MPRIS2 auto-follow mode (`--auto-follow` or `--auto-follow=false`)
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    auto_follow: Option<bool>,
 
     /// Override virtual PipeWire capture sink + playback loopback (`--virtual-sink` or `--virtual-sink=false`)
     #[arg(
@@ -353,6 +366,9 @@ async fn main() -> Result<()> {
     if let Some(pw) = cli.pipewire_target {
         cfg.stream.pipewire_target = pw;
     }
+    if let Some(af) = cli.auto_follow {
+        cfg.stream.auto_follow.enabled = af;
+    }
     if let Some(vs) = cli.virtual_sink {
         cfg.stream.virtual_sink.enabled = vs;
     }
@@ -403,15 +419,8 @@ async fn main() -> Result<()> {
         }
         Commands::Run { ipc: false, .. } => {
             check_format_requirements(cfg.audio.format)?;
-            // IPC mode may start without a target and receive one via `set_target`.
-            if cfg.stream.mpris_player.trim().is_empty()
-                || cfg.stream.pipewire_target.trim().is_empty()
-            {
-                anyhow::bail!(
-                    "no target player configured: set stream.mpris_player and stream.pipewire_target in {} (or pass --player / --pipewire-target); run `pipewire-recorder list-streams` to see available players",
-                    cfg_path.display()
-                );
-            }
+            // IPC mode may start without a target and receive one via `set_target` / `set_auto_follow`.
+            cfg.validate_run_target(&cfg_path)?;
             recorder::run_daemon(cfg, cfg_path).await
         }
         Commands::Record {
@@ -672,6 +681,21 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
     );
     println!("Target MPRIS player : {}", cfg.stream.mpris_player);
     println!("Target PW stream    : {}", cfg.stream.pipewire_target);
+    if cfg.stream.auto_follow.enabled {
+        let allow = if cfg.stream.auto_follow.allowlist.is_empty() {
+            "any".to_string()
+        } else {
+            format!("[{}]", cfg.stream.auto_follow.allowlist.join(", "))
+        };
+        let deny = if cfg.stream.auto_follow.denylist.is_empty() {
+            "none".to_string()
+        } else {
+            format!("[{}]", cfg.stream.auto_follow.denylist.join(", "))
+        };
+        println!("Auto-follow MPRIS2  : enabled (allowlist={allow}, denylist={deny})");
+    } else {
+        println!("Auto-follow MPRIS2  : disabled");
+    }
     if cfg.manual.default_targets.is_empty() {
         println!(
             "Manual defaults     : (fallback to stream.pipewire_target, layout={})",
@@ -765,9 +789,26 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
         println!("Virtual sink        : disabled");
     }
 
+    let mut matched_bus: Option<String> = None;
+    let mut matched_pid: Option<u32> = None;
     if let Ok(conn) = zbus::Connection::session().await {
-        match find_active_player_bus(&conn, &cfg.stream.mpris_player).await? {
-            Some(bus) => println!("Matched MPRIS bus   : {bus}"),
+        let found = if cfg.stream.auto_follow.enabled {
+            let (candidates, _) =
+                recorder::discover_auto_follow_candidates(&conn, &cfg.stream.auto_follow).await?;
+            recorder::select_auto_follow_player(
+                &candidates,
+                &cfg.stream.auto_follow,
+                recorder::AutoFollowState::default(),
+            )
+        } else {
+            find_active_player_bus(&conn, &cfg.stream.mpris_player).await?
+        };
+        match found {
+            Some(bus) => {
+                matched_pid = resolve_bus_pid(&conn, &bus).await.ok();
+                println!("Matched MPRIS bus   : {bus}");
+                matched_bus = Some(bus);
+            }
             None => println!("Matched MPRIS bus   : (not currently running)"),
         }
     } else {
@@ -776,7 +817,15 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
 
     if let Ok(pw_snap) = query_pipewire_snapshot().await {
         println!("PipeWire clock      : {}", pw_snap.clock.display_summary());
-        match find_matching_node(&pw_snap.nodes, &cfg.stream.pipewire_target) {
+        let matched_node = if cfg.stream.auto_follow.enabled {
+            matched_bus.as_deref().and_then(|bus| {
+                let short = mpris_short_name(bus).unwrap_or(bus);
+                find_matching_node_for_player(&pw_snap.nodes, short, matched_pid).cloned()
+            })
+        } else {
+            find_matching_node(&pw_snap.nodes, &cfg.stream.pipewire_target)
+        };
+        match matched_node {
             Some(node) => {
                 println!(
                     "Matched PW stream   : id={} serial={} app=\"{}\" state={} fmt=\"{}\" vol={}",
@@ -940,6 +989,15 @@ mod tests {
             .expect("--virtual-sink run");
         assert_eq!(vs_run.virtual_sink, Some(true));
         assert!(matches!(vs_run.command, Some(Commands::Run { .. })));
+
+        let af_on = Cli::try_parse_from(["pipewire-recorder", "--auto-follow", "run"])
+            .expect("--auto-follow run");
+        assert_eq!(af_on.auto_follow, Some(true));
+        assert!(matches!(af_on.command, Some(Commands::Run { .. })));
+
+        let af_off = Cli::try_parse_from(["pipewire-recorder", "--auto-follow=false", "status"])
+            .expect("--auto-follow=false status");
+        assert_eq!(af_off.auto_follow, Some(false));
 
         let strict_on = Cli::try_parse_from(["pipewire-recorder", "--strict-bit-exact", "run"])
             .expect("--strict-bit-exact run");

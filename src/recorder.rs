@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
@@ -17,7 +17,8 @@ use crate::audio::{
     PcmSpec, SilenceTracker, negotiate_multi_pcm_spec, negotiate_pcm_spec, trim_silence_source,
 };
 use crate::config::{
-    Config, MultiStreamLayout, OutputFormat, expand_path, normalize_manual_targets,
+    AutoFollowConfig, Config, MultiStreamLayout, OutputFormat, expand_path,
+    normalize_auto_follow_list, normalize_manual_targets,
 };
 use crate::enrichment::{EnrichmentClient, PROVIDER_LRCLIB, TrackLookupQuery, write_lrc_sidecar};
 #[cfg(test)]
@@ -34,16 +35,18 @@ use crate::ipc::{
     spawn_ipc_io,
 };
 use crate::mpris::{
-    PlaybackStatus, PlayerSnapshot, TrackMetadata, find_active_player_bus, list_mpris_players,
-    pause_player, query_player_snapshot, resolve_name_owner, set_mpris_volume,
+    PlaybackStatus, PlayerSnapshot, TrackMetadata, find_active_player_bus, is_mpris_bus_name,
+    is_player_playback_started_signal, list_mpris_players, matches_mpris_filter, mpris_short_name,
+    pause_player, query_player_snapshot, query_players_snapshots, resolve_bus_pid,
+    resolve_name_owner, set_mpris_volume,
 };
 use crate::pipewire::{
     ChannelSource, NodeState, PipeWireClockInfo, PipeWireNode, PipeWirePort, PipeWireSink,
     PipeWireSnapshot, PwLoopbackProcess, PwMultiRecorderProcess, PwRecorderProcess, PwStreamEvent,
     build_channel_sources, clear_stream_route, enforce_node_unity_volume,
-    evaluate_bit_exact_status, find_matching_node, list_audio_output_streams,
-    loopback_channel_positions, query_pipewire_snapshot, resolve_source_ports,
-    route_stream_to_sink, set_clock_force_rate, wait_for_virtual_sink,
+    evaluate_bit_exact_status, find_matching_node, find_matching_node_for_player,
+    list_audio_output_streams, loopback_channel_positions, query_pipewire_snapshot,
+    resolve_source_ports, route_stream_to_sink, set_clock_force_rate, wait_for_virtual_sink,
 };
 use crate::split_cmd;
 use crate::tagger::{
@@ -1254,6 +1257,13 @@ impl ActivePwCapture {
         }
     }
 
+    fn single_target_serial(&self) -> Option<u32> {
+        match self {
+            Self::Single(pw) => Some(pw.target_serial),
+            Self::Multi(_) => None,
+        }
+    }
+
     fn matches_single(&self, serial: u32, spec: &PcmSpec) -> bool {
         matches!(self, Self::Single(pw) if pw.target_serial == serial && same_single_capture_spec(&pw.spec, spec))
     }
@@ -1714,6 +1724,584 @@ fn refresh_multi_stream_node_state(
     (representative, any_running)
 }
 
+/// Snapshot summary of an MPRIS2 player used by the auto-follow selection policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoFollowCandidate {
+    pub bus_name: String,
+    pub status: PlaybackStatus,
+}
+
+/// Current daemon state consulted by the auto-follow selection policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutoFollowState<'a> {
+    pub current_bus: Option<&'a str>,
+    pub manual_recording: bool,
+    pub preferred_bus: Option<&'a str>,
+}
+
+/// Returns `true` when `bus_name` is permitted by `cfg.allowlist` and not excluded by `cfg.denylist`.
+pub fn is_player_allowed_by_auto_follow(bus_name: &str, cfg: &AutoFollowConfig) -> bool {
+    if !is_mpris_bus_name(bus_name) {
+        return false;
+    }
+    if cfg
+        .denylist
+        .iter()
+        .any(|entry| matches_mpris_filter(bus_name, entry))
+    {
+        return false;
+    }
+    let mut has_allow_entry = false;
+    for entry in &cfg.allowlist {
+        if entry.trim().is_empty() {
+            continue;
+        }
+        has_allow_entry = true;
+        if matches_mpris_filter(bus_name, entry) {
+            return true;
+        }
+    }
+    !has_allow_entry
+}
+
+/// Pure auto-follow player selection policy:
+/// - Manual recordings pause auto-follow switching and keep `current_bus`.
+/// - Candidates are filtered by `denylist` (always excluded) and `allowlist` (empty = any).
+/// - Non-disruptive: if the currently followed player is still present, allowed, and `Playing`,
+///   stay on it (protecting active recordings from being interrupted by another player).
+/// - Switch to an allowed `Playing` player (preferring `preferred_bus` when multiple play) when
+///   no player is followed or the currently followed player is paused/stopped/gone/disallowed.
+/// - If no allowed player is `Playing`, keep the current player if it is still present and
+///   allowed; otherwise return `None`.
+pub fn select_auto_follow_player(
+    candidates: &[AutoFollowCandidate],
+    cfg: &AutoFollowConfig,
+    state: AutoFollowState<'_>,
+) -> Option<String> {
+    if state.manual_recording {
+        return state.current_bus.map(str::to_string);
+    }
+
+    let allowed: Vec<&AutoFollowCandidate> = candidates
+        .iter()
+        .filter(|c| is_player_allowed_by_auto_follow(&c.bus_name, cfg))
+        .collect();
+
+    let current = state
+        .current_bus
+        .and_then(|bus| allowed.iter().copied().find(|c| c.bus_name == bus));
+
+    if let Some(cur) = current
+        && cur.status == PlaybackStatus::Playing
+    {
+        return Some(cur.bus_name.clone());
+    }
+
+    if let Some(pref) = state.preferred_bus
+        && let Some(c) = allowed
+            .iter()
+            .find(|c| c.bus_name == pref && c.status == PlaybackStatus::Playing)
+    {
+        return Some(c.bus_name.clone());
+    }
+
+    if let Some(playing) = allowed.iter().find(|c| c.status == PlaybackStatus::Playing) {
+        return Some(playing.bus_name.clone());
+    }
+
+    current.map(|c| c.bus_name.clone())
+}
+
+/// Discover all allowed MPRIS2 players on the session bus and query their current snapshots.
+pub async fn discover_auto_follow_candidates(
+    conn: &Connection,
+    cfg: &AutoFollowConfig,
+) -> Result<(Vec<AutoFollowCandidate>, HashMap<String, PlayerSnapshot>)> {
+    let buses: Vec<String> = list_mpris_players(conn)
+        .await?
+        .into_iter()
+        .filter(|bus| is_player_allowed_by_auto_follow(bus, cfg))
+        .collect();
+    let snapshots = query_players_snapshots(conn, &buses).await;
+    let mut candidates = Vec::with_capacity(snapshots.len());
+    let mut by_bus = HashMap::with_capacity(snapshots.len());
+    for snap in snapshots {
+        candidates.push(AutoFollowCandidate {
+            bus_name: snap.bus_name.clone(),
+            status: snap.status.clone(),
+        });
+        by_bus.insert(snap.bus_name.clone(), snap);
+    }
+    Ok((candidates, by_bus))
+}
+
+fn resolve_auto_pw_node(
+    config: &Config,
+    pw_nodes: &[PipeWireNode],
+    active_bus: Option<&str>,
+    active_bus_pid: Option<u32>,
+) -> Option<PipeWireNode> {
+    if config.stream.auto_follow.enabled {
+        let bus = active_bus?;
+        let short_name = mpris_short_name(bus).unwrap_or(bus);
+        find_matching_node_for_player(pw_nodes, short_name, active_bus_pid).cloned()
+    } else {
+        find_matching_node(pw_nodes, &config.stream.pipewire_target)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn switch_active_player(
+    conn: &Connection,
+    config: &Config,
+    recording_enabled: bool,
+    index: &Arc<Mutex<RecordedIndex>>,
+    index_path: &Path,
+    art_cache: &Arc<Mutex<CoverArtCache>>,
+    enrichment_client: &Arc<EnrichmentClient>,
+    save_tasks: &mut JoinSet<()>,
+    emitter: Option<&IpcEmitter>,
+    active_bus: &mut Option<String>,
+    active_owner: &mut Option<String>,
+    active_bus_pid: &mut Option<u32>,
+    last_player: &mut Option<PlayerSnapshot>,
+    active_session: &mut Option<RecordingSession>,
+    active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
+    pre_roll: &mut Option<PreRoll>,
+    current_pw_node: &mut Option<PipeWireNode>,
+    multi_any_source_running: &mut Option<bool>,
+    current_clock: &mut PipeWireClockInfo,
+    bit_exact_status: &mut Option<BitExactStatus>,
+    bit_exact_detail: &mut Option<String>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
+    active_loopback: &mut Option<PwLoopbackProcess>,
+    active_virtual_sink: &mut Option<PipeWireSink>,
+    routed_stream: &mut Option<(u32, u32)>,
+    paused_since: &mut Option<Instant>,
+    new_bus: Option<String>,
+    prefetched_snap: Option<PlayerSnapshot>,
+) {
+    if *active_bus == new_bus {
+        return;
+    }
+
+    let old_bus = active_bus.take();
+    let old_was_playing = last_player
+        .as_ref()
+        .is_some_and(|p| p.status == PlaybackStatus::Playing);
+
+    if let Some((pw, _)) = active_pw.take() {
+        pw.stop().await;
+    }
+    *pre_roll = None;
+    *multi_any_source_running = None;
+
+    if !active_session.as_ref().is_some_and(|s| s.manual)
+        && let Some(session) = active_session.take()
+    {
+        maybe_finalize_session(
+            session,
+            config,
+            index,
+            index_path,
+            art_cache,
+            enrichment_client,
+            save_tasks,
+            emitter.cloned(),
+        )
+        .await;
+    }
+
+    if old_was_playing {
+        pause_if_routed(conn, old_bus.as_deref(), routed_stream.is_some()).await;
+    }
+    if let Some((node_id, _)) = routed_stream.take()
+        && let Err(err) = clear_stream_route(node_id).await
+    {
+        debug!(
+            node_id,
+            error = %err,
+            "Failed clearing target.object route on player switch"
+        );
+    }
+    maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
+
+    *active_bus = new_bus;
+    *active_owner = match active_bus.as_deref() {
+        Some(bus) => resolve_name_owner(conn, bus).await.ok(),
+        None => None,
+    };
+    *active_bus_pid = match active_bus.as_deref() {
+        Some(bus) => resolve_bus_pid(conn, bus).await.ok(),
+        None => None,
+    };
+    *last_player = None;
+    *current_pw_node = None;
+    *bit_exact_status = None;
+    *bit_exact_detail = None;
+    *paused_since = None;
+
+    match active_bus.as_deref() {
+        Some(bus) => info!(
+            from = ?old_bus,
+            to = %bus,
+            pid = ?active_bus_pid,
+            auto_follow = config.stream.auto_follow.enabled,
+            "Switched active MPRIS player"
+        ),
+        None => info!(
+            from = ?old_bus,
+            auto_follow = config.stream.auto_follow.enabled,
+            "Cleared active MPRIS player"
+        ),
+    }
+
+    if ((config.stream.auto_follow.enabled && active_bus.is_some())
+        || (!config.stream.auto_follow.enabled && !config.stream.pipewire_target.trim().is_empty()))
+        && let Ok(pw_snap) = query_pipewire_snapshot().await
+    {
+        *current_clock = pw_snap.clock;
+        if let Some(node) = resolve_auto_pw_node(
+            config,
+            &pw_snap.nodes,
+            active_bus.as_deref(),
+            *active_bus_pid,
+        ) {
+            if config.stream.virtual_sink.enabled {
+                ensure_virtual_sink_running(
+                    conn,
+                    active_bus.as_deref(),
+                    config,
+                    Some(&node),
+                    false,
+                    active_loopback,
+                    active_virtual_sink,
+                    routed_stream,
+                )
+                .await;
+                if config.stream.virtual_sink.auto_route && node.is_app_stream() {
+                    maybe_route_target_stream(config, &node, active_virtual_sink, routed_stream)
+                        .await;
+                }
+            }
+            let spec = negotiate_pcm_spec(config, Some(&node), Some(current_clock));
+            let (st, detail) = audit_bit_exact(config, Some(&node), &spec, current_clock);
+            *bit_exact_status = st;
+            *bit_exact_detail = detail;
+            *current_pw_node = Some(node);
+        }
+    }
+
+    if let Some(bus) = active_bus.as_deref() {
+        let snap = match prefetched_snap {
+            Some(s) if s.bus_name == bus => Some(s),
+            _ => query_player_snapshot(conn, bus).await.ok(),
+        };
+        if let Some(snap) = snap {
+            *last_player = Some(snap.clone());
+            handle_snapshot(
+                conn,
+                config,
+                recording_enabled,
+                index,
+                index_path,
+                art_cache,
+                enrichment_client,
+                save_tasks,
+                emitter,
+                *active_bus_pid,
+                current_pw_node,
+                current_clock,
+                bit_exact_status,
+                bit_exact_detail,
+                forced_clock_rate,
+                active_pw,
+                pre_roll.as_ref(),
+                snap,
+                active_session,
+                paused_since,
+            )
+            .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_auto_follow(
+    conn: &Connection,
+    config: &Config,
+    recording_enabled: bool,
+    index: &Arc<Mutex<RecordedIndex>>,
+    index_path: &Path,
+    art_cache: &Arc<Mutex<CoverArtCache>>,
+    enrichment_client: &Arc<EnrichmentClient>,
+    save_tasks: &mut JoinSet<()>,
+    emitter: Option<&IpcEmitter>,
+    active_bus: &mut Option<String>,
+    active_owner: &mut Option<String>,
+    active_bus_pid: &mut Option<u32>,
+    last_player: &mut Option<PlayerSnapshot>,
+    active_session: &mut Option<RecordingSession>,
+    active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
+    pre_roll: &mut Option<PreRoll>,
+    current_pw_node: &mut Option<PipeWireNode>,
+    multi_any_source_running: &mut Option<bool>,
+    current_clock: &mut PipeWireClockInfo,
+    bit_exact_status: &mut Option<BitExactStatus>,
+    bit_exact_detail: &mut Option<String>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
+    active_loopback: &mut Option<PwLoopbackProcess>,
+    active_virtual_sink: &mut Option<PipeWireSink>,
+    routed_stream: &mut Option<(u32, u32)>,
+    paused_since: &mut Option<Instant>,
+    preferred_bus: Option<&str>,
+    preferred_sender: Option<&str>,
+) {
+    if !config.stream.auto_follow.enabled {
+        return;
+    }
+    let manual_recording = active_session.as_ref().is_some_and(|s| s.manual);
+    if manual_recording {
+        return;
+    }
+
+    let Ok((candidates, mut snapshots)) =
+        discover_auto_follow_candidates(conn, &config.stream.auto_follow).await
+    else {
+        return;
+    };
+
+    // Resolve unique sender -> well-known bus name only when multiple candidates are playing.
+    let mut resolved_preferred: Option<String> = preferred_bus.map(str::to_string);
+    if resolved_preferred.is_none()
+        && let Some(sender) = preferred_sender
+    {
+        let playing_buses: Vec<&str> = candidates
+            .iter()
+            .filter(|c| c.status == PlaybackStatus::Playing)
+            .map(|c| c.bus_name.as_str())
+            .collect();
+        if playing_buses.len() > 1 {
+            for bus in playing_buses {
+                if resolve_name_owner(conn, bus)
+                    .await
+                    .is_ok_and(|owner| owner == sender)
+                {
+                    resolved_preferred = Some(bus.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    let desired = select_auto_follow_player(
+        &candidates,
+        &config.stream.auto_follow,
+        AutoFollowState {
+            current_bus: active_bus.as_deref(),
+            manual_recording,
+            preferred_bus: resolved_preferred.as_deref(),
+        },
+    );
+
+    if desired != *active_bus {
+        let prefetched = desired.as_ref().and_then(|bus| snapshots.remove(bus));
+        switch_active_player(
+            conn,
+            config,
+            recording_enabled,
+            index,
+            index_path,
+            art_cache,
+            enrichment_client,
+            save_tasks,
+            emitter,
+            active_bus,
+            active_owner,
+            active_bus_pid,
+            last_player,
+            active_session,
+            active_pw,
+            pre_roll,
+            current_pw_node,
+            multi_any_source_running,
+            current_clock,
+            bit_exact_status,
+            bit_exact_detail,
+            forced_clock_rate,
+            active_loopback,
+            active_virtual_sink,
+            routed_stream,
+            paused_since,
+            desired,
+            prefetched,
+        )
+        .await;
+    }
+}
+
+/// Reconcile the active player & PipeWire target after toggling `auto_follow`, updating its
+/// allowlist, or exiting a manual recording (during which mode changes were deferred).
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_active_player_after_mode_or_manual(
+    conn: &Connection,
+    config: &Config,
+    recording_enabled: bool,
+    index: &Arc<Mutex<RecordedIndex>>,
+    index_path: &Path,
+    art_cache: &Arc<Mutex<CoverArtCache>>,
+    enrichment_client: &Arc<EnrichmentClient>,
+    save_tasks: &mut JoinSet<()>,
+    emitter: Option<&IpcEmitter>,
+    active_bus: &mut Option<String>,
+    active_owner: &mut Option<String>,
+    active_bus_pid: &mut Option<u32>,
+    last_player: &mut Option<PlayerSnapshot>,
+    active_session: &mut Option<RecordingSession>,
+    active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
+    pre_roll: &mut Option<PreRoll>,
+    current_pw_node: &mut Option<PipeWireNode>,
+    multi_any_source_running: &mut Option<bool>,
+    current_clock: &mut PipeWireClockInfo,
+    bit_exact_status: &mut Option<BitExactStatus>,
+    bit_exact_detail: &mut Option<String>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
+    active_loopback: &mut Option<PwLoopbackProcess>,
+    active_virtual_sink: &mut Option<PipeWireSink>,
+    routed_stream: &mut Option<(u32, u32)>,
+    paused_since: &mut Option<Instant>,
+) {
+    if active_session.as_ref().is_some_and(|s| s.manual) {
+        return;
+    }
+
+    if config.stream.auto_follow.enabled {
+        evaluate_auto_follow(
+            conn,
+            config,
+            recording_enabled,
+            index,
+            index_path,
+            art_cache,
+            enrichment_client,
+            save_tasks,
+            emitter,
+            active_bus,
+            active_owner,
+            active_bus_pid,
+            last_player,
+            active_session,
+            active_pw,
+            pre_roll,
+            current_pw_node,
+            multi_any_source_running,
+            current_clock,
+            bit_exact_status,
+            bit_exact_detail,
+            forced_clock_rate,
+            active_loopback,
+            active_virtual_sink,
+            routed_stream,
+            paused_since,
+            None,
+            None,
+        )
+        .await;
+        if let Some(bus) = active_bus.as_deref()
+            && active_bus_pid.is_none()
+        {
+            *active_bus_pid = resolve_bus_pid(conn, bus).await.ok();
+        }
+        return;
+    }
+
+    // Auto-follow disabled: reconcile cleanly against configured static mpris_player / pipewire_target.
+    let static_bus = if config.stream.mpris_player.trim().is_empty() {
+        None
+    } else {
+        find_active_player_bus(conn, &config.stream.mpris_player)
+            .await
+            .ok()
+            .flatten()
+    };
+    if static_bus != *active_bus {
+        switch_active_player(
+            conn,
+            config,
+            recording_enabled,
+            index,
+            index_path,
+            art_cache,
+            enrichment_client,
+            save_tasks,
+            emitter,
+            active_bus,
+            active_owner,
+            active_bus_pid,
+            last_player,
+            active_session,
+            active_pw,
+            pre_roll,
+            current_pw_node,
+            multi_any_source_running,
+            current_clock,
+            bit_exact_status,
+            bit_exact_detail,
+            forced_clock_rate,
+            active_loopback,
+            active_virtual_sink,
+            routed_stream,
+            paused_since,
+            static_bus,
+            None,
+        )
+        .await;
+    } else if let Ok(pw_snap) = query_pipewire_snapshot().await {
+        *current_clock = pw_snap.clock;
+        let new_node = find_matching_node(&pw_snap.nodes, &config.stream.pipewire_target);
+        let new_route_key = new_node.as_ref().map(|n| (n.id, n.serial));
+        if routed_stream.is_some() && *routed_stream != new_route_key {
+            if last_player
+                .as_ref()
+                .is_some_and(|p| p.status == PlaybackStatus::Playing)
+            {
+                pause_if_routed(conn, active_bus.as_deref(), true).await;
+            }
+            if let Some((node_id, _)) = routed_stream.take() {
+                let _ = clear_stream_route(node_id).await;
+            }
+        }
+        let pw_matches_new = new_node.as_ref().is_some_and(|node| {
+            active_pw
+                .as_ref()
+                .is_some_and(|(pw, _)| pw.single_target_serial() == Some(node.serial))
+        });
+        if active_pw.is_some() && !pw_matches_new {
+            if let Some((pw, _)) = active_pw.take() {
+                pw.stop().await;
+            }
+            *pre_roll = None;
+            maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
+        }
+        if let Some(ref node) = new_node {
+            if config.stream.virtual_sink.enabled
+                && config.stream.virtual_sink.auto_route
+                && node.is_app_stream()
+            {
+                maybe_route_target_stream(config, node, active_virtual_sink, routed_stream).await;
+            }
+            let spec = negotiate_pcm_spec(config, Some(node), Some(current_clock));
+            let (st, detail) = audit_bit_exact(config, Some(node), &spec, current_clock);
+            *bit_exact_status = st;
+            *bit_exact_detail = detail;
+        } else {
+            *bit_exact_status = None;
+            *bit_exact_detail = None;
+        }
+        *current_pw_node = new_node;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn emit_snapshot_if_changed(
     emitter: Option<&IpcEmitter>,
@@ -1721,6 +2309,7 @@ async fn emit_snapshot_if_changed(
     config: &Config,
     recording_enabled: bool,
     capturing: bool,
+    active_bus: Option<&str>,
     last_player: Option<&PlayerSnapshot>,
     current_pw_node: Option<&PipeWireNode>,
     multi_any_source_running: Option<bool>,
@@ -1737,6 +2326,12 @@ async fn emit_snapshot_if_changed(
     let node_running = multi_any_source_running
         .unwrap_or_else(|| current_pw_node.is_some_and(|n| n.state == NodeState::Running));
     let silence_detection_enabled = config.completeness.silence_detection.enabled;
+    let active_mpris_player = config
+        .stream
+        .auto_follow
+        .enabled
+        .then(|| active_bus.and_then(mpris_short_name).map(str::to_string))
+        .flatten();
     let event = IpcEvent::Snapshot {
         capabilities: IPC_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
         recording_enabled,
@@ -1749,6 +2344,9 @@ async fn emit_snapshot_if_changed(
         bitrate_kbps: config.audio.bitrate_kbps,
         mpris_player: config.stream.mpris_player.clone(),
         pipewire_target: config.stream.pipewire_target.clone(),
+        auto_follow_enabled: config.stream.auto_follow.enabled,
+        auto_follow_allowlist: config.stream.auto_follow.allowlist.clone(),
+        active_mpris_player,
         enforce_unity_volume: config.stream.enforce_unity_volume,
         bit_exact_strict: config.stream.bit_exact.strict,
         bit_exact_status: bit_exact_status.cloned(),
@@ -1820,6 +2418,7 @@ async fn run_daemon_inner(
         output_dir = %config.resolved_output_dir().display(),
         mpris_player = %config.stream.mpris_player,
         pipewire_target = %config.stream.pipewire_target,
+        auto_follow_enabled = config.stream.auto_follow.enabled,
         trim_silence = config.audio.trim_silence,
         silence_detection_enabled = config.completeness.silence_detection.enabled,
         enforce_unity_volume = config.stream.enforce_unity_volume,
@@ -1842,10 +2441,34 @@ async fn run_daemon_inner(
         .build();
     let mut dbus_stream = MessageStream::for_match_rule(dbus_rule, &conn, None).await?;
 
-    let mut active_bus: Option<String> =
-        find_active_player_bus(&conn, &config.stream.mpris_player).await?;
+    let mut initial_auto_snap: Option<PlayerSnapshot> = None;
+    let mut active_bus: Option<String> = if config.stream.auto_follow.enabled {
+        match discover_auto_follow_candidates(&conn, &config.stream.auto_follow).await {
+            Ok((candidates, mut snaps)) => {
+                let picked = select_auto_follow_player(
+                    &candidates,
+                    &config.stream.auto_follow,
+                    AutoFollowState::default(),
+                );
+                if let Some(ref bus) = picked {
+                    initial_auto_snap = snaps.remove(bus);
+                }
+                picked
+            }
+            Err(err) => {
+                warn!(error = %err, "Initial auto-follow MPRIS discovery failed");
+                None
+            }
+        }
+    } else {
+        find_active_player_bus(&conn, &config.stream.mpris_player).await?
+    };
     let mut active_owner: Option<String> = match active_bus.as_deref() {
         Some(bus) => resolve_name_owner(&conn, bus).await.ok(),
+        None => None,
+    };
+    let mut active_bus_pid: Option<u32> = match active_bus.as_deref() {
+        Some(bus) => resolve_bus_pid(&conn, bus).await.ok(),
         None => None,
     };
     let mut last_player: Option<PlayerSnapshot> = None;
@@ -1868,8 +2491,16 @@ async fn run_daemon_inner(
     restore_clock_rate_left_by_crash().await;
     if let Ok(pw_snap) = query_pipewire_snapshot().await {
         current_clock = pw_snap.clock;
-        if !config.stream.pipewire_target.trim().is_empty() {
-            current_pw_node = find_matching_node(&pw_snap.nodes, &config.stream.pipewire_target);
+        if (config.stream.auto_follow.enabled && active_bus.is_some())
+            || (!config.stream.auto_follow.enabled
+                && !config.stream.pipewire_target.trim().is_empty())
+        {
+            current_pw_node = resolve_auto_pw_node(
+                &config,
+                &pw_snap.nodes,
+                active_bus.as_deref(),
+                active_bus_pid,
+            );
             if let Some(ref node) = current_pw_node {
                 let spec = negotiate_pcm_spec(&config, Some(node), Some(&current_clock));
                 let (st, detail) = audit_bit_exact(&config, Some(node), &spec, &current_clock);
@@ -1902,8 +2533,12 @@ async fn run_daemon_inner(
     }
 
     if let Some(ref bus) = active_bus {
-        info!(bus_name = %bus, "Found target MPRIS player");
-        if let Ok(snap) = query_player_snapshot(&conn, bus).await {
+        info!(bus_name = %bus, pid = ?active_bus_pid, "Found target MPRIS player");
+        let snap = match initial_auto_snap.take() {
+            Some(s) if s.bus_name == *bus => Some(s),
+            _ => query_player_snapshot(&conn, bus).await.ok(),
+        };
+        if let Some(snap) = snap {
             last_player = Some(snap.clone());
             handle_snapshot(
                 &conn,
@@ -1915,6 +2550,7 @@ async fn run_daemon_inner(
                 &enrichment_client,
                 &mut save_tasks,
                 emitter.as_ref(),
+                active_bus_pid,
                 &mut current_pw_node,
                 &mut current_clock,
                 &mut bit_exact_status,
@@ -1928,6 +2564,8 @@ async fn run_daemon_inner(
             )
             .await;
         }
+    } else if config.stream.auto_follow.enabled {
+        info!("Auto-follow enabled; waiting for an allowed MPRIS player to start playing");
     } else {
         info!(
             target = %config.stream.mpris_player,
@@ -1944,6 +2582,7 @@ async fn run_daemon_inner(
         &config,
         recording_enabled,
         active_pw.is_some(),
+        active_bus.as_deref(),
         last_player.as_ref(),
         current_pw_node.as_ref(),
         multi_any_source_running,
@@ -2020,6 +2659,7 @@ async fn run_daemon_inner(
                                         &enrichment_client,
                                         &mut save_tasks,
                                         emitter.as_ref(),
+                                        active_bus_pid,
                                         &mut current_pw_node,
                                         &mut current_clock,
                                         &mut bit_exact_status,
@@ -2064,9 +2704,11 @@ async fn run_daemon_inner(
                                 && let Ok(pw_snap) = query_pipewire_snapshot().await
                             {
                                 current_clock = pw_snap.clock;
-                                if let Some(node) = find_matching_node(
+                                if let Some(node) = resolve_auto_pw_node(
+                                    &config,
                                     &pw_snap.nodes,
-                                    &config.stream.pipewire_target,
+                                    active_bus.as_deref(),
+                                    active_bus_pid,
                                 ) {
                                     if node.is_app_stream() {
                                         maybe_route_target_stream(
@@ -2239,11 +2881,24 @@ async fn run_daemon_inner(
                                 %pipewire_target,
                                 "Ignoring no-op SetTarget command (target unchanged)"
                             );
+                        } else if config.stream.auto_follow.enabled {
+                            info!(
+                                %mpris_player,
+                                %pipewire_target,
+                                "Updated static fallback target via IPC while auto-follow is enabled"
+                            );
+                            config.stream.mpris_player = mpris_player;
+                            config.stream.pipewire_target = pipewire_target;
+                            persist_setting(&config_path, "target", emitter.as_ref(), |c| {
+                                c.stream.mpris_player = config.stream.mpris_player.clone();
+                                c.stream.pipewire_target = config.stream.pipewire_target.clone();
+                            });
                         } else {
                             info!(%mpris_player, %pipewire_target, "Switching recording target via IPC");
                             if let Some((pw, _)) = active_pw.take() {
                                 pw.stop().await;
                             }
+                            pre_roll = None;
                             multi_any_source_running = None;
                             if let Some(session) = active_session.take() {
                                 finalize_active_session(
@@ -2276,6 +2931,10 @@ async fn run_daemon_inner(
                                 .flatten();
                             active_owner = match active_bus.as_deref() {
                                 Some(bus) => resolve_name_owner(&conn, bus).await.ok(),
+                                None => None,
+                            };
+                            active_bus_pid = match active_bus.as_deref() {
+                                Some(bus) => resolve_bus_pid(&conn, bus).await.ok(),
                                 None => None,
                             };
                             last_player = None;
@@ -2329,6 +2988,7 @@ async fn run_daemon_inner(
                                     &enrichment_client,
                                     &mut save_tasks,
                                     emitter.as_ref(),
+                                    active_bus_pid,
                                     &mut current_pw_node,
                                     &mut current_clock,
                                     &mut bit_exact_status,
@@ -2343,6 +3003,56 @@ async fn run_daemon_inner(
                                 .await;
                             }
                         }
+                    }
+                    IpcCommand::SetAutoFollow { enabled, allowlist } => {
+                        config.stream.auto_follow.enabled = enabled;
+                        if let Some(ref list) = allowlist {
+                            config.stream.auto_follow.allowlist = normalize_auto_follow_list(list);
+                        }
+                        report_persist_result(
+                            Config::persist_auto_follow(
+                                &config_path,
+                                enabled,
+                                allowlist.as_deref(),
+                            ),
+                            "auto_follow",
+                            emitter.as_ref(),
+                        );
+                        info!(
+                            enabled = config.stream.auto_follow.enabled,
+                            allowlist = ?config.stream.auto_follow.allowlist,
+                            "Updated auto-follow settings via IPC"
+                        );
+
+                        reconcile_active_player_after_mode_or_manual(
+                            &conn,
+                            &config,
+                            recording_enabled,
+                            &index,
+                            &index_path,
+                            &art_cache,
+                            &enrichment_client,
+                            &mut save_tasks,
+                            emitter.as_ref(),
+                            &mut active_bus,
+                            &mut active_owner,
+                            &mut active_bus_pid,
+                            &mut last_player,
+                            &mut active_session,
+                            &mut active_pw,
+                            &mut pre_roll,
+                            &mut current_pw_node,
+                            &mut multi_any_source_running,
+                            &mut current_clock,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
+                            &mut forced_clock_rate,
+                            &mut active_loopback,
+                            &mut active_virtual_sink,
+                            &mut routed_stream,
+                            &mut paused_since,
+                        )
+                        .await;
                     }
                     IpcCommand::SetTrackEndGrace { track_end_grace_ms } => {
                         config.completeness.track_end_grace_ms = track_end_grace_ms;
@@ -2559,6 +3269,35 @@ async fn run_daemon_inner(
                             &mut forced_clock_rate,
                         )
                         .await;
+                        reconcile_active_player_after_mode_or_manual(
+                            &conn,
+                            &config,
+                            recording_enabled,
+                            &index,
+                            &index_path,
+                            &art_cache,
+                            &enrichment_client,
+                            &mut save_tasks,
+                            emitter.as_ref(),
+                            &mut active_bus,
+                            &mut active_owner,
+                            &mut active_bus_pid,
+                            &mut last_player,
+                            &mut active_session,
+                            &mut active_pw,
+                            &mut pre_roll,
+                            &mut current_pw_node,
+                            &mut multi_any_source_running,
+                            &mut current_clock,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
+                            &mut forced_clock_rate,
+                            &mut active_loopback,
+                            &mut active_virtual_sink,
+                            &mut routed_stream,
+                            &mut paused_since,
+                        )
+                        .await;
                     }
                     IpcCommand::CancelManualRecording => {
                         cancel_manual_recording(
@@ -2571,6 +3310,35 @@ async fn run_daemon_inner(
                             &mut bit_exact_status,
                             &mut bit_exact_detail,
                             &mut forced_clock_rate,
+                        )
+                        .await;
+                        reconcile_active_player_after_mode_or_manual(
+                            &conn,
+                            &config,
+                            recording_enabled,
+                            &index,
+                            &index_path,
+                            &art_cache,
+                            &enrichment_client,
+                            &mut save_tasks,
+                            emitter.as_ref(),
+                            &mut active_bus,
+                            &mut active_owner,
+                            &mut active_bus_pid,
+                            &mut last_player,
+                            &mut active_session,
+                            &mut active_pw,
+                            &mut pre_roll,
+                            &mut current_pw_node,
+                            &mut multi_any_source_running,
+                            &mut current_clock,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
+                            &mut forced_clock_rate,
+                            &mut active_loopback,
+                            &mut active_virtual_sink,
+                            &mut routed_stream,
+                            &mut paused_since,
                         )
                         .await;
                     }
@@ -2596,6 +3364,35 @@ async fn run_daemon_inner(
                                 &mut bit_exact_status,
                                 &mut bit_exact_detail,
                                 &mut forced_clock_rate,
+                            )
+                            .await;
+                            reconcile_active_player_after_mode_or_manual(
+                                &conn,
+                                &config,
+                                recording_enabled,
+                                &index,
+                                &index_path,
+                                &art_cache,
+                                &enrichment_client,
+                                &mut save_tasks,
+                                emitter.as_ref(),
+                                &mut active_bus,
+                                &mut active_owner,
+                                &mut active_bus_pid,
+                                &mut last_player,
+                                &mut active_session,
+                                &mut active_pw,
+                                &mut pre_roll,
+                                &mut current_pw_node,
+                                &mut multi_any_source_running,
+                                &mut current_clock,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
+                                &mut forced_clock_rate,
+                                &mut active_loopback,
+                                &mut active_virtual_sink,
+                                &mut routed_stream,
+                                &mut paused_since,
                             )
                             .await;
                         } else {
@@ -2660,6 +3457,7 @@ async fn run_daemon_inner(
                     &config,
                     recording_enabled,
                     active_pw.is_some(),
+                    active_bus.as_deref(),
                     last_player.as_ref(),
                     current_pw_node.as_ref(),
                     multi_any_source_running,
@@ -2738,6 +3536,7 @@ async fn run_daemon_inner(
                                 &config,
                                 recording_enabled,
                                 active_pw.is_some(),
+                                active_bus.as_deref(),
                                 last_player.as_ref(),
                                 current_pw_node.as_ref(),
                                 multi_any_source_running,
@@ -2776,12 +3575,42 @@ async fn run_daemon_inner(
                                 &mut forced_clock_rate,
                             )
                             .await;
+                            reconcile_active_player_after_mode_or_manual(
+                                &conn,
+                                &config,
+                                recording_enabled,
+                                &index,
+                                &index_path,
+                                &art_cache,
+                                &enrichment_client,
+                                &mut save_tasks,
+                                emitter.as_ref(),
+                                &mut active_bus,
+                                &mut active_owner,
+                                &mut active_bus_pid,
+                                &mut last_player,
+                                &mut active_session,
+                                &mut active_pw,
+                                &mut pre_roll,
+                                &mut current_pw_node,
+                                &mut multi_any_source_running,
+                                &mut current_clock,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
+                                &mut forced_clock_rate,
+                                &mut active_loopback,
+                                &mut active_virtual_sink,
+                                &mut routed_stream,
+                                &mut paused_since,
+                            )
+                            .await;
                             emit_snapshot_if_changed(
                                 emitter.as_ref(),
                                 &mut last_emitted,
                                 &config,
                                 recording_enabled,
                                 active_pw.is_some(),
+                                active_bus.as_deref(),
                                 last_player.as_ref(),
                                 current_pw_node.as_ref(),
                                 multi_any_source_running,
@@ -2806,6 +3635,7 @@ async fn run_daemon_inner(
                             multi_stream = was_multi,
                             "pw-record stream ended unexpectedly; resetting capture"
                         );
+                        let mut stopped_manual = false;
                         if was_multi && active_session.as_ref().is_some_and(|s| s.manual) {
                             stop_manual_recording(
                                 &config,
@@ -2825,6 +3655,7 @@ async fn run_daemon_inner(
                                 &mut forced_clock_rate,
                             )
                             .await;
+                            stopped_manual = true;
                         } else if let Some((pw, _)) = active_pw.take() {
                             pw.stop().await;
                         }
@@ -2832,12 +3663,44 @@ async fn run_daemon_inner(
                         multi_any_source_running = None;
                         bit_exact_status = None;
                         bit_exact_detail = None;
+                        if stopped_manual {
+                            reconcile_active_player_after_mode_or_manual(
+                                &conn,
+                                &config,
+                                recording_enabled,
+                                &index,
+                                &index_path,
+                                &art_cache,
+                                &enrichment_client,
+                                &mut save_tasks,
+                                emitter.as_ref(),
+                                &mut active_bus,
+                                &mut active_owner,
+                                &mut active_bus_pid,
+                                &mut last_player,
+                                &mut active_session,
+                                &mut active_pw,
+                                &mut pre_roll,
+                                &mut current_pw_node,
+                                &mut multi_any_source_running,
+                                &mut current_clock,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
+                                &mut forced_clock_rate,
+                                &mut active_loopback,
+                                &mut active_virtual_sink,
+                                &mut routed_stream,
+                                &mut paused_since,
+                            )
+                            .await;
+                        }
                         emit_snapshot_if_changed(
                             emitter.as_ref(),
                             &mut last_emitted,
                             &config,
                             recording_enabled,
                             active_pw.is_some(),
+                            active_bus.as_deref(),
                             last_player.as_ref(),
                             current_pw_node.as_ref(),
                             multi_any_source_running,
@@ -2856,25 +3719,26 @@ async fn run_daemon_inner(
 
             Some(msg_res) = mpris_stream.next() => {
                 let Ok(msg) = msg_res else { continue };
-                let Some(ref bus) = active_bus else { continue };
-
-                // Ignore MPRIS signals from unrelated players (e.g. browser tabs)
-                if let Some(ref owner) = active_owner
-                    && let Some(sender) = msg.header().sender()
-                    && sender.as_str() != owner.as_str()
-                {
-                    continue;
-                }
-
+                let sender_str = msg.header().sender().map(|s| s.as_str().to_string());
                 let member = msg.header().member().map(|m| m.as_str().to_string());
-                match member.as_deref() {
-                    Some("Seeked") => {
-                        let body = msg.body();
-                        if let Ok(pos_us) = body.deserialize::<i64>()
-                            && let Some(ref mut session) = active_session
-                            && !session.manual
-                            && recording_enabled
-                        {
+
+                let is_active_sender = active_bus.is_some()
+                    && match (&active_owner, &sender_str) {
+                        (Some(owner), Some(sender)) => sender == owner,
+                        (None, _) => true,
+                        (Some(_), None) => true,
+                    };
+
+                if is_active_sender {
+                    let bus = active_bus.clone().unwrap();
+                    match member.as_deref() {
+                        Some("Seeked") => {
+                            let body = msg.body();
+                            if let Ok(pos_us) = body.deserialize::<i64>()
+                                && let Some(ref mut session) = active_session
+                                && !session.manual
+                                && recording_enabled
+                            {
                                 let elapsed_us = session.last_position_at.elapsed().as_micros() as i64;
                                 let expected_us = session.last_known_position_us + elapsed_us;
                                 let jump_us = pos_us - expected_us;
@@ -2902,35 +3766,115 @@ async fn run_daemon_inner(
                                     session.last_known_position_us = pos_us;
                                     session.last_position_at = Instant::now();
                                 }
+                            }
                         }
-                    }
-                    Some("PropertiesChanged") => {
-                        if let Ok(snap) = query_player_snapshot(&conn, bus).await {
-                            last_player = Some(snap.clone());
-                            handle_snapshot(
-                                &conn,
-                                &config,
-                                recording_enabled,
-                                &index,
-                                &index_path,
-                                &art_cache,
-                                &enrichment_client,
-                                &mut save_tasks,
-                                emitter.as_ref(),
-                                &mut current_pw_node,
-                                &mut current_clock,
-                                &mut bit_exact_status,
-                                &mut bit_exact_detail,
-                                &mut forced_clock_rate,
-                                &mut active_pw,
-                                pre_roll.as_ref(),
-                                snap,
-                                &mut active_session,
-                                &mut paused_since,
-                            ).await;
+                        Some("PropertiesChanged") => {
+                            if let Ok(snap) = query_player_snapshot(&conn, &bus).await {
+                                let now_playing = snap.status == PlaybackStatus::Playing;
+                                last_player = Some(snap.clone());
+                                handle_snapshot(
+                                    &conn,
+                                    &config,
+                                    recording_enabled,
+                                    &index,
+                                    &index_path,
+                                    &art_cache,
+                                    &enrichment_client,
+                                    &mut save_tasks,
+                                    emitter.as_ref(),
+                                    active_bus_pid,
+                                    &mut current_pw_node,
+                                    &mut current_clock,
+                                    &mut bit_exact_status,
+                                    &mut bit_exact_detail,
+                                    &mut forced_clock_rate,
+                                    &mut active_pw,
+                                    pre_roll.as_ref(),
+                                    snap,
+                                    &mut active_session,
+                                    &mut paused_since,
+                                )
+                                .await;
+                                // Active player paused/stopped in auto-follow mode: check if another allowed player is Playing.
+                                if config.stream.auto_follow.enabled && !now_playing {
+                                    evaluate_auto_follow(
+                                        &conn,
+                                        &config,
+                                        recording_enabled,
+                                        &index,
+                                        &index_path,
+                                        &art_cache,
+                                        &enrichment_client,
+                                        &mut save_tasks,
+                                        emitter.as_ref(),
+                                        &mut active_bus,
+                                        &mut active_owner,
+                                        &mut active_bus_pid,
+                                        &mut last_player,
+                                        &mut active_session,
+                                        &mut active_pw,
+                                        &mut pre_roll,
+                                        &mut current_pw_node,
+                                        &mut multi_any_source_running,
+                                        &mut current_clock,
+                                        &mut bit_exact_status,
+                                        &mut bit_exact_detail,
+                                        &mut forced_clock_rate,
+                                        &mut active_loopback,
+                                        &mut active_virtual_sink,
+                                        &mut routed_stream,
+                                        &mut paused_since,
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                }
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                } else if config.stream.auto_follow.enabled
+                    && member.as_deref() == Some("PropertiesChanged")
+                    && is_player_playback_started_signal(&msg)
+                    && !active_session.as_ref().is_some_and(|s| s.manual)
+                    && (active_bus.is_none()
+                        || last_player
+                            .as_ref()
+                            .is_none_or(|p| p.status != PlaybackStatus::Playing))
+                {
+                    evaluate_auto_follow(
+                        &conn,
+                        &config,
+                        recording_enabled,
+                        &index,
+                        &index_path,
+                        &art_cache,
+                        &enrichment_client,
+                        &mut save_tasks,
+                        emitter.as_ref(),
+                        &mut active_bus,
+                        &mut active_owner,
+                        &mut active_bus_pid,
+                        &mut last_player,
+                        &mut active_session,
+                        &mut active_pw,
+                        &mut pre_roll,
+                        &mut current_pw_node,
+                        &mut multi_any_source_running,
+                        &mut current_clock,
+                        &mut bit_exact_status,
+                        &mut bit_exact_detail,
+                        &mut forced_clock_rate,
+                        &mut active_loopback,
+                        &mut active_virtual_sink,
+                        &mut routed_stream,
+                        &mut paused_since,
+                        None,
+                        sender_str.as_deref(),
+                    )
+                    .await;
+                } else {
+                    continue;
                 }
 
                 emit_snapshot_if_changed(
@@ -2939,6 +3883,7 @@ async fn run_daemon_inner(
                     &config,
                     recording_enabled,
                     active_pw.is_some(),
+                    active_bus.as_deref(),
                     last_player.as_ref(),
                     current_pw_node.as_ref(),
                     multi_any_source_running,
@@ -2960,11 +3905,169 @@ async fn run_daemon_inner(
                         body.deserialize::<(String, String, String)>()
                     {
                         let name: String = name;
-                        if crate::mpris::matches_mpris_bus_name(&name, &config.stream.mpris_player) {
-                            if !new_owner.is_empty() && active_bus.is_none() {
-                                info!(bus_name = %name, "Target MPRIS player appeared");
-                                active_bus = Some(name.clone());
+                        if config.stream.auto_follow.enabled {
+                            if is_mpris_bus_name(&name) {
+                                let is_manual = active_session.as_ref().is_some_and(|s| s.manual);
+                                if !new_owner.is_empty() && active_bus.as_deref() == Some(name.as_str()) {
+                                    info!(bus_name = %name, new_owner = %new_owner, "Auto-followed MPRIS player changed owner");
+                                    active_owner = Some(new_owner);
+                                    active_bus_pid = resolve_bus_pid(&conn, &name).await.ok();
+                                    if let Ok(snap) = query_player_snapshot(&conn, &name).await {
+                                        last_player = Some(snap.clone());
+                                        handle_snapshot(
+                                            &conn,
+                                            &config,
+                                            recording_enabled,
+                                            &index,
+                                            &index_path,
+                                            &art_cache,
+                                            &enrichment_client,
+                                            &mut save_tasks,
+                                            emitter.as_ref(),
+                                            active_bus_pid,
+                                            &mut current_pw_node,
+                                            &mut current_clock,
+                                            &mut bit_exact_status,
+                                            &mut bit_exact_detail,
+                                            &mut forced_clock_rate,
+                                            &mut active_pw,
+                                            pre_roll.as_ref(),
+                                            snap,
+                                            &mut active_session,
+                                            &mut paused_since,
+                                        )
+                                        .await;
+                                    }
+                                } else if new_owner.is_empty() && active_bus.as_deref() == Some(name.as_str()) {
+                                    info!(bus_name = %name, "Auto-followed MPRIS player closed");
+                                    active_bus = None;
+                                    active_owner = None;
+                                    active_bus_pid = None;
+                                    last_player = None;
+                                    if !is_manual {
+                                        if let Some(session) = active_session.take() {
+                                            maybe_finalize_session(
+                                                session,
+                                                &config,
+                                                &index,
+                                                &index_path,
+                                                &art_cache,
+                                                &enrichment_client,
+                                                &mut save_tasks,
+                                                emitter.clone(),
+                                            ).await;
+                                        }
+                                        if let Some((pw, _)) = active_pw.take() {
+                                            pw.stop().await;
+                                        }
+                                        pre_roll = None;
+                                        maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
+                                        current_pw_node = None;
+                                        bit_exact_status = None;
+                                        bit_exact_detail = None;
+                                        paused_since = None;
+                                    }
+                                    if let Some((node_id, _)) = routed_stream.take() {
+                                        let _ = clear_stream_route(node_id).await;
+                                    }
+                                    if !is_manual {
+                                        evaluate_auto_follow(
+                                            &conn,
+                                            &config,
+                                            recording_enabled,
+                                            &index,
+                                            &index_path,
+                                            &art_cache,
+                                            &enrichment_client,
+                                            &mut save_tasks,
+                                            emitter.as_ref(),
+                                            &mut active_bus,
+                                            &mut active_owner,
+                                            &mut active_bus_pid,
+                                            &mut last_player,
+                                            &mut active_session,
+                                            &mut active_pw,
+                                            &mut pre_roll,
+                                            &mut current_pw_node,
+                                            &mut multi_any_source_running,
+                                            &mut current_clock,
+                                            &mut bit_exact_status,
+                                            &mut bit_exact_detail,
+                                            &mut forced_clock_rate,
+                                            &mut active_loopback,
+                                            &mut active_virtual_sink,
+                                            &mut routed_stream,
+                                            &mut paused_since,
+                                            None,
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                } else if !new_owner.is_empty()
+                                    && !is_manual
+                                    && is_player_allowed_by_auto_follow(&name, &config.stream.auto_follow)
+                                    && (active_bus.is_none()
+                                        || last_player
+                                            .as_ref()
+                                            .is_none_or(|p| p.status != PlaybackStatus::Playing))
+                                {
+                                    evaluate_auto_follow(
+                                        &conn,
+                                        &config,
+                                        recording_enabled,
+                                        &index,
+                                        &index_path,
+                                        &art_cache,
+                                        &enrichment_client,
+                                        &mut save_tasks,
+                                        emitter.as_ref(),
+                                        &mut active_bus,
+                                        &mut active_owner,
+                                        &mut active_bus_pid,
+                                        &mut last_player,
+                                        &mut active_session,
+                                        &mut active_pw,
+                                        &mut pre_roll,
+                                        &mut current_pw_node,
+                                        &mut multi_any_source_running,
+                                        &mut current_clock,
+                                        &mut bit_exact_status,
+                                        &mut bit_exact_detail,
+                                        &mut forced_clock_rate,
+                                        &mut active_loopback,
+                                        &mut active_virtual_sink,
+                                        &mut routed_stream,
+                                        &mut paused_since,
+                                        Some(name.as_str()),
+                                        None,
+                                    )
+                                    .await;
+                                }
+                                emit_snapshot_if_changed(
+                                    emitter.as_ref(),
+                                    &mut last_emitted,
+                                    &config,
+                                    recording_enabled,
+                                    active_pw.is_some(),
+                                    active_bus.as_deref(),
+                                    last_player.as_ref(),
+                                    current_pw_node.as_ref(),
+                                    multi_any_source_running,
+                                    bit_exact_status.as_ref(),
+                                    bit_exact_detail.as_deref(),
+                                    active_virtual_sink.as_ref(),
+                                    routed_stream,
+                                    active_session.as_ref(),
+                                    paused_since,
+                                    &index,
+                                )
+                                .await;
+                            }
+                        } else if crate::mpris::matches_mpris_bus_name(&name, &config.stream.mpris_player) {
+                            if !new_owner.is_empty() && active_bus.as_deref() == Some(name.as_str()) {
+                                info!(bus_name = %name, new_owner = %new_owner, "Target MPRIS player changed owner");
                                 active_owner = Some(new_owner);
+                                active_bus_pid = resolve_bus_pid(&conn, &name).await.ok();
                                 if let Ok(snap) = query_player_snapshot(&conn, &name).await {
                                     last_player = Some(snap.clone());
                                     handle_snapshot(
@@ -2977,6 +4080,38 @@ async fn run_daemon_inner(
                                         &enrichment_client,
                                         &mut save_tasks,
                                         emitter.as_ref(),
+                                        active_bus_pid,
+                                        &mut current_pw_node,
+                                        &mut current_clock,
+                                        &mut bit_exact_status,
+                                        &mut bit_exact_detail,
+                                        &mut forced_clock_rate,
+                                        &mut active_pw,
+                                        pre_roll.as_ref(),
+                                        snap,
+                                        &mut active_session,
+                                        &mut paused_since,
+                                    )
+                                    .await;
+                                }
+                            } else if !new_owner.is_empty() && active_bus.is_none() {
+                                info!(bus_name = %name, "Target MPRIS player appeared");
+                                active_bus = Some(name.clone());
+                                active_owner = Some(new_owner);
+                                active_bus_pid = resolve_bus_pid(&conn, &name).await.ok();
+                                if let Ok(snap) = query_player_snapshot(&conn, &name).await {
+                                    last_player = Some(snap.clone());
+                                    handle_snapshot(
+                                        &conn,
+                                        &config,
+                                        recording_enabled,
+                                        &index,
+                                        &index_path,
+                                        &art_cache,
+                                        &enrichment_client,
+                                        &mut save_tasks,
+                                        emitter.as_ref(),
+                                        active_bus_pid,
                                         &mut current_pw_node,
                                         &mut current_clock,
                                         &mut bit_exact_status,
@@ -2993,6 +4128,7 @@ async fn run_daemon_inner(
                                 info!(bus_name = %name, "Target MPRIS player closed");
                                 active_bus = None;
                                 active_owner = None;
+                                active_bus_pid = None;
                                 last_player = None;
                                 if !active_session.as_ref().is_some_and(|s| s.manual) {
                                     if let Some(session) = active_session.take() {
@@ -3023,6 +4159,7 @@ async fn run_daemon_inner(
                                 &config,
                                 recording_enabled,
                                 active_pw.is_some(),
+                                active_bus.as_deref(),
                                 last_player.as_ref(),
                                 current_pw_node.as_ref(),
                                 multi_any_source_running,
@@ -3047,10 +4184,190 @@ async fn run_daemon_inner(
                 {
                     em.emit(ev);
                 }
-                if active_bus.is_none() {
+                if config.stream.auto_follow.enabled {
+                    let is_manual = active_session.as_ref().is_some_and(|s| s.manual);
+                    if let Some(bus) = active_bus.clone() {
+                        if active_owner.is_none() {
+                            active_owner = resolve_name_owner(&conn, &bus).await.ok();
+                        }
+                        if active_bus_pid.is_none() {
+                            active_bus_pid = resolve_bus_pid(&conn, &bus).await.ok();
+                        }
+                        let polled = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            query_player_snapshot(&conn, &bus),
+                        )
+                        .await;
+                        match polled {
+                            Ok(Ok(snap)) => {
+                                let status_changed = last_player
+                                    .as_ref()
+                                    .is_none_or(|prev| prev.status != snap.status);
+                                last_player = Some(snap.clone());
+                                if status_changed {
+                                    handle_snapshot(
+                                        &conn,
+                                        &config,
+                                        recording_enabled,
+                                        &index,
+                                        &index_path,
+                                        &art_cache,
+                                        &enrichment_client,
+                                        &mut save_tasks,
+                                        emitter.as_ref(),
+                                        active_bus_pid,
+                                        &mut current_pw_node,
+                                        &mut current_clock,
+                                        &mut bit_exact_status,
+                                        &mut bit_exact_detail,
+                                        &mut forced_clock_rate,
+                                        &mut active_pw,
+                                        pre_roll.as_ref(),
+                                        snap,
+                                        &mut active_session,
+                                        &mut paused_since,
+                                    )
+                                    .await;
+                                } else {
+                                    if !is_manual
+                                        && recording_enabled
+                                        && config.stream.enforce_unity_volume
+                                        && let Some(vol) = snap.volume
+                                        && (vol - 1.0).abs() > 0.015
+                                        && let Some(ref mut session) = active_session
+                                        && !session.skip_buffering
+                                    {
+                                        warn!(
+                                            title = %session.meta.title,
+                                            volume = vol,
+                                            "Invalidating take: MPRIS player volume attenuated below 100%"
+                                        );
+                                        session.invalidate(InvalidationReason::VolumeAttenuated);
+                                    }
+
+                                    if !is_manual
+                                        && recording_enabled
+                                        && let Some(ref mut session) = active_session
+                                    {
+                                        check_session_playback_rate(session, &snap);
+                                    }
+
+                                    if !is_manual
+                                        && recording_enabled
+                                        && let Some(ref mut session) = active_session
+                                        && snap.status == PlaybackStatus::Playing
+                                    {
+                                        let elapsed_us =
+                                            session.last_position_at.elapsed().as_micros() as i64;
+                                        let expected_us =
+                                            session.last_known_position_us + elapsed_us;
+                                        if is_seek(
+                                            snap.position_us - expected_us,
+                                            2_500_000,
+                                            snap.position_us,
+                                            session.just_started()
+                                                || session.is_track_end(
+                                                    config.completeness.track_end_grace_ms,
+                                                ),
+                                            paused_since.is_some(),
+                                        ) {
+                                            warn!(
+                                                title = %session.meta.title,
+                                                "Invalidating take: playback position discontinuity detected"
+                                            );
+                                            session.invalidate(InvalidationReason::SeekDetected {
+                                                jump_ms: (snap.position_us - expected_us) / 1000,
+                                            });
+                                        } else if paused_since.is_none() {
+                                            session.last_known_position_us = snap.position_us;
+                                            session.last_position_at = Instant::now();
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(Err(_)) | Err(_) if !is_manual => {
+                                // Only tear down if the bus name actually disappeared; transient query errors/timeouts must not abort an active take.
+                                if resolve_name_owner(&conn, &bus).await.is_err() {
+                                    switch_active_player(
+                                        &conn,
+                                        &config,
+                                        recording_enabled,
+                                        &index,
+                                        &index_path,
+                                        &art_cache,
+                                        &enrichment_client,
+                                        &mut save_tasks,
+                                        emitter.as_ref(),
+                                        &mut active_bus,
+                                        &mut active_owner,
+                                        &mut active_bus_pid,
+                                        &mut last_player,
+                                        &mut active_session,
+                                        &mut active_pw,
+                                        &mut pre_roll,
+                                        &mut current_pw_node,
+                                        &mut multi_any_source_running,
+                                        &mut current_clock,
+                                        &mut bit_exact_status,
+                                        &mut bit_exact_detail,
+                                        &mut forced_clock_rate,
+                                        &mut active_loopback,
+                                        &mut active_virtual_sink,
+                                        &mut routed_stream,
+                                        &mut paused_since,
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Ok(Err(_)) | Err(_) => {}
+                        }
+                    }
+
+                    if !is_manual
+                        && (active_bus.is_none()
+                            || last_player
+                                .as_ref()
+                                .is_none_or(|p| p.status != PlaybackStatus::Playing))
+                    {
+                        evaluate_auto_follow(
+                            &conn,
+                            &config,
+                            recording_enabled,
+                            &index,
+                            &index_path,
+                            &art_cache,
+                            &enrichment_client,
+                            &mut save_tasks,
+                            emitter.as_ref(),
+                            &mut active_bus,
+                            &mut active_owner,
+                            &mut active_bus_pid,
+                            &mut last_player,
+                            &mut active_session,
+                            &mut active_pw,
+                            &mut pre_roll,
+                            &mut current_pw_node,
+                            &mut multi_any_source_running,
+                            &mut current_clock,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
+                            &mut forced_clock_rate,
+                            &mut active_loopback,
+                            &mut active_virtual_sink,
+                            &mut routed_stream,
+                            &mut paused_since,
+                            None,
+                            None,
+                        )
+                        .await;
+                    }
+                } else if active_bus.is_none() {
                     if let Ok(Some(bus)) = find_active_player_bus(&conn, &config.stream.mpris_player).await {
                         info!(bus_name = %bus, "Discovered target MPRIS player");
                         active_owner = resolve_name_owner(&conn, &bus).await.ok();
+                        active_bus_pid = resolve_bus_pid(&conn, &bus).await.ok();
                         active_bus = Some(bus.clone());
                         if let Ok(snap) = query_player_snapshot(&conn, &bus).await {
                             last_player = Some(snap.clone());
@@ -3064,6 +4381,7 @@ async fn run_daemon_inner(
                                 &enrichment_client,
                                 &mut save_tasks,
                                 emitter.as_ref(),
+                                active_bus_pid,
                                 &mut current_pw_node,
                                 &mut current_clock,
                                 &mut bit_exact_status,
@@ -3078,6 +4396,9 @@ async fn run_daemon_inner(
                         }
                     }
                 } else if let Some(ref bus) = active_bus {
+                    if active_owner.is_none() {
+                        active_owner = resolve_name_owner(&conn, bus).await.ok();
+                    }
                     // Periodic poll catches silent seeks or player volume changes that don't emit signals
                     if let Ok(snap) = query_player_snapshot(&conn, bus).await {
                         last_player = Some(snap.clone());
@@ -3205,20 +4526,43 @@ async fn run_daemon_inner(
                                     multi_any_source_running = Some(any_running);
                                 }
                             } else {
+                                let is_manual_single =
+                                    active_session.as_ref().is_some_and(|s| s.manual);
                                 let poll_target: String = match active_session.as_ref() {
                                     Some(s) if s.manual => s
                                         .sources
                                         .first()
                                         .map(|src| src.target.clone())
                                         .unwrap_or_else(|| config.stream.pipewire_target.clone()),
+                                    _ if config.stream.auto_follow.enabled => active_bus
+                                        .as_deref()
+                                        .and_then(mpris_short_name)
+                                        .unwrap_or_default()
+                                        .to_string(),
                                     _ => config.stream.pipewire_target.clone(),
                                 };
-                                let is_configured_target =
-                                    poll_target.trim() == config.stream.pipewire_target.trim();
+                                let is_auto_routable = if is_manual_single {
+                                    !config.stream.auto_follow.enabled
+                                        && poll_target.trim()
+                                            == config.stream.pipewire_target.trim()
+                                } else {
+                                    true
+                                };
 
-                                match find_matching_node(&pw_snap.nodes, &poll_target) {
+                                let matched_node = if is_manual_single {
+                                    find_matching_node(&pw_snap.nodes, &poll_target)
+                                } else {
+                                    resolve_auto_pw_node(
+                                        &config,
+                                        &pw_snap.nodes,
+                                        active_bus.as_deref(),
+                                        active_bus_pid,
+                                    )
+                                };
+
+                                match matched_node {
                                     Some(node) => {
-                                        if is_configured_target
+                                        if is_auto_routable
                                             && node.is_app_stream()
                                             && config.stream.virtual_sink.enabled
                                             && config.stream.virtual_sink.auto_route
@@ -3431,7 +4775,7 @@ async fn run_daemon_inner(
                                             );
                                             pw.stop().await;
                                         }
-                                        if is_configured_target {
+                                        if is_auto_routable {
                                             routed_stream = None;
                                         }
                                         if current_pw_node.is_some() {
@@ -3500,6 +4844,7 @@ async fn run_daemon_inner(
                     &config,
                     recording_enabled,
                     active_pw.is_some(),
+                    active_bus.as_deref(),
                     last_player.as_ref(),
                     current_pw_node.as_ref(),
                     multi_any_source_running,
@@ -3793,6 +5138,7 @@ async fn handle_snapshot(
     enrichment_client: &Arc<EnrichmentClient>,
     save_tasks: &mut JoinSet<()>,
     emitter: Option<&IpcEmitter>,
+    active_bus_pid: Option<u32>,
     current_pw_node: &mut Option<PipeWireNode>,
     current_clock: &mut PipeWireClockInfo,
     bit_exact_status: &mut Option<BitExactStatus>,
@@ -3848,13 +5194,16 @@ async fn handle_snapshot(
                                 current.last_pcm_at = Some(now);
                             }
                             if active_pw.is_none() {
-                                if !config.stream.pipewire_target.trim().is_empty()
+                                if (config.stream.auto_follow.enabled
+                                    || !config.stream.pipewire_target.trim().is_empty())
                                     && let Ok(pw_snap) = query_pipewire_snapshot().await
                                 {
                                     *current_clock = pw_snap.clock;
-                                    *current_pw_node = find_matching_node(
+                                    *current_pw_node = resolve_auto_pw_node(
+                                        config,
                                         &pw_snap.nodes,
-                                        &config.stream.pipewire_target,
+                                        Some(snap.bus_name.as_str()),
+                                        active_bus_pid,
                                     );
                                 }
                                 if let Some(ref node) = *current_pw_node {
@@ -3903,12 +5252,17 @@ async fn handle_snapshot(
             }
 
             // Refresh PipeWire node & clock metadata on track start so format/rate changes are caught immediately
-            if !config.stream.pipewire_target.trim().is_empty()
+            if (config.stream.auto_follow.enabled
+                || !config.stream.pipewire_target.trim().is_empty())
                 && let Ok(pw_snap) = query_pipewire_snapshot().await
             {
                 *current_clock = pw_snap.clock;
-                *current_pw_node =
-                    find_matching_node(&pw_snap.nodes, &config.stream.pipewire_target);
+                *current_pw_node = resolve_auto_pw_node(
+                    config,
+                    &pw_snap.nodes,
+                    Some(snap.bus_name.as_str()),
+                    active_bus_pid,
+                );
             }
 
             if recording_enabled && config.stream.enforce_unity_volume {
@@ -4638,7 +5992,11 @@ async fn write_manual_wav_fallback(
     }
 }
 
-fn resolve_effective_manual_targets(requested: &[String], config: &Config) -> Vec<String> {
+fn resolve_effective_manual_targets_with_node(
+    requested: &[String],
+    config: &Config,
+    current_pw_node: Option<&PipeWireNode>,
+) -> Vec<String> {
     let from_req = normalize_manual_targets(requested);
     if !from_req.is_empty() {
         return from_req;
@@ -4648,11 +6006,19 @@ fn resolve_effective_manual_targets(requested: &[String], config: &Config) -> Ve
         return from_cfg;
     }
     let fallback = config.stream.pipewire_target.trim();
-    if fallback.is_empty() {
-        Vec::new()
-    } else {
-        vec![fallback.to_string()]
+    if !fallback.is_empty() {
+        return vec![fallback.to_string()];
     }
+    if config.stream.auto_follow.enabled
+        && let Some(node) = current_pw_node
+    {
+        return vec![node.serial.to_string()];
+    }
+    Vec::new()
+}
+
+fn resolve_effective_manual_targets(requested: &[String], config: &Config) -> Vec<String> {
+    resolve_effective_manual_targets_with_node(requested, config, None)
 }
 
 fn build_single_channel_source(
@@ -4792,7 +6158,11 @@ async fn start_manual_recording(
         return;
     }
 
-    let targets = resolve_effective_manual_targets(&requested_targets, config);
+    let targets = resolve_effective_manual_targets_with_node(
+        &requested_targets,
+        config,
+        current_pw_node.as_ref(),
+    );
     if targets.is_empty() {
         warn!("Cannot start manual recording: no PipeWire target selected");
         if let Some(em) = emitter {
@@ -5109,6 +6479,7 @@ fn clear_stale_manual_pw_node(
 ) {
     *multi_any_source_running = None;
     let clear_node = was_multi_pw
+        || config.stream.auto_follow.enabled
         || session.is_some_and(|s| {
             s.sources.len() > 1
                 || s.sources
@@ -6804,6 +8175,7 @@ mod tests {
             binary_name: "player".to_string(),
             media_name: "Music".to_string(),
             media_class: "Stream/Output/Audio".to_string(),
+            pid: None,
             state: crate::pipewire::NodeState::Running,
             native_rate: Some(96_000),
             native_channels: Some(6),
@@ -6897,6 +8269,7 @@ mod tests {
             binary_name: "player".to_string(),
             media_name: "Music".to_string(),
             media_class: "Stream/Output/Audio".to_string(),
+            pid: None,
             state: crate::pipewire::NodeState::Running,
             native_rate: Some(44_100),
             native_channels: Some(2),
@@ -7030,6 +8403,7 @@ mod tests {
             binary_name: "player".to_string(),
             media_name: "Music".to_string(),
             media_class: "Stream/Output/Audio".to_string(),
+            pid: None,
             state: NodeState::Suspended,
             native_rate: Some(48_000),
             native_channels: Some(6),
@@ -7270,6 +8644,7 @@ mod tests {
             binary_name: "player".to_string(),
             media_name: "Music".to_string(),
             media_class: "Stream/Output/Audio".to_string(),
+            pid: None,
             state,
             native_rate: Some(48_000),
             native_channels: Some(2),
@@ -8175,6 +9550,7 @@ mod tests {
             binary_name: name.to_ascii_lowercase(),
             media_name: name.to_string(),
             media_class: media_class.to_string(),
+            pid: None,
             state: NodeState::Running,
             native_rate: Some(48_000),
             native_channels: Some(2),
@@ -8268,6 +9644,7 @@ mod tests {
             binary_name: String::new(),
             media_name: String::new(),
             media_class: "Audio/Sink".to_string(),
+            pid: None,
             state: NodeState::Running,
             native_rate: Some(48_000),
             native_channels: Some(2),
@@ -8342,6 +9719,7 @@ mod tests {
             binary_name: name.to_ascii_lowercase(),
             media_name: name.to_string(),
             media_class: "Audio/Sink".to_string(),
+            pid: None,
             state,
             native_rate: Some(48_000),
             native_channels: Some(2),
@@ -9042,5 +10420,252 @@ mod tests {
             Some(IpcEvent::idle_audio_levels(2, &[]))
         );
         assert!(live.on_capture(None, t1 + ms(200)).is_none());
+    }
+
+    #[test]
+    fn auto_follow_allowlist_and_denylist_filtering() {
+        let mut cfg = AutoFollowConfig::default();
+        // Default denylist excludes playerctld and kdeconnect; empty allowlist allows others
+        assert!(!is_player_allowed_by_auto_follow(
+            "org.mpris.MediaPlayer2.playerctld",
+            &cfg
+        ));
+        assert!(!is_player_allowed_by_auto_follow(
+            "org.mpris.MediaPlayer2.kdeconnect.mpris_abc",
+            &cfg
+        ));
+        assert!(is_player_allowed_by_auto_follow(
+            "org.mpris.MediaPlayer2.firefox.instance_1_23",
+            &cfg
+        ));
+        assert!(is_player_allowed_by_auto_follow(
+            "org.mpris.MediaPlayer2.vlc",
+            &cfg
+        ));
+        assert!(!is_player_allowed_by_auto_follow(
+            "org.freedesktop.DBus",
+            &cfg
+        ));
+
+        // Non-empty allowlist matches base name, full short name, bus prefix, and reverse-DNS tail
+        cfg.allowlist = vec![
+            "firefox".to_string(),
+            "chromium.instance_42".to_string(),
+            "org.mpris.MediaPlayer2.vlc".to_string(),
+            "amberol".to_string(),
+        ];
+        assert!(is_player_allowed_by_auto_follow(
+            "org.mpris.MediaPlayer2.firefox.instance_1_23",
+            &cfg
+        ));
+        assert!(is_player_allowed_by_auto_follow(
+            "org.mpris.MediaPlayer2.chromium.instance_42",
+            &cfg
+        ));
+        assert!(!is_player_allowed_by_auto_follow(
+            "org.mpris.MediaPlayer2.chromium.instance_99",
+            &cfg
+        ));
+        assert!(is_player_allowed_by_auto_follow(
+            "org.mpris.MediaPlayer2.vlc.instance_1",
+            &cfg
+        ));
+        assert!(is_player_allowed_by_auto_follow(
+            "org.mpris.MediaPlayer2.io.bassi.Amberol",
+            &cfg
+        ));
+        assert!(!is_player_allowed_by_auto_follow(
+            "org.mpris.MediaPlayer2.mpv",
+            &cfg
+        ));
+
+        // Custom denylist overrides allowlist
+        cfg.denylist.push("firefox".to_string());
+        assert!(!is_player_allowed_by_auto_follow(
+            "org.mpris.MediaPlayer2.firefox.instance_1_23",
+            &cfg
+        ));
+    }
+
+    #[test]
+    fn auto_follow_policy_non_disruptive_handoff_manual_priority_and_allowlist_drop() {
+        let mk = |bus: &str, status: PlaybackStatus| AutoFollowCandidate {
+            bus_name: bus.to_string(),
+            status,
+        };
+        let firefox = "org.mpris.MediaPlayer2.firefox.instance_1_23";
+        let vlc = "org.mpris.MediaPlayer2.vlc";
+        let kdeconnect = "org.mpris.MediaPlayer2.kdeconnect.mpris_1";
+        let cfg = AutoFollowConfig {
+            enabled: true,
+            ..Default::default()
+        };
+
+        // 1. Picks allowed Playing player while ignoring denylisted Playing player
+        let picked = select_auto_follow_player(
+            &[
+                mk(kdeconnect, PlaybackStatus::Playing),
+                mk(firefox, PlaybackStatus::Paused),
+                mk(vlc, PlaybackStatus::Playing),
+            ],
+            &cfg,
+            AutoFollowState::default(),
+        );
+        assert_eq!(picked.as_deref(), Some(vlc));
+
+        // 2. Non-disruptive protection: active Playing player is NOT interrupted when another starts Playing
+        let kept = select_auto_follow_player(
+            &[
+                mk(firefox, PlaybackStatus::Playing),
+                mk(vlc, PlaybackStatus::Playing),
+            ],
+            &cfg,
+            AutoFollowState {
+                current_bus: Some(firefox),
+                manual_recording: false,
+                preferred_bus: Some(vlc),
+            },
+        );
+        assert_eq!(kept.as_deref(), Some(firefox));
+
+        // 3. Automatic handoff when Player A pauses, stops, or exits while Player B is Playing
+        for inactive_status in [PlaybackStatus::Paused, PlaybackStatus::Stopped] {
+            let handed_off = select_auto_follow_player(
+                &[
+                    mk(firefox, inactive_status),
+                    mk(vlc, PlaybackStatus::Playing),
+                ],
+                &cfg,
+                AutoFollowState {
+                    current_bus: Some(firefox),
+                    manual_recording: false,
+                    preferred_bus: None,
+                },
+            );
+            assert_eq!(handed_off.as_deref(), Some(vlc));
+        }
+
+        // Player A exits completely while Player B is Playing -> hands off to Player B
+        let after_exit = select_auto_follow_player(
+            &[mk(vlc, PlaybackStatus::Playing)],
+            &cfg,
+            AutoFollowState {
+                current_bus: Some(firefox),
+                manual_recording: false,
+                preferred_bus: None,
+            },
+        );
+        assert_eq!(after_exit.as_deref(), Some(vlc));
+
+        // 4. When nothing is Playing: keep current if still present & allowed, else None
+        let kept_paused = select_auto_follow_player(
+            &[
+                mk(firefox, PlaybackStatus::Paused),
+                mk(vlc, PlaybackStatus::Stopped),
+            ],
+            &cfg,
+            AutoFollowState {
+                current_bus: Some(firefox),
+                manual_recording: false,
+                preferred_bus: None,
+            },
+        );
+        assert_eq!(kept_paused.as_deref(), Some(firefox));
+
+        let gone_idle = select_auto_follow_player(
+            &[mk(vlc, PlaybackStatus::Paused)],
+            &cfg,
+            AutoFollowState {
+                current_bus: Some(firefox),
+                manual_recording: false,
+                preferred_bus: None,
+            },
+        );
+        assert_eq!(gone_idle, None);
+
+        // 5. Manual recording blocks auto-follow switching even when current is paused/gone and B is Playing
+        let manual_frozen = select_auto_follow_player(
+            &[mk(vlc, PlaybackStatus::Playing)],
+            &cfg,
+            AutoFollowState {
+                current_bus: Some(firefox),
+                manual_recording: true,
+                preferred_bus: Some(vlc),
+            },
+        );
+        assert_eq!(manual_frozen.as_deref(), Some(firefox));
+
+        // 6. Allowlist update drops a disallowed active player (hands off to allowed Playing or None)
+        let restricted = AutoFollowConfig {
+            enabled: true,
+            allowlist: vec!["vlc".to_string()],
+            denylist: cfg.denylist.clone(),
+        };
+        let dropped_to_allowed = select_auto_follow_player(
+            &[
+                mk(firefox, PlaybackStatus::Playing),
+                mk(vlc, PlaybackStatus::Playing),
+            ],
+            &restricted,
+            AutoFollowState {
+                current_bus: Some(firefox),
+                manual_recording: false,
+                preferred_bus: None,
+            },
+        );
+        assert_eq!(dropped_to_allowed.as_deref(), Some(vlc));
+
+        let dropped_to_none = select_auto_follow_player(
+            &[
+                mk(firefox, PlaybackStatus::Playing),
+                mk(vlc, PlaybackStatus::Paused),
+            ],
+            &restricted,
+            AutoFollowState {
+                current_bus: Some(firefox),
+                manual_recording: false,
+                preferred_bus: None,
+            },
+        );
+        assert_eq!(dropped_to_none, None);
+
+        // 7. When multiple allowed players are Playing and current is idle, preferred_bus wins
+        let preferred = select_auto_follow_player(
+            &[
+                mk(firefox, PlaybackStatus::Playing),
+                mk(vlc, PlaybackStatus::Playing),
+            ],
+            &cfg,
+            AutoFollowState {
+                current_bus: None,
+                manual_recording: false,
+                preferred_bus: Some(vlc),
+            },
+        );
+        assert_eq!(preferred.as_deref(), Some(vlc));
+    }
+
+    #[test]
+    fn manual_targets_fall_back_to_auto_followed_node_serial_when_pure_auto_follow() {
+        let mut cfg = Config::default();
+        let node = test_pw_node(NodeState::Running);
+
+        // With auto_follow disabled and no configured targets, falls back to empty
+        assert!(resolve_effective_manual_targets_with_node(&[], &cfg, Some(&node)).is_empty());
+
+        // With auto_follow enabled and no explicit/default/static targets, falls back to active node serial
+        cfg.stream.auto_follow.enabled = true;
+        assert_eq!(
+            resolve_effective_manual_targets_with_node(&[], &cfg, Some(&node)),
+            vec![node.serial.to_string()]
+        );
+        assert!(resolve_effective_manual_targets_with_node(&[], &cfg, None).is_empty());
+
+        // Configured static or manual default targets still take precedence over auto-followed node
+        cfg.stream.pipewire_target = "vlc".to_string();
+        assert_eq!(
+            resolve_effective_manual_targets_with_node(&[], &cfg, Some(&node)),
+            vec!["vlc"]
+        );
     }
 }

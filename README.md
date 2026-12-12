@@ -12,7 +12,7 @@ Automatic background daemon for Linux / PipeWire that captures isolated audio st
 - **Configurable output formats + tags + cover art + ReplayGain**: Defaults to lossless **FLAC**, with CLI-switchable & config-persisted support for `flac`, `mp3`, `opus`, `ogg`, `m4a`, and `wav` — embedding metadata tags (`TITLE`, `ARTIST`, `ALBUM`, `ALBUMARTIST` with artist fallback, `TRACKNUMBER`, `DISCNUMBER`, `DATE`, `GENRE`, `COMPOSER`, `LYRICIST`, `LYRICS`, `BPM`, `COMMENT`, `SOURCE_URL`, `TRACK_ID`), cover art (JPEG/PNG, WebP conversion via `ffmpeg`, and `data:` URIs), and optional bit-exact FLAC ReplayGain tags (`audio.add_replay_gain: true`).
 - **Optional external metadata enrichment (disabled by default)**: Toggleable via CLI (`pipewire-recorder enrichment on|off|toggle`) and persisted in `config.yaml`/`config.json`. Fetches missing release dates, genres, track/disc totals, ISRCs, labels, MusicBrainz IDs, synced/plain lyrics (`.lrc` sidecar optional), and high-resolution cover art asynchronously via MusicBrainz + Cover Art Archive, LRCLIB, and optional public Deezer/iTunes search APIs.
 - **YAML or JSON configuration**: Auto-generates defaults at `~/.config/pipewire-recorder/config.yaml` (also supports `config.json`).
-- **Multi-player support**: Works with any MPRIS2 player (Firefox, Chromium, VLC, Amberol, MPD, etc.); set the target via config, CLI or IPC.
+- **Multi-player support & optional Auto-Follow MPRIS2 mode**: Works with any MPRIS2 player (Firefox, Chromium, VLC, Amberol, MPD, etc.). Either set a fixed target via config/CLI/IPC, or enable `stream.auto_follow.enabled: true` to automatically follow whichever allowed MPRIS2 player starts playing and match its PipeWire audio stream via D-Bus PID / process tree / name matching.
 - **NDJSON IPC mode (`run --ipc`)**: Structured JSON event stream on `stdout` and live command input on `stdin` for desktop shell integrations (such as the Corona Shell plugin).
 
 ---
@@ -179,21 +179,30 @@ On first run, `pipewire-recorder` automatically creates `~/.config/pipewire-reco
 
 See [config.example.yaml](./config.example.yaml) and [config.example.json](./config.example.json).
 
-### Selecting the Player / Stream (required)
+### Selecting the Player / Stream (required unless Auto-Follow is enabled)
 
-There is no default player: `run` refuses to start until `stream.mpris_player` and `stream.pipewire_target` are set (or passed via `--player` / `--pipewire-target`). `run --ipc` may start without a target and receive one via `set_target`.
+There is no default player: `run` refuses to start until either `stream.mpris_player` and `stream.pipewire_target` are set (or passed via `--player` / `--pipewire-target`) **or** `stream.auto_follow.enabled` is `true` (or `--auto-follow`). `run --ipc` may start without a target and receive one via `set_target` or `set_auto_follow`.
 
 1. Start your player and begin playback.
 2. List all detected MPRIS players and PipeWire audio streams:
    ```bash
    pipewire-recorder list-streams
    ```
-3. Configure `stream:` in `config.yaml`, e.g. for Firefox or VLC:
+3. Configure a fixed target in `config.yaml`, e.g. for Firefox or VLC:
    ```yaml
    stream:
      mpris_player: "firefox"
      pipewire_target: "firefox"
    ```
+4. **Or** enable **Auto-Follow MPRIS2 mode** so `pipewire-recorder` automatically tracks whichever allowed MPRIS2 player starts playing and resolves its PipeWire stream via D-Bus PID / process-tree / name matching:
+   ```yaml
+   stream:
+     auto_follow:
+       enabled: true
+       allowlist: [] # empty = any non-denylisted player; e.g. ["firefox", "vlc"]
+       denylist: ["playerctld", "kdeconnect"]
+   ```
+   Active recordings are never disrupted while the followed player is still playing; when it pauses, stops, or exits, auto-follow hands off automatically to the next playing allowed player. Manual recordings take full priority and pause auto-follow switching until stopped or cancelled.
 
 ### Output Directory & Path Template
 
@@ -259,6 +268,7 @@ pipewire-recorder verify-index         # Prune entries whose FLAC files no longe
 | `--output-dir <DIR>` | Override `output_dir` |
 | `--player <NAME>` | Override `stream.mpris_player` |
 | `--pipewire-target <TARGET>` | Override `stream.pipewire_target` |
+| `--auto-follow[=true\|false]` | Override `stream.auto_follow.enabled` |
 | `--virtual-sink[=true\|false]` | Override `stream.virtual_sink.enabled` |
 | `--enforce-unity-volume[=true\|false]` | Override `stream.enforce_unity_volume` |
 | `--track-end-grace-ms <MS>` | Override `completeness.track_end_grace_ms` (0 = off) |
@@ -281,7 +291,7 @@ When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to
 
 ### Events (`stdout`, daemon → client)
 
-- `{"type":"snapshot", ...}` — Full state snapshot emitted on startup, state changes, and once per second while recording (`capabilities`, `recording_enabled`, `capturing`, `output_dir`, `output_format`, `bitrate_kbps`, `mpris_player`, `pipewire_target`, `enforce_unity_volume`, `track_end_grace_ms`, `pre_roll_ms`, `spool_dir` (`null` = default dir), `spool_threshold_mib`, `language`, `enrichment_enabled`, `musicbrainz`, `lrclib`, `deezer_itunes`, `player`, `pw_node`, `virtual_sink`, `track`, `index_count`). `track.spool_bytes` is the raw PCM size captured so far for the active recording (disk spool for manual takes; RAM for auto takes until they pass `audio.spool_threshold_mib`, then disk). It is set whenever `track` is present; when idle, `track` itself is `null`.
+- `{"type":"snapshot", ...}` — Full state snapshot emitted on startup, state changes, and once per second while recording (`capabilities`, `recording_enabled`, `capturing`, `output_dir`, `output_format`, `bitrate_kbps`, `mpris_player`, `pipewire_target`, `auto_follow_enabled`, `auto_follow_allowlist`, `active_mpris_player`, `enforce_unity_volume`, `track_end_grace_ms`, `pre_roll_ms`, `spool_dir` (`null` = default dir), `spool_threshold_mib`, `language`, `enrichment_enabled`, `musicbrainz`, `lrclib`, `deezer_itunes`, `player`, `pw_node`, `virtual_sink`, `track`, `index_count`). `active_mpris_player` is the short bus name of the player currently followed when `auto_follow_enabled` is `true` (or `null`). `track.spool_bytes` is the raw PCM size captured so far for the active recording (disk spool for manual takes; RAM for auto takes until they pass `audio.spool_threshold_mib`, then disk). It is set whenever `track` is present; when idle, `track` itself is `null`.
 - `{"type":"track_saved","entry":{...},"index_count":42}` — Emitted after a complete track is encoded, tagged, and indexed.
 - `{"type":"recent_tracks","entries":[...],"total":42}` — Most recently recorded tracks (newest first).
 
@@ -292,7 +302,7 @@ Entries in `track_saved` and `recent_tracks` look like `{"track_id":"...","title
 - `{"type":"error","message":"..."}` — Runtime error notification.
 - `{"type":"audio_levels","peak_dbfs":-12.4,"peak_hold_dbfs":-3.2,"rms_dbfs":-18.7,"clipping":false,"channels":[{"index":0,"peak_dbfs":-12.4,"peak_hold_dbfs":-3.2,"rms_dbfs":-18.7,"clipping":false}],"sources":[{"name":"USB Microphone","peak_dbfs":-9.1,"peak_hold_dbfs":-3.2,"rms_dbfs":-15.2,"clipping":false,"silent":false}]}` — Live level meter, only after `set_level_meter` opted in and only while capturing. Levels are dBFS over the last interval, clamped to `-120..0`; `peak_hold_dbfs` is the highest peak of the last 1.5 s, then drops to the current peak; `clipping` is set at `>= -0.1 dBFS` and held for 1.5 s; `sources` is filled for multi-stream captures only (`silent` uses `completeness.silence_detection.threshold_db`). One frame with all levels at `-120` is sent when capture stops, is replaced by another capture, or delivers no audio for at least two intervals (minimum 500 ms, checked once per second); it keeps the capture's `sources` names with `silent: true`. Advertised as `"level_meter"` in `snapshot.capabilities`.
 
-`snapshot.capabilities` lists optional features this daemon supports: `"bit_exact"`, `"silence_detection"`, `"multi_stream"`, `"split_recording"`, `"level_meter"`, `"disk_spool"`. Clients should only offer `split_recording` when `"split_recording"` is present; `"disk_spool"` means manual takes spool PCM to disk, falling back to RAM if the spool file cannot be created.
+`snapshot.capabilities` lists optional features this daemon supports: `"bit_exact"`, `"silence_detection"`, `"multi_stream"`, `"split_recording"`, `"level_meter"`, `"disk_spool"`, `"auto_follow"`. Clients should only offer `split_recording` when `"split_recording"` is present; `"disk_spool"` means manual takes spool PCM to disk, falling back to RAM if the spool file cannot be created; `"auto_follow"` means `set_auto_follow` and the `auto_follow_*` / `active_mpris_player` snapshot fields are supported.
 
 ### Commands (`stdin`, client → daemon)
 
@@ -303,6 +313,7 @@ Entries in `track_saved` and `recent_tracks` look like `{"track_id":"...","title
 - `{"cmd":"set_enrichment","enabled":true|false}` — Toggle and persist external metadata enrichment (`enrichment.enabled`).
 - `{"cmd":"set_enrichment_providers","musicbrainz":true,"lrclib":true,"deezer_itunes":false}` — Toggle and persist individual enrichment providers; left-out fields stay unchanged.
 - `{"cmd":"set_target","mpris_player":"vlc","pipewire_target":"vlc"}` — Switch and persist target player and PipeWire stream live.
+- `{"cmd":"set_auto_follow","enabled":true,"allowlist":["firefox","vlc"]}` — Toggle and persist MPRIS2 auto-follow mode live; omitting `allowlist` keeps the currently configured allowlist unchanged, and `allowlist: []` allows any non-denylisted player.
 - `{"cmd":"set_track_end_grace","track_end_grace_ms":3000}` — Update and persist `completeness.track_end_grace_ms` live (0 disables it).
 - `{"cmd":"set_pre_roll","pre_roll_ms":1500}` — Update and persist `audio.pre_roll_ms` live (clamped to 0..=5000; 0 disables pre-roll and frees its buffer).
 - `{"cmd":"set_output_dir","output_dir":"~/Music/Recordings"}` — Update and persist `output_dir` live.

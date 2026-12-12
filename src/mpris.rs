@@ -212,8 +212,42 @@ impl PlayerSnapshot {
     }
 }
 
+pub fn is_mpris_bus_name(bus_name: &str) -> bool {
+    bus_name.starts_with(MPRIS_PREFIX) && bus_name.len() > MPRIS_PREFIX.len()
+}
+
+/// Extract the short player name from a full MPRIS2 bus name
+/// (e.g. `org.mpris.MediaPlayer2.firefox.instance_1_23` -> `Some("firefox.instance_1_23")`).
+pub fn mpris_short_name(bus_name: &str) -> Option<&str> {
+    bus_name
+        .strip_prefix(MPRIS_PREFIX)
+        .filter(|s| !s.is_empty())
+}
+
+/// Extract the base player name from an MPRIS2 bus name or short name, stripping any
+/// `org.mpris.MediaPlayer2.` prefix and `.instance...` suffix
+/// (e.g. `org.mpris.MediaPlayer2.firefox.instance_1_23` -> `"firefox"`).
+pub fn mpris_base_name(name_or_bus: &str) -> &str {
+    let trimmed = name_or_bus.trim();
+    let short = if trimmed
+        .get(..MPRIS_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(MPRIS_PREFIX))
+    {
+        &trimmed[MPRIS_PREFIX.len()..]
+    } else {
+        trimmed
+    };
+    let lower = short.to_ascii_lowercase();
+    if let Some(idx) = lower.find(".instance")
+        && idx > 0
+    {
+        return &short[..idx];
+    }
+    short
+}
+
 pub fn matches_mpris_bus_name(bus_name: &str, target_player: &str) -> bool {
-    if !bus_name.starts_with(MPRIS_PREFIX) {
+    if !is_mpris_bus_name(bus_name) {
         return false;
     }
     let target = target_player.trim().to_ascii_lowercase();
@@ -228,6 +262,29 @@ pub fn matches_mpris_bus_name(bus_name: &str, target_player: &str) -> bool {
 
     let suffix = &bus_lc[MPRIS_PREFIX.len()..];
     suffix == target || suffix.starts_with(&format!("{target}."))
+}
+
+/// Match an MPRIS2 bus name against an allowlist/denylist entry.
+/// Matches full bus names, bus prefixes (`org.mpris.MediaPlayer2.firefox`), full short names
+/// (`firefox.instance_1_23`), base names (`firefox`), and the trailing reverse-DNS segment
+/// (e.g. `amberol` matches `org.mpris.MediaPlayer2.io.bassi.Amberol`), all case-insensitively.
+pub fn matches_mpris_filter(bus_name: &str, filter: &str) -> bool {
+    if matches_mpris_bus_name(bus_name, filter) {
+        return true;
+    }
+    if !is_mpris_bus_name(bus_name) {
+        return false;
+    }
+    let needle = filter.trim().to_ascii_lowercase();
+    if needle.is_empty() || needle.contains('.') {
+        return false;
+    }
+    let base = mpris_base_name(bus_name);
+    if base.eq_ignore_ascii_case(&needle) {
+        return true;
+    }
+    base.rsplit_once('.')
+        .is_some_and(|(_, tail)| !tail.is_empty() && tail.eq_ignore_ascii_case(&needle))
 }
 
 fn unwrap_value<'a>(mut val: &'a Value<'a>) -> &'a Value<'a> {
@@ -463,6 +520,78 @@ pub async fn resolve_name_owner(conn: &Connection, bus_name: &str) -> Result<Str
     Ok(owner.to_string())
 }
 
+/// Resolve the Unix PID owning a D-Bus name via `org.freedesktop.DBus.GetConnectionUnixProcessID`.
+pub async fn resolve_bus_pid(conn: &Connection, bus_name: &str) -> Result<u32> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
+    let name = BusName::try_from(bus_name.to_string())
+        .with_context(|| format!("invalid D-Bus name: {bus_name}"))?;
+    let pid = dbus
+        .get_connection_unix_process_id(name)
+        .await
+        .with_context(|| format!("failed resolving PID for D-Bus name {bus_name}"))?;
+    Ok(pid)
+}
+
+fn is_playback_started_change(
+    iface: &str,
+    changed: &HashMap<String, OwnedValue>,
+    invalidated: &[String],
+) -> bool {
+    if iface != MPRIS_PLAYER_IFACE {
+        return false;
+    }
+    if invalidated.iter().any(|k| k == "PlaybackStatus") {
+        return true;
+    }
+    changed
+        .get("PlaybackStatus")
+        .and_then(|v| value_as_string(v))
+        .is_some_and(|s| PlaybackStatus::from_mpris_str(&s) == PlaybackStatus::Playing)
+}
+
+/// Returns `true` when a `PropertiesChanged` signal on `/org/mpris/MediaPlayer2`
+/// reports `PlaybackStatus = "Playing"` (or invalidates `PlaybackStatus`) on
+/// `org.mpris.MediaPlayer2.Player`.
+pub fn is_player_playback_started_signal(msg: &zbus::Message) -> bool {
+    msg.body()
+        .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+        .is_ok_and(|(iface, changed, invalidated)| {
+            is_playback_started_change(&iface, &changed, &invalidated)
+        })
+}
+
+/// Query snapshots for the given MPRIS bus names concurrently (each bounded by a short timeout so
+/// a hung player never stalls multi-player discovery), preserving input order.
+pub async fn query_players_snapshots(
+    conn: &Connection,
+    bus_names: &[String],
+) -> Vec<PlayerSnapshot> {
+    if bus_names.is_empty() {
+        return Vec::new();
+    }
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, bus) in bus_names.iter().cloned().enumerate() {
+        let conn = conn.clone();
+        join_set.spawn(async move {
+            let snap = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                query_player_snapshot(&conn, &bus),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok);
+            (idx, snap)
+        });
+    }
+    let mut results: Vec<Option<PlayerSnapshot>> = vec![None; bus_names.len()];
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((idx, snap)) = joined {
+            results[idx] = snap;
+        }
+    }
+    results.into_iter().flatten().collect()
+}
+
 pub async fn query_player_snapshot(conn: &Connection, bus_name: &str) -> Result<PlayerSnapshot> {
     let dest = BusName::try_from(bus_name.to_string())
         .with_context(|| format!("invalid bus name {bus_name}"))?;
@@ -591,6 +720,115 @@ mod tests {
             "firefox"
         ));
         assert!(!matches_mpris_bus_name("org.freedesktop.DBus", "amberol"));
+    }
+
+    #[test]
+    fn extracts_short_and_base_mpris_names_and_matches_filters() {
+        assert!(is_mpris_bus_name("org.mpris.MediaPlayer2.vlc"));
+        assert!(!is_mpris_bus_name("org.mpris.MediaPlayer2."));
+        assert!(!is_mpris_bus_name("org.freedesktop.DBus"));
+
+        assert_eq!(
+            mpris_short_name("org.mpris.MediaPlayer2.firefox.instance_1_23"),
+            Some("firefox.instance_1_23")
+        );
+        assert_eq!(mpris_short_name("org.mpris.MediaPlayer2.vlc"), Some("vlc"));
+        assert_eq!(mpris_short_name("org.freedesktop.DBus"), None);
+
+        assert_eq!(
+            mpris_base_name("org.mpris.MediaPlayer2.firefox.instance_1_23"),
+            "firefox"
+        );
+        assert_eq!(mpris_base_name("firefox.instance_1_23"), "firefox");
+        assert_eq!(mpris_base_name("chromium.instance12345"), "chromium");
+        assert_eq!(
+            mpris_base_name("org.mpris.MediaPlayer2.io.bassi.Amberol.instance_1"),
+            "io.bassi.Amberol"
+        );
+        assert_eq!(mpris_base_name("vlc"), "vlc");
+
+        assert!(matches_mpris_filter(
+            "org.mpris.MediaPlayer2.firefox.instance_1_23",
+            "firefox"
+        ));
+        assert!(matches_mpris_filter(
+            "org.mpris.MediaPlayer2.firefox.instance_1_23",
+            "Firefox.instance_1_23"
+        ));
+        assert!(matches_mpris_filter(
+            "org.mpris.MediaPlayer2.firefox.instance_1_23",
+            "org.mpris.MediaPlayer2.firefox"
+        ));
+        assert!(matches_mpris_filter(
+            "org.mpris.MediaPlayer2.io.bassi.Amberol",
+            "amberol"
+        ));
+        assert!(matches_mpris_filter(
+            "org.mpris.MediaPlayer2.kdeconnect.mpris_abc",
+            "kdeconnect"
+        ));
+        assert!(!matches_mpris_filter(
+            "org.mpris.MediaPlayer2.firefox.instance_1_23",
+            "firefox.instance_1_99"
+        ));
+        assert!(!matches_mpris_filter(
+            "org.mpris.MediaPlayer2.firefox-esr",
+            "firefox"
+        ));
+
+        // Multi-byte UTF-8 straddling byte index MPRIS_PREFIX.len() (23) must not panic
+        let utf8_name = "aaaaaaaaaaaaaaaaaaaaaaä_player";
+        assert_eq!(mpris_base_name(utf8_name), utf8_name);
+        let utf8_with_instance = "aaaaaaaaaaaaaaaaaaaaaaä.instance_1";
+        assert_eq!(
+            mpris_base_name(utf8_with_instance),
+            "aaaaaaaaaaaaaaaaaaaaaaä"
+        );
+    }
+
+    #[test]
+    fn playback_started_signal_filter_checks_iface_status_and_invalidation() {
+        let mut playing = HashMap::new();
+        playing.insert(
+            "PlaybackStatus".to_string(),
+            Value::from("Playing").try_to_owned().unwrap(),
+        );
+        let mut paused = HashMap::new();
+        paused.insert(
+            "PlaybackStatus".to_string(),
+            Value::from("Paused").try_to_owned().unwrap(),
+        );
+        let mut metadata_only = HashMap::new();
+        metadata_only.insert(
+            "Metadata".to_string(),
+            Value::from("anything").try_to_owned().unwrap(),
+        );
+
+        assert!(is_playback_started_change(
+            MPRIS_PLAYER_IFACE,
+            &playing,
+            &[]
+        ));
+        assert!(!is_playback_started_change(
+            "org.mpris.MediaPlayer2",
+            &playing,
+            &[]
+        ));
+        assert!(!is_playback_started_change(
+            MPRIS_PLAYER_IFACE,
+            &paused,
+            &[]
+        ));
+        assert!(!is_playback_started_change(
+            MPRIS_PLAYER_IFACE,
+            &metadata_only,
+            &[]
+        ));
+        assert!(is_playback_started_change(
+            MPRIS_PLAYER_IFACE,
+            &HashMap::new(),
+            &["PlaybackStatus".to_string()]
+        ));
     }
 
     #[test]

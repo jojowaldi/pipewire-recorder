@@ -65,13 +65,35 @@ in
           stream = {
             mpris_player = lib.mkOption {
               type = lib.types.str;
+              default = "";
               example = "vlc";
-              description = "Target MPRIS2 player name or bus name prefix (e.g. firefox, vlc, amberol). Required.";
+              description = "Target MPRIS2 player name or bus name prefix (e.g. firefox, vlc, amberol). Required unless stream.auto_follow.enabled is true.";
             };
             pipewire_target = lib.mkOption {
               type = lib.types.str;
+              default = "";
               example = "vlc";
-              description = "Required. PipeWire Stream/Output/Audio matcher (application.name, binary, node.name, media.name, or serial/id).";
+              description = "PipeWire Stream/Output/Audio matcher (application.name, binary, node.name, media.name, or serial/id). Required unless stream.auto_follow.enabled is true.";
+            };
+            auto_follow = {
+              enabled = lib.mkOption {
+                type = lib.types.bool;
+                default = false;
+                description = "Automatically follow whichever allowed MPRIS2 player starts playing and resolve its PipeWire stream via D-Bus PID / name matching.";
+              };
+              allowlist = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [ ];
+                description = "Allowed MPRIS2 players (short name, base name, or bus prefix). Empty allows any non-denylisted player.";
+              };
+              denylist = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [
+                  "playerctld"
+                  "kdeconnect"
+                ];
+                description = "MPRIS2 players to never auto-follow (always excluded even when allowlist is empty).";
+              };
             };
             sample_rate = lib.mkOption {
               type = lib.types.either (lib.types.enum [ "auto" ]) lib.types.ints.positive;
