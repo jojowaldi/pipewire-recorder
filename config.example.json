@@ -6,6 +6,14 @@
   "stream": {
     "mpris_player": "",
     "pipewire_target": "",
+    "auto_follow": {
+      "enabled": false,
+      "allowlist": [],
+      "denylist": [
+        "playerctld",
+        "kdeconnect"
+      ]
+    },
     "sample_rate": "auto",
     "channels": "auto",
     "bit_depth": "auto",
