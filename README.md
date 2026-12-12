@@ -13,7 +13,7 @@ Automatic background daemon for Linux / PipeWire that captures isolated audio st
 - **Optional external metadata enrichment (disabled by default)**: Toggleable via CLI (`pipewire-recorder enrichment on|off|toggle`) and persisted in `config.yaml`/`config.json`. Fetches missing release dates, genres, track/disc totals, ISRCs, labels, MusicBrainz IDs, synced/plain lyrics (`.lrc` sidecar optional), and high-resolution cover art asynchronously via MusicBrainz + Cover Art Archive, LRCLIB, and optional public Deezer/iTunes search APIs.
 - **YAML or JSON configuration**: Auto-generates defaults at `~/.config/pipewire-recorder/config.yaml` (also supports `config.json`).
 - **Multi-player support**: Works with any MPRIS2 player (Firefox, Chromium, VLC, Amberol, MPD, etc.); set the target via config, CLI or IPC.
-- **NDJSON IPC mode (`run --ipc`)**: Structured JSON event stream on `stdout` and live command input on `stdin` for desktop shell integrations (such as the Corona Shell plugin).
+- **NDJSON IPC & Unix socket control (`run --ipc`, `ctl`)**: Structured JSON event stream over stdio (`run --ipc`) and an optional multi-client Unix domain socket (`$XDG_RUNTIME_DIR/pipewire-recorder.sock`, enabled by default), with a `pipewire-recorder ctl` CLI for keybindings, status-bar scripts, and desktop shell plugins (such as Corona).
 
 ---
 
@@ -218,14 +218,38 @@ audio:
 
 Manual takes always buffer raw PCM in an unlinked temp file in `spool_dir`, so they have no length limit and a crash leaves no file behind. Encoders read the buffer in 64 KiB chunks (format conversion and mixdown included), so RAM stays flat while saving long takes.
 
+### Unix Domain Socket IPC
+
+```yaml
+ipc:
+  enable_socket: true  # listen on a Unix domain socket in both `run` and `run --ipc`
+  socket_path: null    # null = $XDG_RUNTIME_DIR/pipewire-recorder.sock (fallback /tmp/pipewire-recorder-<uid>/pipewire-recorder.sock)
+```
+
+The socket is created with mode `0600`, detects stale vs. active daemons on startup, and is unlinked cleanly on shutdown. Multiple clients (`ctl`, status bars, desktop shell plugins) can connect concurrently; disconnecting a socket client never stops the daemon.
+
 ---
 
 ## CLI Reference
 
 ```bash
-pipewire-recorder run                  # Run the background recorder daemon (default)
+pipewire-recorder run                  # Run the background recorder daemon (default, with Unix socket IPC)
+pipewire-recorder run --paused         # Start with automatic recording paused (resume via `ctl resume`)
+pipewire-recorder run --no-socket      # Disable the Unix domain socket IPC server for this run
+pipewire-recorder run --socket /path   # Listen on a custom Unix domain socket path
 pipewire-recorder run --ipc            # Run with NDJSON IPC on stdout/stdin (logs go to stderr)
 pipewire-recorder run --ipc --paused   # Start in IPC mode with recording initially paused
+pipewire-recorder ctl status           # Query live state from the running daemon (`--json` for raw Snapshot JSON)
+pipewire-recorder ctl pause            # Pause automatic recording
+pipewire-recorder ctl resume           # Resume automatic recording
+pipewire-recorder ctl toggle           # Toggle automatic recording enabled/paused
+pipewire-recorder ctl toggle-manual    # Start or stop/save manual recording (--target, --layout, --title)
+pipewire-recorder ctl start-manual     # Start manual recording (--target, --layout, --title)
+pipewire-recorder ctl stop-manual      # Stop and save active manual recording
+pipewire-recorder ctl cancel-manual    # Cancel and discard active manual recording
+pipewire-recorder ctl set-target --player firefox --pipewire-target firefox  # Switch target live
+pipewire-recorder ctl subscribe        # Stream live NDJSON events from the daemon to stdout
+pipewire-recorder ctl attach           # Bidirectional NDJSON bridge (socket <-> stdio; exits cleanly on EOF)
 pipewire-recorder format               # Show active audio output format & bitrate/compression
 pipewire-recorder format mp3 --bitrate 320  # Persist audio output format (flac|mp3|opus|ogg|m4a|wav) in config
 pipewire-recorder enrichment status    # Show external metadata enrichment state (disabled by default)
@@ -275,9 +299,11 @@ pipewire-recorder verify-index         # Prune entries whose FLAC files no longe
 
 ---
 
-## NDJSON IPC Protocol (`run --ipc`)
+## NDJSON IPC Protocol (`run --ipc` & Unix Socket)
 
 When started with `pipewire-recorder run --ipc`, diagnostic logs are directed to `stderr` and `stdout`/`stdin` speak newline-delimited JSON (one JSON object per line). Closing `stdin` triggers a clean shutdown automatically.
+
+When `ipc.enable_socket` is `true` (the default, for both `run` and `run --ipc`), the exact same NDJSON protocol is also served over `$XDG_RUNTIME_DIR/pipewire-recorder.sock` (override with `ipc.socket_path` or `--socket <PATH>`). Newly connected socket clients immediately receive the latest cached `snapshot` event, and disconnecting a socket client leaves the daemon running. Use `pipewire-recorder ctl attach` to attach an external stdio-speaking frontend (such as `corona-plugins`) to an already-running `systemd --user` daemon.
 
 ### Events (`stdout`, daemon → client)
 
@@ -292,7 +318,7 @@ Entries in `track_saved` and `recent_tracks` look like `{"track_id":"...","title
 - `{"type":"error","message":"..."}` — Runtime error notification.
 - `{"type":"audio_levels","peak_dbfs":-12.4,"peak_hold_dbfs":-3.2,"rms_dbfs":-18.7,"clipping":false,"channels":[{"index":0,"peak_dbfs":-12.4,"peak_hold_dbfs":-3.2,"rms_dbfs":-18.7,"clipping":false}],"sources":[{"name":"USB Microphone","peak_dbfs":-9.1,"peak_hold_dbfs":-3.2,"rms_dbfs":-15.2,"clipping":false,"silent":false}]}` — Live level meter, only after `set_level_meter` opted in and only while capturing. Levels are dBFS over the last interval, clamped to `-120..0`; `peak_hold_dbfs` is the highest peak of the last 1.5 s, then drops to the current peak; `clipping` is set at `>= -0.1 dBFS` and held for 1.5 s; `sources` is filled for multi-stream captures only (`silent` uses `completeness.silence_detection.threshold_db`). One frame with all levels at `-120` is sent when capture stops, is replaced by another capture, or delivers no audio for at least two intervals (minimum 500 ms, checked once per second); it keeps the capture's `sources` names with `silent: true`. Advertised as `"level_meter"` in `snapshot.capabilities`.
 
-`snapshot.capabilities` lists optional features this daemon supports: `"bit_exact"`, `"silence_detection"`, `"multi_stream"`, `"split_recording"`, `"level_meter"`, `"disk_spool"`. Clients should only offer `split_recording` when `"split_recording"` is present; `"disk_spool"` means manual takes spool PCM to disk, falling back to RAM if the spool file cannot be created.
+`snapshot.capabilities` lists optional features this daemon supports: `"bit_exact"`, `"silence_detection"`, `"multi_stream"`, `"split_recording"`, `"level_meter"`, `"disk_spool"`, `"unix_socket"`. Clients should only offer `split_recording` when `"split_recording"` is present; `"disk_spool"` means manual takes spool PCM to disk, falling back to RAM if the spool file cannot be created; `"unix_socket"` advertises multi-client Unix domain socket IPC support.
 
 ### Commands (`stdin`, client → daemon)
 
@@ -313,6 +339,7 @@ Entries in `track_saved` and `recent_tracks` look like `{"track_id":"...","title
 - `{"cmd":"verify_index"}` — Prune missing files from `recorded_index.json`.
 - `{"cmd":"split_recording","file_path":"/home/me/Music/Recordings/Manual Recordings/session.flac","mixdown":false}` — Same as `pipewire-recorder split <file_path>` (or `split --mixdown` with `"mixdown":true`; `mixdown` is optional, default `false`): writes next to the input in the default format (FLAC; WAV for WAV input or sources over 8 channels), never overwrites (existing names get a ` (n)` suffix), never modifies the input. `file_path` must be an absolute path to an existing regular file inside the configured `output_dir` (checked after canonicalization, so `..` or symlinks leading outside are rejected). Runs in the background, one split at a time (further requests queue); answered with one `recording_split` event, or on any failure (invalid path, no `ffmpeg`/`ffprobe`, encoder error) with one `{"type":"error","message":"could not split \"<file_path>\": <reason>"}` (localized per `language`; `<file_path>` is the string that was sent).
 - `{"cmd":"set_level_meter","enabled":true,"interval_ms":80}` — Start/stop `audio_levels` events for this session (not persisted; off by default). `interval_ms` is optional (default `80`, clamped to `50..=1000`).
+- `{"cmd":"get_snapshot"}` — Request an immediate fresh `snapshot` event on demand.
 - `{"cmd":"shutdown"}` — Gracefully stop capture, restore stream routing, stop loopback, and exit.
 
 ---

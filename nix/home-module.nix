@@ -340,6 +340,19 @@ in
               description = "Multi-stream manual recording layout (separate_channels, multi_track, or mix_down).";
             };
           };
+
+          ipc = {
+            enable_socket = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Listen on a Unix domain socket for NDJSON IPC (`pipewire-recorder ctl` and desktop shell plugins).";
+            };
+            socket_path = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Custom Unix domain socket path (null defaults to $XDG_RUNTIME_DIR/pipewire-recorder.sock, fallback /tmp/pipewire-recorder-<uid>/pipewire-recorder.sock).";
+            };
+          };
         };
       };
     };
