@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
@@ -29,9 +29,9 @@ use crate::index::{
 use rust_i18n::t;
 
 use crate::ipc::{
-    IPC_CAPABILITIES, IpcCommand, IpcEmitter, IpcEvent, IpcMprisPlayerInfo, IpcNodeState,
-    IpcPlaybackStatus, IpcPlayerState, IpcRecordedEntry, IpcTrackState, IpcVirtualSinkState,
-    spawn_ipc_io,
+    ClientId, IPC_CAPABILITIES, IncomingIpc, IpcCommand, IpcEmitter, IpcEvent, IpcMprisPlayerInfo,
+    IpcNodeState, IpcPlaybackStatus, IpcPlayerState, IpcRecordedEntry, IpcTrackState,
+    IpcVirtualSinkState, spawn_ipc_server,
 };
 use crate::mpris::{
     PlaybackStatus, PlayerSnapshot, TrackMetadata, find_active_player_bus, list_mpris_players,
@@ -1266,8 +1266,9 @@ impl ActivePwCapture {
     }
 }
 
-/// Tracks IPC `audio_levels` state across capture switches and stalled streams.
+/// Tracks per-client IPC `audio_levels` opt-in state across capture switches and stalled streams.
 struct LiveLevelMeter {
+    clients: HashMap<ClientId, Duration>,
     interval: Option<Duration>,
     meter: LevelMeter,
     window_start: Instant,
@@ -1281,6 +1282,7 @@ impl LiveLevelMeter {
 
     fn new(now: Instant) -> Self {
         Self {
+            clients: HashMap::new(),
             interval: None,
             meter: LevelMeter::default(),
             window_start: now,
@@ -1289,10 +1291,43 @@ impl LiveLevelMeter {
         }
     }
 
-    fn configure(&mut self, enabled: bool, interval_ms: Option<u64>, now: Instant) {
-        self.interval =
-            enabled.then(|| Duration::from_millis(interval_ms.unwrap_or(80).clamp(50, 1000)));
-        self.reset(now);
+    fn clamp_interval(interval_ms: Option<u64>) -> Duration {
+        Duration::from_millis(interval_ms.unwrap_or(80).clamp(50, 1000))
+    }
+
+    fn recompute_interval(&mut self, now: Instant) {
+        let next = self.clients.values().copied().min();
+        if next != self.interval {
+            let was_enabled = self.interval.is_some();
+            self.interval = next;
+            if next.is_none() || !was_enabled {
+                self.reset(now);
+            } else {
+                self.window_start = now;
+            }
+        }
+    }
+
+    fn configure(
+        &mut self,
+        client_id: ClientId,
+        enabled: bool,
+        interval_ms: Option<u64>,
+        now: Instant,
+    ) {
+        if enabled {
+            self.clients
+                .insert(client_id, Self::clamp_interval(interval_ms));
+        } else {
+            self.clients.remove(&client_id);
+        }
+        self.recompute_interval(now);
+    }
+
+    fn remove_client(&mut self, client_id: ClientId, now: Instant) {
+        if self.clients.remove(&client_id).is_some() {
+            self.recompute_interval(now);
+        }
     }
 
     fn reset(&mut self, now: Instant) {
@@ -1622,8 +1657,8 @@ fn check_session_playback_rate(session: &mut RecordingSession, snap: &PlayerSnap
     false
 }
 
-pub async fn run_daemon(config: Config, config_path: PathBuf) -> Result<()> {
-    run_daemon_inner(config, config_path, None, None, true).await
+pub async fn run_daemon(config: Config, config_path: PathBuf, start_enabled: bool) -> Result<()> {
+    run_daemon_with_transport(config, config_path, start_enabled, false).await
 }
 
 pub async fn run_daemon_ipc(
@@ -1631,15 +1666,28 @@ pub async fn run_daemon_ipc(
     config_path: PathBuf,
     start_enabled: bool,
 ) -> Result<()> {
-    let (emitter, cmd_rx) = spawn_ipc_io();
-    run_daemon_inner(
-        config,
-        config_path,
-        Some(emitter),
-        Some(cmd_rx),
-        start_enabled,
-    )
-    .await
+    run_daemon_with_transport(config, config_path, start_enabled, true).await
+}
+
+async fn run_daemon_with_transport(
+    config: Config,
+    config_path: PathBuf,
+    start_enabled: bool,
+    enable_stdio_ipc: bool,
+) -> Result<()> {
+    let socket_path = config
+        .ipc
+        .enable_socket
+        .then(|| config.ipc.effective_socket_path());
+
+    let (emitter, cmd_rx, _ipc_handle) = if enable_stdio_ipc || socket_path.is_some() {
+        let (em, rx, handle) = spawn_ipc_server(enable_stdio_ipc, socket_path).await?;
+        (Some(em), Some(rx), Some(handle))
+    } else {
+        (None, None, None)
+    };
+
+    run_daemon_inner(config, config_path, emitter, cmd_rx, start_enabled).await
 }
 
 fn report_persist_result<T>(res: Result<T>, setting: &str, emitter: Option<&IpcEmitter>) {
@@ -1796,7 +1844,7 @@ async fn run_daemon_inner(
     mut config: Config,
     config_path: PathBuf,
     emitter: Option<IpcEmitter>,
-    mut cmd_rx: Option<tokio::sync::mpsc::UnboundedReceiver<IpcCommand>>,
+    mut cmd_rx: Option<tokio::sync::mpsc::UnboundedReceiver<IncomingIpc>>,
     mut recording_enabled: bool,
 ) -> Result<()> {
     config.audio.pre_roll_ms = config.audio.pre_roll_ms.min(MAX_PRE_ROLL_MS);
@@ -1977,12 +2025,26 @@ async fn run_daemon_inner(
                 break;
             }
 
-            Some(ipc_cmd) = async {
+            Some(incoming_ipc) = async {
                 match cmd_rx.as_mut() {
                     Some(rx) => rx.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
+                let (client_id, ipc_cmd, reply_tx) = match incoming_ipc {
+                    IncomingIpc::ClientDisconnected { client_id } => {
+                        level_meter.remove_client(client_id, Instant::now());
+                        continue;
+                    }
+                    IncomingIpc::Command {
+                        client_id,
+                        cmd,
+                        reply_tx,
+                    } => (client_id, cmd, reply_tx),
+                };
+                let cmd_emitter = emitter
+                    .as_ref()
+                    .map(|em| em.scoped_for_client(reply_tx));
                 match ipc_cmd {
                     IpcCommand::Shutdown => {
                         info!("Received IPC shutdown command; stopping recorder");
@@ -2038,7 +2100,7 @@ async fn run_daemon_inner(
                     }
                     IpcCommand::SetVirtualSink { enabled } => {
                         config.stream.virtual_sink.enabled = enabled;
-                        persist_setting(&config_path, "virtual_sink", emitter.as_ref(), |c| {
+                        persist_setting(&config_path, "virtual_sink", cmd_emitter.as_ref(), |c| {
                             c.stream.virtual_sink.enabled = enabled;
                         });
                         info!(enabled, "Updated virtual sink setting via IPC");
@@ -2098,7 +2160,7 @@ async fn run_daemon_inner(
                         persist_setting(
                             &config_path,
                             "enforce_unity_volume",
-                            emitter.as_ref(),
+                            cmd_emitter.as_ref(),
                             |c| c.stream.enforce_unity_volume = enabled,
                         );
                         info!(enabled, "Updated enforce_unity_volume setting via IPC");
@@ -2107,7 +2169,7 @@ async fn run_daemon_inner(
                         persist_setting(
                             &config_path,
                             "bit_exact.strict",
-                            emitter.as_ref(),
+                            cmd_emitter.as_ref(),
                             |c| c.stream.bit_exact.strict = enabled,
                         );
                         info!(enabled, "Updated stream.bit_exact.strict setting via IPC");
@@ -2130,7 +2192,7 @@ async fn run_daemon_inner(
                         persist_setting(
                             &config_path,
                             "silence_detection.enabled",
-                            emitter.as_ref(),
+                            cmd_emitter.as_ref(),
                             |c| c.completeness.silence_detection.enabled = enabled,
                         );
                         info!(
@@ -2165,7 +2227,7 @@ async fn run_daemon_inner(
                         report_persist_result(
                             Config::persist_enrichment_enabled(&config_path, Some(enabled)),
                             "enrichment",
-                            emitter.as_ref(),
+                            cmd_emitter.as_ref(),
                         );
                         info!(enabled, "Updated enrichment setting via IPC");
                     }
@@ -2185,7 +2247,7 @@ async fn run_daemon_inner(
                                 deezer_itunes,
                             ),
                             "enrichment_providers",
-                            emitter.as_ref(),
+                            cmd_emitter.as_ref(),
                         );
                         info!(
                             musicbrainz = config.enrichment.musicbrainz,
@@ -2200,7 +2262,7 @@ async fn run_daemon_inner(
                     } => {
                         if let Err(err) = crate::tagger::check_format_requirements(format) {
                             warn!(error = %err, "Missing encoder dependency for selected format");
-                            if let Some(ref em) = emitter {
+                            if let Some(ref em) = cmd_emitter {
                                 em.emit_error(t!(
                                     "error.format_unavailable",
                                     format = format.extension(),
@@ -2218,7 +2280,7 @@ async fn run_daemon_inner(
                                     bitrate_kbps,
                                 ),
                                 "output_format",
-                                emitter.as_ref(),
+                                cmd_emitter.as_ref(),
                             );
                             info!(
                                 format = %config.audio.format,
@@ -2266,7 +2328,7 @@ async fn run_daemon_inner(
                             maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
                             config.stream.mpris_player = mpris_player;
                             config.stream.pipewire_target = pipewire_target;
-                            persist_setting(&config_path, "target", emitter.as_ref(), |c| {
+                            persist_setting(&config_path, "target", cmd_emitter.as_ref(), |c| {
                                 c.stream.mpris_player = config.stream.mpris_player.clone();
                                 c.stream.pipewire_target = config.stream.pipewire_target.clone();
                             });
@@ -2349,7 +2411,7 @@ async fn run_daemon_inner(
                         persist_setting(
                             &config_path,
                             "track_end_grace_ms",
-                            emitter.as_ref(),
+                            cmd_emitter.as_ref(),
                             |c| c.completeness.track_end_grace_ms = track_end_grace_ms,
                         );
                         info!(track_end_grace_ms, "Updated track_end_grace_ms via IPC");
@@ -2359,7 +2421,7 @@ async fn run_daemon_inner(
                         config.audio.pre_roll_ms = pre_roll_ms;
                         // freed now; the next capture chunk reallocates it at the new size (unless 0)
                         pre_roll = None;
-                        persist_setting(&config_path, "pre_roll_ms", emitter.as_ref(), |c| {
+                        persist_setting(&config_path, "pre_roll_ms", cmd_emitter.as_ref(), |c| {
                             c.audio.pre_roll_ms = pre_roll_ms
                         });
                         info!(pre_roll_ms, "Updated pre_roll_ms via IPC");
@@ -2368,12 +2430,12 @@ async fn run_daemon_inner(
                         let trimmed = output_dir.trim();
                         if trimmed.is_empty() {
                             warn!("Rejected empty output_dir via IPC");
-                            if let Some(ref em) = emitter {
+                            if let Some(ref em) = cmd_emitter {
                                 em.emit_error(t!("error.invalid_output_dir"));
                             }
                         } else {
                             config.output_dir = trimmed.to_string();
-                            persist_setting(&config_path, "output_dir", emitter.as_ref(), |c| {
+                            persist_setting(&config_path, "output_dir", cmd_emitter.as_ref(), |c| {
                                 c.output_dir = config.output_dir.clone();
                             });
                             info!(
@@ -2389,7 +2451,7 @@ async fn run_daemon_inner(
                         if apply_set_spool(
                             &mut config,
                             &config_path,
-                            emitter.as_ref(),
+                            cmd_emitter.as_ref(),
                             spool_dir,
                             threshold_mib,
                         ) {
@@ -2401,7 +2463,7 @@ async fn run_daemon_inner(
                             .map(str::to_owned);
                         let resolved = crate::config::pick_language(config.language.as_deref());
                         rust_i18n::set_locale(&resolved);
-                        persist_setting(&config_path, "language", emitter.as_ref(), |c| {
+                        persist_setting(&config_path, "language", cmd_emitter.as_ref(), |c| {
                             c.language = config.language.clone();
                         });
                         info!(
@@ -2459,7 +2521,7 @@ async fn run_daemon_inner(
                             reload_index_if_present(&mut guard, &index_path);
                             let removed = guard.prune_missing();
                             if let Err(err) = guard.save(&index_path)
-                                && let Some(ref em) = emitter
+                                && let Some(ref em) = cmd_emitter
                             {
                                 em.emit_error(t!("error.save_index", err = format!("{err:#}")));
                             }
@@ -2474,7 +2536,7 @@ async fn run_daemon_inner(
                         // ffprobe/ffmpeg are blocking and can run for minutes: keep them off the
                         // event loop, tracked in save_tasks so shutdown waits for the temp-file cleanup.
                         let root = config.resolved_output_dir();
-                        let em = emitter.clone();
+                        let em = cmd_emitter.clone();
                         reap_finished_save_tasks(&mut save_tasks);
                         save_tasks.spawn(async move {
                             // One split at a time: concurrent runs on the same file would pick the same
@@ -2523,7 +2585,7 @@ async fn run_daemon_inner(
                             &art_cache,
                             &enrichment_client,
                             &mut save_tasks,
-                            emitter.as_ref(),
+                            cmd_emitter.as_ref(),
                             active_bus.as_deref(),
                             &mut last_player,
                             &mut active_session,
@@ -2548,7 +2610,7 @@ async fn run_daemon_inner(
                             &art_cache,
                             &enrichment_client,
                             &mut save_tasks,
-                            emitter.as_ref(),
+                            cmd_emitter.as_ref(),
                             &mut active_session,
                             &mut active_pw,
                             &mut current_pw_node,
@@ -2587,7 +2649,7 @@ async fn run_daemon_inner(
                                 &art_cache,
                                 &enrichment_client,
                                 &mut save_tasks,
-                                emitter.as_ref(),
+                                cmd_emitter.as_ref(),
                                 &mut active_session,
                                 &mut active_pw,
                                 &mut current_pw_node,
@@ -2607,7 +2669,7 @@ async fn run_daemon_inner(
                                 &art_cache,
                                 &enrichment_client,
                                 &mut save_tasks,
-                                emitter.as_ref(),
+                                cmd_emitter.as_ref(),
                                 active_bus.as_deref(),
                                 &mut last_player,
                                 &mut active_session,
@@ -2638,7 +2700,7 @@ async fn run_daemon_inner(
                                 layout,
                             ),
                             "manual_targets",
-                            emitter.as_ref(),
+                            cmd_emitter.as_ref(),
                         );
                         info!(
                             targets = ?config.manual.default_targets,
@@ -2650,7 +2712,10 @@ async fn run_daemon_inner(
                         enabled,
                         interval_ms,
                     } => {
-                        level_meter.configure(enabled, interval_ms, Instant::now());
+                        level_meter.configure(client_id, enabled, interval_ms, Instant::now());
+                    }
+                    IpcCommand::GetSnapshot => {
+                        last_emitted = None;
                     }
                 }
 
@@ -3167,7 +3232,7 @@ async fn run_daemon_inner(
                 }
                 let should_poll_node = should_capture
                     || (config.stream.virtual_sink.enabled && config.stream.virtual_sink.auto_route)
-                    || (emitter.is_some()
+                    || (emitter.as_ref().is_some_and(IpcEmitter::has_subscribers)
                         && (active_bus.is_some()
                             || !config.stream.pipewire_target.trim().is_empty()));
 
@@ -8986,7 +9051,7 @@ mod tests {
         );
 
         // interval_ms below 50 clamps to 50 ms; stale tick ignores < 500 ms and non-empty rx.
-        live.configure(true, Some(10), t0);
+        live.configure(1, true, Some(10), t0);
         assert!(
             live.on_chunk(1, clip_pcm.as_bytes(), &spec, &sources, -80.0, t0 + ms(40))
                 .is_none()
@@ -9042,5 +9107,44 @@ mod tests {
             Some(IpcEvent::idle_audio_levels(2, &[]))
         );
         assert!(live.on_capture(None, t1 + ms(200)).is_none());
+    }
+
+    #[test]
+    fn live_level_meter_tracks_multiple_clients_min_interval_and_disconnect_cleanup() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+        let pcm = PcmBuffer::from_i16_samples(48_000, 2, &[16_384, 16_384]);
+
+        let mut live = LiveLevelMeter::new(t0);
+        // Client 1 opts in at 200 ms; Client 2 opts in at 60 ms -> effective cadence is 60 ms.
+        live.configure(1, true, Some(200), t0);
+        assert_eq!(live.interval, Some(ms(200)));
+        live.configure(2, true, Some(60), t0);
+        assert_eq!(live.interval, Some(ms(60)));
+        assert!(
+            live.on_chunk(1, pcm.as_bytes(), &spec, &[], -80.0, t0 + ms(60))
+                .is_some()
+        );
+
+        // Client 2 disconnects -> falls back to Client 1's 200 ms cadence.
+        live.remove_client(2, t0 + ms(60));
+        assert_eq!(live.interval, Some(ms(200)));
+        assert!(
+            live.on_chunk(1, pcm.as_bytes(), &spec, &[], -80.0, t0 + ms(150))
+                .is_none()
+        );
+        assert!(
+            live.on_chunk(1, pcm.as_bytes(), &spec, &[], -80.0, t0 + ms(260))
+                .is_some()
+        );
+
+        // Client 1 disconnects -> level meter disables automatically.
+        live.remove_client(1, t0 + ms(260));
+        assert_eq!(live.interval, None);
+        assert!(
+            live.on_chunk(1, pcm.as_bytes(), &spec, &[], -80.0, t0 + ms(1_000))
+                .is_none()
+        );
     }
 }

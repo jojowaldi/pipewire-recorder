@@ -135,6 +135,13 @@ manual:
   default_targets: []
   # separate_channels (default), multi_track (.mka), or mix_down
   layout: "separate_channels"
+
+# Unix domain socket IPC server (used by `pipewire-recorder ctl` and desktop shell plugins)
+ipc:
+  # Listen on a Unix domain socket in addition to stdio (for both `run` and `run --ipc`)
+  enable_socket: true
+  # Custom socket path (null = $XDG_RUNTIME_DIR/pipewire-recorder.sock, fallback /tmp/pipewire-recorder-<uid>/pipewire-recorder.sock)
+  socket_path: null
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +246,59 @@ pub struct ManualConfig {
     pub layout: MultiStreamLayout,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IpcConfig {
+    pub enable_socket: bool,
+    pub socket_path: Option<String>,
+}
+
+impl Default for IpcConfig {
+    fn default() -> Self {
+        Self {
+            enable_socket: true,
+            socket_path: None,
+        }
+    }
+}
+
+impl IpcConfig {
+    pub fn effective_socket_path(&self) -> PathBuf {
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        self.effective_socket_path_with(runtime_dir.as_deref(), current_uid())
+    }
+
+    pub fn effective_socket_path_with(&self, xdg_runtime_dir: Option<&Path>, uid: u32) -> PathBuf {
+        if let Some(raw) = self.socket_path.as_deref().map(str::trim)
+            && !raw.is_empty()
+        {
+            return expand_path(raw);
+        }
+        if let Some(dir) = xdg_runtime_dir {
+            return dir.join("pipewire-recorder.sock");
+        }
+        PathBuf::from(format!(
+            "/tmp/pipewire-recorder-{uid}/pipewire-recorder.sock"
+        ))
+    }
+}
+
+pub fn current_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata("/proc/self") {
+            return meta.uid();
+        }
+    }
+    std::env::var("UID")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -251,6 +311,7 @@ pub struct Config {
     pub audio: AudioConfig,
     pub enrichment: EnrichmentConfig,
     pub manual: ManualConfig,
+    pub ipc: IpcConfig,
 }
 
 /// Either `"auto"` (follow the source stream's native value) or an explicit positive integer.
@@ -589,6 +650,7 @@ impl Default for Config {
             audio: AudioConfig::default(),
             enrichment: EnrichmentConfig::default(),
             manual: ManualConfig::default(),
+            ipc: IpcConfig::default(),
         }
     }
 }
@@ -662,6 +724,38 @@ impl Config {
     pub fn load_or_init(custom_path: Option<&Path>) -> Result<(Self, PathBuf)> {
         let dir = Self::default_config_dir();
         Self::load_or_init_in_dir(&dir, custom_path)
+    }
+
+    /// Loads an explicit config path or an existing default config without creating one on disk.
+    pub fn load_existing_if_present(custom_path: Option<&Path>) -> Result<Option<(Self, PathBuf)>> {
+        let dir = Self::default_config_dir();
+        Self::load_existing_if_present_in_dir(&dir, custom_path)
+    }
+
+    pub fn load_existing_if_present_in_dir(
+        config_dir: &Path,
+        custom_path: Option<&Path>,
+    ) -> Result<Option<(Self, PathBuf)>> {
+        if let Some(path) = custom_path {
+            let expanded = expand_path(path.to_string_lossy().as_ref());
+            let cfg = Self::load_from_path(&expanded)?;
+            return Ok(Some((cfg, expanded)));
+        }
+
+        let candidates = [
+            config_dir.join("config.yaml"),
+            config_dir.join("config.yml"),
+            config_dir.join("config.json"),
+        ];
+
+        for candidate in &candidates {
+            if candidate.exists() {
+                let cfg = Self::load_from_path(candidate)?;
+                return Ok(Some((cfg, candidate.clone())));
+            }
+        }
+
+        Ok(None)
     }
 
     pub fn load_or_init_in_dir(
@@ -1497,5 +1591,67 @@ mod tests {
         .unwrap();
         assert_eq!(saved2.default_targets, vec!["mic"]);
         assert_eq!(saved2.layout, MultiStreamLayout::MixDown);
+    }
+
+    #[test]
+    fn ipc_config_defaults_serialization_and_effective_socket_path() {
+        let cfg = Config::default();
+        assert!(cfg.ipc.enable_socket);
+        assert!(cfg.ipc.socket_path.is_none());
+
+        // Default path uses XDG_RUNTIME_DIR when set, falling back to /tmp/pipewire-recorder-<uid>/pipewire-recorder.sock
+        assert_eq!(
+            cfg.ipc
+                .effective_socket_path_with(Some(Path::new("/run/user/1000")), 1000),
+            PathBuf::from("/run/user/1000/pipewire-recorder.sock")
+        );
+        assert_eq!(
+            cfg.ipc.effective_socket_path_with(None, 1234),
+            PathBuf::from("/tmp/pipewire-recorder-1234/pipewire-recorder.sock")
+        );
+
+        // Blank custom path falls back to runtime dir
+        let blank = IpcConfig {
+            enable_socket: true,
+            socket_path: Some("   ".to_string()),
+        };
+        assert_eq!(
+            blank.effective_socket_path_with(Some(Path::new("/run/user/1000")), 1000),
+            PathBuf::from("/run/user/1000/pipewire-recorder.sock")
+        );
+
+        // Explicit custom path is trimmed and tilde-expanded
+        let custom = IpcConfig {
+            enable_socket: false,
+            socket_path: Some(" /var/run/custom.sock ".to_string()),
+        };
+        assert_eq!(
+            custom.effective_socket_path_with(Some(Path::new("/run/user/1000")), 1000),
+            PathBuf::from("/var/run/custom.sock")
+        );
+
+        // Partial YAML and JSON roundtrips
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("config.yaml");
+        std::fs::write(&yaml_path, "ipc:\n  enable_socket: false\n").unwrap();
+        let loaded_yaml = Config::load_from_path(&yaml_path).unwrap();
+        assert!(!loaded_yaml.ipc.enable_socket);
+        assert!(loaded_yaml.ipc.socket_path.is_none());
+
+        let json_path = dir.path().join("config.json");
+        let mut custom_cfg = Config::default();
+        custom_cfg.ipc.enable_socket = false;
+        custom_cfg.ipc.socket_path = Some("/tmp/my.sock".to_string());
+        custom_cfg.save(&json_path).unwrap();
+        assert_eq!(Config::load_from_path(&json_path).unwrap(), custom_cfg);
+
+        // load_existing_if_present_in_dir does not create a config file when absent
+        let empty_dir = tempfile::tempdir().unwrap();
+        assert!(
+            Config::load_existing_if_present_in_dir(empty_dir.path(), None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!empty_dir.path().join("config.yaml").exists());
     }
 }
