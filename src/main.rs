@@ -24,9 +24,7 @@ use crate::config::{
 use crate::index::RecordedIndex;
 use crate::mpris::{find_active_player_bus, list_mpris_players, query_player_snapshot};
 use crate::pipewire::{
-    CAPTURE_SINK_ROLE, evaluate_bit_exact_status, find_matching_node, find_sink_by_name,
-    list_audio_output_streams, list_audio_sinks, list_loopback_playback_nodes,
-    query_pipewire_snapshot,
+    CAPTURE_SINK_ROLE, PwGraphSnapshot, evaluate_bit_exact_status, find_matching_node,
 };
 use crate::tagger::check_format_requirements;
 
@@ -594,12 +592,12 @@ async fn cmd_list_streams() -> Result<()> {
     }
 
     println!("\n=== Active PipeWire Audio Targets (pw-dump) ===");
-    match list_audio_output_streams().await {
-        Ok(nodes) => {
-            if nodes.is_empty() {
+    match PwGraphSnapshot::fetch_once().await {
+        Ok(pw_snap) => {
+            if pw_snap.nodes.is_empty() {
                 println!("  (none active)");
             } else {
-                for node in nodes {
+                for node in &pw_snap.nodes {
                     println!(
                         "  - serial: {:<5} id: {:<4} state: {:<9} fmt: {:<22} class: {:<20} app: {:<18} binary: {:<14} node: {:<18} media: {:<16} vol: {}",
                         node.serial,
@@ -615,40 +613,38 @@ async fn cmd_list_streams() -> Result<()> {
                     );
                 }
             }
+
+            let virtual_sinks: Vec<_> = pw_snap
+                .sinks
+                .iter()
+                .filter(|s| s.recorder_role.as_deref() == Some(CAPTURE_SINK_ROLE))
+                .collect();
+            if !virtual_sinks.is_empty() || !pw_snap.loopbacks.is_empty() {
+                println!("\n=== Active PipeWire Recorder Virtual Sink / Loopback ===");
+                for sink in virtual_sinks {
+                    println!(
+                        "  - capture sink  : serial: {:<5} id: {:<4} node: {:<28} desc: \"{}\" vol: {}",
+                        sink.serial,
+                        sink.id,
+                        sink.node_name,
+                        sink.description,
+                        sink.display_volume()
+                    );
+                }
+                for lb in &pw_snap.loopbacks {
+                    println!(
+                        "  - playback mixer: serial: {:<5} id: {:<4} node: {:<28} app: \"{}\" vol: {}",
+                        lb.serial,
+                        lb.id,
+                        lb.node_name,
+                        lb.app_name,
+                        lb.display_volume()
+                    );
+                }
+            }
         }
         Err(err) => {
             println!("  (unable to query pw-dump: {err})");
-        }
-    }
-
-    let virtual_sinks: Vec<_> = list_audio_sinks()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| s.recorder_role.as_deref() == Some(CAPTURE_SINK_ROLE))
-        .collect();
-    let loopbacks = list_loopback_playback_nodes().await.unwrap_or_default();
-    if !virtual_sinks.is_empty() || !loopbacks.is_empty() {
-        println!("\n=== Active PipeWire Recorder Virtual Sink / Loopback ===");
-        for sink in virtual_sinks {
-            println!(
-                "  - capture sink  : serial: {:<5} id: {:<4} node: {:<28} desc: \"{}\" vol: {}",
-                sink.serial,
-                sink.id,
-                sink.node_name,
-                sink.description,
-                sink.display_volume()
-            );
-        }
-        for lb in loopbacks {
-            println!(
-                "  - playback mixer: serial: {:<5} id: {:<4} node: {:<28} app: \"{}\" vol: {}",
-                lb.serial,
-                lb.id,
-                lb.node_name,
-                lb.app_name,
-                lb.display_volume()
-            );
         }
     }
 
@@ -774,7 +770,8 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
         println!("Matched MPRIS bus   : (no D-Bus session available)");
     }
 
-    if let Ok(pw_snap) = query_pipewire_snapshot().await {
+    let pw_snap = PwGraphSnapshot::fetch_once().await;
+    if let Ok(ref pw_snap) = pw_snap {
         println!("PipeWire clock      : {}", pw_snap.clock.display_summary());
         match find_matching_node(&pw_snap.nodes, &cfg.stream.pipewire_target) {
             Some(node) => {
@@ -813,30 +810,32 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
     }
 
     if cfg.stream.virtual_sink.enabled {
-        match find_sink_by_name(&cfg.stream.virtual_sink.sink_name).await {
-            Ok(Some(sink)) => println!(
-                "Active virtual sink : id={} serial={} node=\"{}\" vol={}",
-                sink.id,
-                sink.serial,
-                sink.node_name,
-                sink.display_volume()
-            ),
-            Ok(None) => println!("Active virtual sink : (not currently active)"),
-            Err(_) => println!("Active virtual sink : (pw-dump unavailable)"),
-        }
-        if let Ok(playbacks) = list_loopback_playback_nodes().await {
-            let expected_node = cfg.stream.virtual_sink.playback_node_name();
-            if let Some(lb) = playbacks.into_iter().find(|n| n.node_name == expected_node) {
-                println!(
-                    "Loopback playback   : id={} serial={} mixer=\"{}\" vol={}",
-                    lb.id,
-                    lb.serial,
-                    lb.app_name,
-                    lb.display_volume()
-                );
-            } else {
-                println!("Loopback playback   : (not currently active)");
+        match pw_snap {
+            Ok(ref pw_snap) => {
+                match pw_snap.find_sink_by_name(&cfg.stream.virtual_sink.sink_name) {
+                    Some(sink) => println!(
+                        "Active virtual sink : id={} serial={} node=\"{}\" vol={}",
+                        sink.id,
+                        sink.serial,
+                        sink.node_name,
+                        sink.display_volume()
+                    ),
+                    None => println!("Active virtual sink : (not currently active)"),
+                }
+                let expected_node = cfg.stream.virtual_sink.playback_node_name();
+                if let Some(lb) = pw_snap.find_loopback_by_name(&expected_node) {
+                    println!(
+                        "Loopback playback   : id={} serial={} mixer=\"{}\" vol={}",
+                        lb.id,
+                        lb.serial,
+                        lb.app_name,
+                        lb.display_volume()
+                    );
+                } else {
+                    println!("Loopback playback   : (not currently active)");
+                }
             }
+            Err(_) => println!("Active virtual sink : (pw-dump unavailable)"),
         }
     }
 
