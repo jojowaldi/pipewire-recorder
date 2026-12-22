@@ -2359,6 +2359,32 @@ async fn reconcile_active_player_after_mode_or_manual(
         {
             *active_bus_pid = resolve_bus_pid(conn, bus).await.ok();
         }
+        if current_pw_node.is_none()
+            && active_bus.is_some()
+            && let Some(pw_snap) = resolve_cached_or_fetch_pw_graph(cached_pw_graph).await
+        {
+            *current_clock =
+                resolve_effective_clock(&pw_snap.clock, false, forced_clock_rate, Instant::now());
+            if let Some(node) = resolve_auto_pw_node(
+                config,
+                &pw_snap.nodes,
+                active_bus.as_deref(),
+                *active_bus_pid,
+            ) {
+                if config.stream.virtual_sink.enabled
+                    && config.stream.virtual_sink.auto_route
+                    && node.is_app_stream()
+                {
+                    maybe_route_target_stream(config, &node, active_virtual_sink, routed_stream)
+                        .await;
+                }
+                let spec = negotiate_pcm_spec(config, Some(&node), Some(current_clock));
+                let (st, detail) = audit_bit_exact(config, Some(&node), &spec, current_clock);
+                *bit_exact_status = st;
+                *bit_exact_detail = detail;
+                *current_pw_node = Some(node);
+            }
+        }
         return;
     }
 
@@ -2449,6 +2475,60 @@ async fn reconcile_active_player_after_mode_or_manual(
             *bit_exact_detail = None;
         }
         *current_pw_node = new_node;
+    }
+}
+
+fn check_polled_snapshot_health(
+    config: &Config,
+    recording_enabled: bool,
+    is_manual: bool,
+    paused_since: Option<Instant>,
+    snap: &PlayerSnapshot,
+    active_session: Option<&mut RecordingSession>,
+) {
+    if is_manual || !recording_enabled {
+        return;
+    }
+    let Some(session) = active_session else {
+        return;
+    };
+
+    if config.stream.enforce_unity_volume
+        && let Some(vol) = snap.volume
+        && (vol - 1.0).abs() > 0.015
+        && !session.skip_buffering
+    {
+        warn!(
+            title = %session.meta.title,
+            volume = vol,
+            "Invalidating take: MPRIS player volume attenuated below 100%"
+        );
+        session.invalidate(InvalidationReason::VolumeAttenuated);
+    }
+
+    check_session_playback_rate(session, snap);
+
+    if snap.status == PlaybackStatus::Playing {
+        let elapsed_us = session.last_position_at.elapsed().as_micros() as i64;
+        let expected_us = session.last_known_position_us + elapsed_us;
+        if is_seek(
+            snap.position_us - expected_us,
+            2_500_000,
+            snap.position_us,
+            session.just_started() || session.is_track_end(config.completeness.track_end_grace_ms),
+            paused_since.is_some(),
+        ) {
+            warn!(
+                title = %session.meta.title,
+                "Invalidating take: playback position discontinuity detected"
+            );
+            session.invalidate(InvalidationReason::SeekDetected {
+                jump_ms: (snap.position_us - expected_us) / 1000,
+            });
+        } else if paused_since.is_none() {
+            session.last_known_position_us = snap.position_us;
+            session.last_position_at = Instant::now();
+        }
     }
 }
 
@@ -2635,6 +2715,7 @@ async fn run_daemon_inner(
     let mut active_virtual_sink: Option<PipeWireSink> = None;
     let mut routed_stream: Option<(u32, u32)> = None;
     let mut paused_since: Option<Instant> = None;
+    let mut last_auto_follow_poll: Option<Instant> = None;
     let mut last_emitted: Option<IpcEvent> = None;
     let mut save_tasks: JoinSet<()> = JoinSet::new();
 
@@ -3203,7 +3284,7 @@ async fn run_daemon_inner(
                             );
                             config.stream.mpris_player = mpris_player;
                             config.stream.pipewire_target = pipewire_target;
-                            persist_setting(&config_path, "target", emitter.as_ref(), |c| {
+                            persist_setting(&config_path, "target", cmd_emitter.as_ref(), |c| {
                                 c.stream.mpris_player = config.stream.mpris_player.clone();
                                 c.stream.pipewire_target = config.stream.pipewire_target.clone();
                             });
@@ -3369,7 +3450,7 @@ async fn run_daemon_inner(
                                 allowlist.as_deref(),
                             ),
                             "auto_follow",
-                            emitter.as_ref(),
+                            cmd_emitter.as_ref(),
                         );
                         info!(
                             enabled = config.stream.auto_follow.enabled,
@@ -4391,6 +4472,32 @@ async fn run_daemon_inner(
                                     info!(bus_name = %name, new_owner = %new_owner, "Auto-followed MPRIS player changed owner");
                                     active_owner = Some(new_owner);
                                     active_bus_pid = resolve_bus_pid(&conn, &name).await.ok();
+                                    drain_pw_monitor_and_reconcile(
+                                        &mut pw_monitor,
+                                        &conn,
+                                        active_bus.as_deref(),
+                                        active_bus_pid,
+                                        &config,
+                                        recording_enabled,
+                                        &index,
+                                        emitter.as_ref(),
+                                        &mut last_emitted,
+                                        last_player.as_ref(),
+                                        paused_since,
+                                        &mut cached_pw_graph,
+                                        &mut active_session,
+                                        &mut active_pw,
+                                        &mut current_pw_node,
+                                        &mut multi_any_source_running,
+                                        &mut current_clock,
+                                        &mut bit_exact_status,
+                                        &mut bit_exact_detail,
+                                        &mut forced_clock_rate,
+                                        &mut active_loopback,
+                                        &mut active_virtual_sink,
+                                        &mut routed_stream,
+                                    )
+                                    .await;
                                     if let Ok(snap) = query_player_snapshot(&conn, &name).await {
                                         last_player = Some(snap.clone());
                                         handle_snapshot(
@@ -4846,60 +4953,14 @@ async fn run_daemon_inner(
                                     )
                                     .await;
                                 } else {
-                                    if !is_manual
-                                        && recording_enabled
-                                        && config.stream.enforce_unity_volume
-                                        && let Some(vol) = snap.volume
-                                        && (vol - 1.0).abs() > 0.015
-                                        && let Some(ref mut session) = active_session
-                                        && !session.skip_buffering
-                                    {
-                                        warn!(
-                                            title = %session.meta.title,
-                                            volume = vol,
-                                            "Invalidating take: MPRIS player volume attenuated below 100%"
-                                        );
-                                        session.invalidate(InvalidationReason::VolumeAttenuated);
-                                    }
-
-                                    if !is_manual
-                                        && recording_enabled
-                                        && let Some(ref mut session) = active_session
-                                    {
-                                        check_session_playback_rate(session, &snap);
-                                    }
-
-                                    if !is_manual
-                                        && recording_enabled
-                                        && let Some(ref mut session) = active_session
-                                        && snap.status == PlaybackStatus::Playing
-                                    {
-                                        let elapsed_us =
-                                            session.last_position_at.elapsed().as_micros() as i64;
-                                        let expected_us =
-                                            session.last_known_position_us + elapsed_us;
-                                        if is_seek(
-                                            snap.position_us - expected_us,
-                                            2_500_000,
-                                            snap.position_us,
-                                            session.just_started()
-                                                || session.is_track_end(
-                                                    config.completeness.track_end_grace_ms,
-                                                ),
-                                            paused_since.is_some(),
-                                        ) {
-                                            warn!(
-                                                title = %session.meta.title,
-                                                "Invalidating take: playback position discontinuity detected"
-                                            );
-                                            session.invalidate(InvalidationReason::SeekDetected {
-                                                jump_ms: (snap.position_us - expected_us) / 1000,
-                                            });
-                                        } else if paused_since.is_none() {
-                                            session.last_known_position_us = snap.position_us;
-                                            session.last_position_at = Instant::now();
-                                        }
-                                    }
+                                    check_polled_snapshot_health(
+                                        &config,
+                                        recording_enabled,
+                                        is_manual,
+                                        paused_since,
+                                        &snap,
+                                        active_session.as_mut(),
+                                    );
                                 }
                             }
                             Ok(Err(_)) | Err(_) if !is_manual => {
@@ -4948,7 +5009,10 @@ async fn run_daemon_inner(
                             || last_player
                                 .as_ref()
                                 .is_none_or(|p| p.status != PlaybackStatus::Playing))
+                        && last_auto_follow_poll
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
                     {
+                        last_auto_follow_poll = Some(Instant::now());
                         evaluate_auto_follow(
                             &conn,
                             &config,
@@ -5049,57 +5113,14 @@ async fn run_daemon_inner(
                     if let Ok(snap) = query_player_snapshot(&conn, bus).await {
                         last_player = Some(snap.clone());
                         let is_manual = active_session.as_ref().is_some_and(|s| s.manual);
-                        if !is_manual
-                            && recording_enabled
-                            && config.stream.enforce_unity_volume
-                            && let Some(vol) = snap.volume
-                            && (vol - 1.0).abs() > 0.015
-                            && let Some(ref mut session) = active_session
-                            && !session.skip_buffering
-                        {
-                            warn!(
-                                title = %session.meta.title,
-                                volume = vol,
-                                "Invalidating take: MPRIS player volume attenuated below 100%"
-                            );
-                            session.invalidate(InvalidationReason::VolumeAttenuated);
-                        }
-
-                        if !is_manual
-                            && recording_enabled
-                            && let Some(ref mut session) = active_session
-                        {
-                            check_session_playback_rate(session, &snap);
-                        }
-
-                        if !is_manual
-                            && recording_enabled
-                            && let Some(ref mut session) = active_session
-                            && snap.status == PlaybackStatus::Playing
-                        {
-                            let elapsed_us = session.last_position_at.elapsed().as_micros() as i64;
-                            let expected_us = session.last_known_position_us + elapsed_us;
-                            if is_seek(
-                                snap.position_us - expected_us,
-                                2_500_000,
-                                snap.position_us,
-                                session.just_started()
-                                    || session.is_track_end(config.completeness.track_end_grace_ms),
-                                paused_since.is_some(),
-                            )
-                            {
-                                warn!(
-                                    title = %session.meta.title,
-                                    "Invalidating take: playback position discontinuity detected"
-                                );
-                                session.invalidate(InvalidationReason::SeekDetected {
-                                    jump_ms: (snap.position_us - expected_us) / 1000,
-                                });
-                            } else if paused_since.is_none() {
-                                session.last_known_position_us = snap.position_us;
-                                session.last_position_at = Instant::now();
-                            }
-                        }
+                        check_polled_snapshot_health(
+                            &config,
+                            recording_enabled,
+                            is_manual,
+                            paused_since,
+                            &snap,
+                            active_session.as_mut(),
+                        );
                     }
                 }
 
