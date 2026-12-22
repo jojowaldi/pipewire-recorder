@@ -1,5 +1,6 @@
 mod audio;
 mod config;
+mod ctl_cmd;
 mod enrich_cmd;
 mod enrichment;
 mod index;
@@ -19,7 +20,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::audio::negotiate_pcm_spec;
 use crate::config::{
-    Config, ConfigFormat, MultiStreamLayout, OutputFormat, normalize_language, pick_language,
+    Config, ConfigFormat, IpcConfig, MultiStreamLayout, OutputFormat, expand_path,
+    normalize_language, pick_language,
 };
 use crate::index::RecordedIndex;
 use crate::mpris::{find_active_player_bus, list_mpris_players, query_player_snapshot};
@@ -177,6 +179,20 @@ enum Commands {
         /// Start with recording paused (can be enabled later via IPC)
         #[arg(long)]
         paused: bool,
+        /// Disable the Unix domain socket IPC server for this run
+        #[arg(long, conflicts_with = "socket")]
+        no_socket: bool,
+        /// Override the Unix domain socket path for this run
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Control a running pipewire-recorder daemon via its Unix domain socket
+    Ctl {
+        /// Explicit Unix domain socket path (defaults to config ipc.socket_path or $XDG_RUNTIME_DIR/pipewire-recorder.sock)
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+        #[command(subcommand)]
+        action: ctl_cmd::CtlAction,
     },
     /// Record one or more PipeWire targets directly into a single file (Ctrl+C or --duration to stop)
     Record {
@@ -299,11 +315,14 @@ async fn main() -> Result<()> {
     };
     let cli = Cli::parse();
 
-    let is_ipc = matches!(cli.command, Some(Commands::Run { ipc: true, .. }));
+    let logs_to_stderr = matches!(
+        cli.command,
+        Some(Commands::Run { ipc: true, .. }) | Some(Commands::Ctl { .. })
+    );
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(max_level)
         .with_target(false);
-    if is_ipc {
+    if logs_to_stderr {
         subscriber.with_writer(std::io::stderr).init();
     } else {
         subscriber.init();
@@ -334,6 +353,22 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Some(Commands::ListStreams) => return cmd_list_streams().await,
+        Some(Commands::Ctl { socket, action }) => {
+            let socket_path = match socket {
+                Some(path) => expand_path(path.to_string_lossy().as_ref()),
+                None => match Config::load_existing_if_present(cli.config.as_deref())? {
+                    Some((cfg, _)) => cfg.ipc.effective_socket_path(),
+                    None => IpcConfig::default().effective_socket_path(),
+                },
+            };
+            return ctl_cmd::run_ctl_command(
+                &socket_path,
+                action.clone(),
+                cli.player.as_deref(),
+                cli.pipewire_target.as_deref(),
+            )
+            .await;
+        }
         _ => {}
     }
 
@@ -394,23 +429,37 @@ async fn main() -> Result<()> {
     match cli.command.unwrap_or(Commands::Run {
         ipc: false,
         paused: false,
+        no_socket: false,
+        socket: None,
     }) {
-        Commands::Run { ipc: true, paused } => {
-            check_format_requirements(cfg.audio.format)?;
-            recorder::run_daemon_ipc(cfg, cfg_path, !paused).await
-        }
-        Commands::Run { ipc: false, .. } => {
-            check_format_requirements(cfg.audio.format)?;
-            // IPC mode may start without a target and receive one via `set_target`.
-            if cfg.stream.mpris_player.trim().is_empty()
-                || cfg.stream.pipewire_target.trim().is_empty()
-            {
-                anyhow::bail!(
-                    "no target player configured: set stream.mpris_player and stream.pipewire_target in {} (or pass --player / --pipewire-target); run `pipewire-recorder list-streams` to see available players",
-                    cfg_path.display()
-                );
+        Commands::Run {
+            ipc,
+            paused,
+            no_socket,
+            socket,
+        } => {
+            if no_socket {
+                cfg.ipc.enable_socket = false;
             }
-            recorder::run_daemon(cfg, cfg_path).await
+            if let Some(path) = socket {
+                cfg.ipc.enable_socket = true;
+                cfg.ipc.socket_path = Some(path.to_string_lossy().into_owned());
+            }
+            check_format_requirements(cfg.audio.format)?;
+            if ipc {
+                recorder::run_daemon_ipc(cfg, cfg_path, !paused).await
+            } else {
+                // IPC mode may start without a target and receive one via `set_target`.
+                if cfg.stream.mpris_player.trim().is_empty()
+                    || cfg.stream.pipewire_target.trim().is_empty()
+                {
+                    anyhow::bail!(
+                        "no target player configured: set stream.mpris_player and stream.pipewire_target in {} (or pass --player / --pipewire-target); run `pipewire-recorder list-streams` to see available players",
+                        cfg_path.display()
+                    );
+                }
+                recorder::run_daemon(cfg, cfg_path, !paused).await
+            }
         }
         Commands::Record {
             targets,
@@ -469,7 +518,9 @@ async fn main() -> Result<()> {
             split_cmd::run_split_command(&opts).map(|_| ())
         }
         Commands::Format { format, bitrate } => cmd_format(&cfg, &cfg_path, format, bitrate),
-        Commands::ListStreams | Commands::InitConfig { .. } => unreachable!(),
+        Commands::ListStreams | Commands::InitConfig { .. } | Commands::Ctl { .. } => {
+            unreachable!()
+        }
         Commands::Status => cmd_status(&cfg, &cfg_path).await,
         Commands::List => cmd_list(&cfg),
         Commands::VerifyIndex => cmd_verify_index(&cfg),
@@ -759,6 +810,14 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
         );
     } else {
         println!("Virtual sink        : disabled");
+    }
+    if cfg.ipc.enable_socket {
+        println!(
+            "IPC Unix socket     : enabled ({})",
+            cfg.ipc.effective_socket_path().display()
+        );
+    } else {
+        println!("IPC Unix socket     : disabled");
     }
 
     if let Ok(conn) = zbus::Connection::session().await {
@@ -1081,6 +1140,187 @@ mod tests {
             record_mix.command,
             Some(Commands::Record {
                 layout: Some(MultiStreamLayout::MixDown),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn cli_run_socket_and_ctl_subcommands_parse_cleanly() {
+        Cli::command().debug_assert();
+
+        let run_no_sock = Cli::try_parse_from(["pipewire-recorder", "run", "--no-socket"])
+            .expect("run --no-socket");
+        assert!(matches!(
+            run_no_sock.command,
+            Some(Commands::Run {
+                no_socket: true,
+                socket: None,
+                ..
+            })
+        ));
+
+        let run_sock = Cli::try_parse_from([
+            "pipewire-recorder",
+            "run",
+            "--ipc",
+            "--paused",
+            "--socket",
+            "/tmp/custom.sock",
+        ])
+        .expect("run --socket");
+        assert!(matches!(
+            run_sock.command,
+            Some(Commands::Run {
+                ipc: true,
+                paused: true,
+                no_socket: false,
+                socket: Some(ref p),
+            }) if p == Path::new("/tmp/custom.sock")
+        ));
+
+        // --no-socket and --socket conflict
+        assert!(
+            Cli::try_parse_from([
+                "pipewire-recorder",
+                "run",
+                "--no-socket",
+                "--socket",
+                "/tmp/a.sock"
+            ])
+            .is_err()
+        );
+
+        let ctl_status =
+            Cli::try_parse_from(["pipewire-recorder", "ctl", "status"]).expect("ctl status");
+        assert!(matches!(
+            ctl_status.command,
+            Some(Commands::Ctl {
+                socket: None,
+                action: ctl_cmd::CtlAction::Status { json: false },
+            })
+        ));
+
+        let ctl_status_json = Cli::try_parse_from([
+            "pipewire-recorder",
+            "ctl",
+            "--socket",
+            "/tmp/test.sock",
+            "status",
+            "--json",
+        ])
+        .expect("ctl --socket status --json");
+        assert!(matches!(
+            ctl_status_json.command,
+            Some(Commands::Ctl {
+                socket: Some(ref p),
+                action: ctl_cmd::CtlAction::Status { json: true },
+            }) if p == Path::new("/tmp/test.sock")
+        ));
+
+        // --socket also works after the ctl action
+        let ctl_pause = Cli::try_parse_from([
+            "pipewire-recorder",
+            "ctl",
+            "pause",
+            "--socket",
+            "/tmp/after.sock",
+        ])
+        .expect("ctl pause --socket");
+        assert!(matches!(
+            ctl_pause.command,
+            Some(Commands::Ctl {
+                socket: Some(ref p),
+                action: ctl_cmd::CtlAction::Pause,
+            }) if p == Path::new("/tmp/after.sock")
+        ));
+
+        for (subcmd, expected) in [
+            ("resume", ctl_cmd::CtlAction::Resume),
+            ("toggle", ctl_cmd::CtlAction::Toggle),
+            ("stop-manual", ctl_cmd::CtlAction::StopManual),
+            ("cancel-manual", ctl_cmd::CtlAction::CancelManual),
+            ("subscribe", ctl_cmd::CtlAction::Subscribe),
+            ("attach", ctl_cmd::CtlAction::Attach),
+        ] {
+            let parsed = Cli::try_parse_from(["pipewire-recorder", "ctl", subcmd])
+                .unwrap_or_else(|e| panic!("ctl {subcmd} failed: {e}"));
+            assert!(matches!(
+                parsed.command,
+                Some(Commands::Ctl {
+                    socket: None,
+                    ref action,
+                }) if *action == expected
+            ));
+        }
+
+        let toggle_manual = Cli::try_parse_from([
+            "pipewire-recorder",
+            "ctl",
+            "toggle-manual",
+            "--target",
+            "alsa_output.pci",
+            "--target",
+            "alsa_input.usb",
+            "--layout",
+            "multi-track",
+            "--title",
+            "Meeting",
+        ])
+        .expect("ctl toggle-manual");
+        assert!(matches!(
+            toggle_manual.command,
+            Some(Commands::Ctl {
+                action: ctl_cmd::CtlAction::ToggleManual {
+                    ref targets,
+                    layout: Some(MultiStreamLayout::MultiTrack),
+                    ref title,
+                },
+                ..
+            }) if targets == &vec!["alsa_output.pci".to_string(), "alsa_input.usb".to_string()]
+                && title.as_deref() == Some("Meeting")
+        ));
+
+        let start_manual = Cli::try_parse_from([
+            "pipewire-recorder",
+            "ctl",
+            "start-manual",
+            "--target",
+            "mic",
+            "--layout",
+            "mix-down",
+            "--title",
+            "Voice Memo",
+        ])
+        .expect("ctl start-manual");
+        assert!(matches!(
+            start_manual.command,
+            Some(Commands::Ctl {
+                action: ctl_cmd::CtlAction::StartManual {
+                    ref targets,
+                    layout: Some(MultiStreamLayout::MixDown),
+                    ref title,
+                },
+                ..
+            }) if targets == &vec!["mic".to_string()] && title.as_deref() == Some("Voice Memo")
+        ));
+
+        let set_target = Cli::try_parse_from([
+            "pipewire-recorder",
+            "ctl",
+            "set-target",
+            "--player",
+            "firefox",
+            "--pipewire-target",
+            "firefox",
+        ])
+        .expect("ctl set-target");
+        assert_eq!(set_target.player.as_deref(), Some("firefox"));
+        assert_eq!(set_target.pipewire_target.as_deref(), Some("firefox"));
+        assert!(matches!(
+            set_target.command,
+            Some(Commands::Ctl {
+                action: ctl_cmd::CtlAction::SetTarget,
                 ..
             })
         ));
