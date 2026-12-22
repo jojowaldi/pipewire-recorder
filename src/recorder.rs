@@ -38,12 +38,12 @@ use crate::mpris::{
     pause_player, query_player_snapshot, resolve_name_owner, set_mpris_volume,
 };
 use crate::pipewire::{
-    ChannelSource, NodeState, PipeWireClockInfo, PipeWireNode, PipeWirePort, PipeWireSink,
-    PipeWireSnapshot, PwLoopbackProcess, PwMultiRecorderProcess, PwRecorderProcess, PwStreamEvent,
-    build_channel_sources, clear_stream_route, enforce_node_unity_volume,
-    evaluate_bit_exact_status, find_matching_node, list_audio_output_streams,
-    loopback_channel_positions, query_pipewire_snapshot, resolve_source_ports,
-    route_stream_to_sink, set_clock_force_rate, wait_for_virtual_sink,
+    ChannelSource, NodeState, PipeWireClockInfo, PipeWireGraphMonitor, PipeWireNode, PipeWirePort,
+    PipeWireSink, PipeWireSnapshot, PwGraphEvent, PwGraphSnapshot, PwLoopbackProcess,
+    PwMultiRecorderProcess, PwRecorderProcess, PwStreamEvent, build_channel_sources,
+    clear_stream_route, enforce_node_unity_volume, evaluate_bit_exact_status, find_matching_node,
+    loopback_channel_positions, resolve_source_ports, route_stream_to_sink, set_clock_force_rate,
+    wait_for_virtual_sink,
 };
 use crate::split_cmd;
 use crate::tagger::{
@@ -419,6 +419,7 @@ pub struct RecordingSession {
     pub custom_title: bool,
     pub sources: Vec<ChannelSource>,
     pub layout: Option<MultiStreamLayout>,
+    pub unity_volume_enforced: Option<(u32, u32, Instant)>,
 }
 
 impl RecordingSession {
@@ -450,6 +451,7 @@ impl RecordingSession {
             custom_title: false,
             sources: Vec::new(),
             layout: None,
+            unity_volume_enforced: None,
         }
     }
 
@@ -502,6 +504,7 @@ impl RecordingSession {
             custom_title,
             sources,
             layout,
+            unity_volume_enforced: None,
         }
     }
 
@@ -926,10 +929,89 @@ fn update_session_bit_exact_on_poll(
     false
 }
 
+/// Grace window while a `pw-metadata` `clock.force-rate` change propagates through `pw-dump --monitor`.
+const FORCED_CLOCK_PROPAGATION_GRACE: Duration = Duration::from_secs(2);
+
+/// Grace window while a `wpctl set-volume 1.0` reset propagates through `pw-dump --monitor`.
+const UNITY_VOLUME_PROPAGATION_GRACE: Duration = Duration::from_secs(2);
+
+/// Shield against pre-propagation monitor frames right after `enforce_node_unity_volume` runs.
+/// Clears once PipeWire reports unity volume (so later attenuation invalidates immediately)
+/// or once the grace window expires.
+fn check_unity_volume_propagation_grace(
+    enforced: &mut Option<(u32, u32, Instant)>,
+    node: &PipeWireNode,
+    now: Instant,
+) -> bool {
+    if node.is_unity_volume() {
+        *enforced = None;
+        return false;
+    }
+    match *enforced {
+        Some((node_id, serial, enforced_at))
+            if node_id == node.id
+                && serial == node.serial
+                && now.saturating_duration_since(enforced_at) < UNITY_VOLUME_PROPAGATION_GRACE =>
+        {
+            true
+        }
+        _ => {
+            *enforced = None;
+            false
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ForcedClockRate {
     applied: u32,
     previous: u32,
+    applied_at: Instant,
+    confirmed: bool,
+}
+
+impl ForcedClockRate {
+    fn new(applied: u32, previous: u32) -> Self {
+        Self {
+            applied,
+            previous,
+            applied_at: Instant::now(),
+            confirmed: false,
+        }
+    }
+}
+
+/// Resolve the effective PipeWire clock from a graph snapshot while shielding against
+/// pre-propagation monitor frames arriving right after `maybe_match_clock_rate` runs.
+/// Once a `clock_changed == true` monitor frame arrives or the grace window expires,
+/// the real graph clock is trusted unconditionally.
+fn resolve_effective_clock(
+    snapshot_clock: &PipeWireClockInfo,
+    clock_changed: bool,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
+    now: Instant,
+) -> PipeWireClockInfo {
+    let mut clock = snapshot_clock.clone();
+    if let Some(forced) = forced_clock_rate.as_mut() {
+        if clock_changed {
+            forced.confirmed = true;
+        } else if clock.force_rate != Some(forced.applied)
+            && !forced.confirmed
+            && now.saturating_duration_since(forced.applied_at) < FORCED_CLOCK_PROPAGATION_GRACE
+        {
+            clock.force_rate = Some(forced.applied);
+        }
+    }
+    clock
+}
+
+fn sync_cached_graph_clock(
+    cached_pw_graph: &mut Option<PwGraphSnapshot>,
+    current_clock: &PipeWireClockInfo,
+) {
+    if let Some(snap) = cached_pw_graph.as_mut() {
+        snap.clock.force_rate = current_clock.force_rate;
+    }
 }
 
 /// Survives a crash so the next start can undo a clock.force-rate a dead run left behind.
@@ -1032,16 +1114,17 @@ async fn maybe_match_clock_rate(
     node: &PipeWireNode,
     clock: &mut PipeWireClockInfo,
     forced_clock_rate: &mut Option<ForcedClockRate>,
-) {
+    cached_pw_graph: Option<&mut PwGraphSnapshot>,
+) -> bool {
     if !config.stream.bit_exact.match_clock_rate {
-        return;
+        return false;
     }
     let Some(target_rate) = node.native_rate.filter(|&r| r > 0) else {
-        return;
+        return false;
     };
     if clock.allows_rate(target_rate) || forced_clock_rate.is_some_and(|f| f.applied == target_rate)
     {
-        return;
+        return false;
     }
     let previous = forced_clock_rate
         .map(|f| f.previous)
@@ -1061,11 +1144,12 @@ async fn maybe_match_clock_rate(
             {
                 warn!(error = %err, "Failed persisting previous clock.force-rate");
             }
-            *forced_clock_rate = Some(ForcedClockRate {
-                applied: target_rate,
-                previous,
-            });
+            *forced_clock_rate = Some(ForcedClockRate::new(target_rate, previous));
             clock.force_rate = Some(target_rate);
+            if let Some(snap) = cached_pw_graph {
+                snap.clock.force_rate = Some(target_rate);
+            }
+            true
         }
         Err(err) => {
             warn!(
@@ -1073,6 +1157,7 @@ async fn maybe_match_clock_rate(
                 error = %err,
                 "Failed setting PipeWire clock.force-rate"
             );
+            false
         }
     }
 }
@@ -1112,12 +1197,18 @@ async fn restore_clock_rate_with<F, Fut>(
 async fn maybe_restore_clock_rate(
     clock: &mut PipeWireClockInfo,
     forced_clock_rate: &mut Option<ForcedClockRate>,
-) {
+    cached_pw_graph: Option<&mut PwGraphSnapshot>,
+) -> bool {
     let was_forced = forced_clock_rate.is_some();
     restore_clock_rate_with(clock, forced_clock_rate, set_clock_force_rate).await;
     if was_forced && forced_clock_rate.is_none() {
         clear_forced_clock_state();
+        if let Some(snap) = cached_pw_graph {
+            snap.clock.force_rate = clock.force_rate;
+        }
+        return true;
     }
+    false
 }
 
 fn desired_loopback_params(
@@ -1914,10 +2005,19 @@ async fn run_daemon_inner(
     let mut save_tasks: JoinSet<()> = JoinSet::new();
 
     restore_clock_rate_left_by_crash().await;
-    if let Ok(pw_snap) = query_pipewire_snapshot().await {
-        current_clock = pw_snap.clock;
+
+    let mut pw_monitor: Option<PipeWireGraphMonitor> = Some(PipeWireGraphMonitor::spawn());
+    let mut cached_pw_graph: Option<PwGraphSnapshot> = None;
+
+    // Wait briefly for the monitor's initial full graph dump without hanging if PipeWire is unavailable.
+    if let Some(mon) = pw_monitor.as_mut()
+        && let Ok(Some(PwGraphEvent::Updated(update))) =
+            tokio::time::timeout(Duration::from_secs(2), mon.recv_latest()).await
+    {
+        current_clock = update.snapshot.clock.clone();
         if !config.stream.pipewire_target.trim().is_empty() {
-            current_pw_node = find_matching_node(&pw_snap.nodes, &config.stream.pipewire_target);
+            current_pw_node =
+                find_matching_node(&update.snapshot.nodes, &config.stream.pipewire_target);
             if let Some(ref node) = current_pw_node {
                 let spec = negotiate_pcm_spec(&config, Some(node), Some(&current_clock));
                 let (st, detail) = audit_bit_exact(&config, Some(node), &spec, &current_clock);
@@ -1925,6 +2025,7 @@ async fn run_daemon_inner(
                 bit_exact_detail = detail;
             }
         }
+        cached_pw_graph = Some(update.snapshot);
     }
 
     if config.stream.virtual_sink.enabled {
@@ -1933,6 +2034,7 @@ async fn run_daemon_inner(
             active_bus.as_deref(),
             &config,
             current_pw_node.as_ref(),
+            cached_pw_graph.as_ref(),
             false,
             &mut active_loopback,
             &mut active_virtual_sink,
@@ -1963,6 +2065,7 @@ async fn run_daemon_inner(
                 &enrichment_client,
                 &mut save_tasks,
                 emitter.as_ref(),
+                &mut cached_pw_graph,
                 &mut current_pw_node,
                 &mut current_clock,
                 &mut bit_exact_status,
@@ -2060,7 +2163,12 @@ async fn run_daemon_inner(
                                 if let Some((pw, _)) = active_pw.take() {
                                     pw.stop().await;
                                 }
-                                maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
+                                maybe_restore_clock_rate(
+                                    &mut current_clock,
+                                    &mut forced_clock_rate,
+                                    cached_pw_graph.as_mut(),
+                                )
+                                .await;
                                 if let Some(ref mut session) = active_session {
                                     session.skip_buffering = true;
                                     session.pcm.clear_and_shrink();
@@ -2068,6 +2176,31 @@ async fn run_daemon_inner(
                             } else {
                                 // Re-evaluate current player state cleanly (mid-track will skip until next track)
                                 active_session = None;
+                                drain_pw_monitor_and_reconcile(
+                                    &mut pw_monitor,
+                                    &conn,
+                                    active_bus.as_deref(),
+                                    &config,
+                                    recording_enabled,
+                                    &index,
+                                    emitter.as_ref(),
+                                    &mut last_emitted,
+                                    last_player.as_ref(),
+                                    paused_since,
+                                    &mut cached_pw_graph,
+                                    &mut active_session,
+                                    &mut active_pw,
+                                    &mut current_pw_node,
+                                    &mut multi_any_source_running,
+                                    &mut current_clock,
+                                    &mut bit_exact_status,
+                                    &mut bit_exact_detail,
+                                    &mut forced_clock_rate,
+                                    &mut active_loopback,
+                                    &mut active_virtual_sink,
+                                    &mut routed_stream,
+                                )
+                                .await;
                                 if let Some(ref bus) = active_bus
                                     && let Ok(snap) = query_player_snapshot(&conn, bus).await
                                 {
@@ -2082,6 +2215,7 @@ async fn run_daemon_inner(
                                         &enrichment_client,
                                         &mut save_tasks,
                                         emitter.as_ref(),
+                                        &mut cached_pw_graph,
                                         &mut current_pw_node,
                                         &mut current_clock,
                                         &mut bit_exact_status,
@@ -2105,6 +2239,31 @@ async fn run_daemon_inner(
                         });
                         info!(enabled, "Updated virtual sink setting via IPC");
                         if enabled {
+                            drain_pw_monitor_and_reconcile(
+                                &mut pw_monitor,
+                                &conn,
+                                active_bus.as_deref(),
+                                &config,
+                                recording_enabled,
+                                &index,
+                                emitter.as_ref(),
+                                &mut last_emitted,
+                                last_player.as_ref(),
+                                paused_since,
+                                &mut cached_pw_graph,
+                                &mut active_session,
+                                &mut active_pw,
+                                &mut current_pw_node,
+                                &mut multi_any_source_running,
+                                &mut current_clock,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
+                                &mut forced_clock_rate,
+                                &mut active_loopback,
+                                &mut active_virtual_sink,
+                                &mut routed_stream,
+                            )
+                            .await;
                             let active_recording = active_session.as_ref().is_some_and(|s| {
                                 s.manual
                                     || (recording_enabled
@@ -2116,6 +2275,7 @@ async fn run_daemon_inner(
                                 active_bus.as_deref(),
                                 &config,
                                 current_pw_node.as_ref(),
+                                cached_pw_graph.as_ref(),
                                 active_recording,
                                 &mut active_loopback,
                                 &mut active_virtual_sink,
@@ -2123,9 +2283,15 @@ async fn run_daemon_inner(
                             )
                             .await;
                             if config.stream.virtual_sink.auto_route
-                                && let Ok(pw_snap) = query_pipewire_snapshot().await
+                                && let Some(pw_snap) =
+                                    resolve_cached_or_fetch_pw_graph(&mut cached_pw_graph).await
                             {
-                                current_clock = pw_snap.clock;
+                                current_clock = resolve_effective_clock(
+                                    &pw_snap.clock,
+                                    false,
+                                    &mut forced_clock_rate,
+                                    Instant::now(),
+                                );
                                 if let Some(node) = find_matching_node(
                                     &pw_snap.nodes,
                                     &config.stream.pipewire_target,
@@ -2139,7 +2305,9 @@ async fn run_daemon_inner(
                                         )
                                         .await;
                                     }
-                                    current_pw_node = Some(node);
+                                    if is_configured_target(&config, active_session.as_ref()) {
+                                        current_pw_node = Some(node);
+                                    }
                                 }
                             }
                         } else {
@@ -2164,6 +2332,66 @@ async fn run_daemon_inner(
                             |c| c.stream.enforce_unity_volume = enabled,
                         );
                         info!(enabled, "Updated enforce_unity_volume setting via IPC");
+                        if enabled {
+                            let reconciled = drain_pw_monitor_and_reconcile(
+                                &mut pw_monitor,
+                                &conn,
+                                active_bus.as_deref(),
+                                &config,
+                                recording_enabled,
+                                &index,
+                                emitter.as_ref(),
+                                &mut last_emitted,
+                                last_player.as_ref(),
+                                paused_since,
+                                &mut cached_pw_graph,
+                                &mut active_session,
+                                &mut active_pw,
+                                &mut current_pw_node,
+                                &mut multi_any_source_running,
+                                &mut current_clock,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
+                                &mut forced_clock_rate,
+                                &mut active_loopback,
+                                &mut active_virtual_sink,
+                                &mut routed_stream,
+                            )
+                            .await;
+                            let should_capture = active_session.as_ref().is_some_and(|s| {
+                                s.manual
+                                    || (recording_enabled
+                                        && !s.skip_buffering
+                                        && paused_since.is_none())
+                            });
+                            if !reconciled
+                                && should_capture
+                                && let Some(ref pw_snap) = cached_pw_graph
+                            {
+                                let clock_mutated = reconcile_pw_graph(
+                                    &config,
+                                    recording_enabled,
+                                    emitter.as_ref(),
+                                    pw_snap,
+                                    false,
+                                    should_capture,
+                                    &mut active_session,
+                                    &mut active_pw,
+                                    &mut current_pw_node,
+                                    &mut multi_any_source_running,
+                                    &mut current_clock,
+                                    &mut bit_exact_status,
+                                    &mut bit_exact_detail,
+                                    &mut forced_clock_rate,
+                                    &active_virtual_sink,
+                                    &mut routed_stream,
+                                )
+                                .await;
+                                if clock_mutated {
+                                    sync_cached_graph_clock(&mut cached_pw_graph, &current_clock);
+                                }
+                            }
+                        }
                     }
                     IpcCommand::SetBitExactStrict { enabled } => {
                         persist_setting(
@@ -2184,7 +2412,12 @@ async fn run_daemon_inner(
                             active_session.as_mut(),
                         );
                         if invalidated {
-                            maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
+                            maybe_restore_clock_rate(
+                                &mut current_clock,
+                                &mut forced_clock_rate,
+                                cached_pw_graph.as_mut(),
+                            )
+                            .await;
                         }
                     }
                     IpcCommand::SetSilenceDetection { enabled } => {
@@ -2219,7 +2452,12 @@ async fn run_daemon_inner(
                             if let Some((pw, _)) = active_pw.take() {
                                 pw.stop().await;
                             }
-                            maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
+                            maybe_restore_clock_rate(
+                                &mut current_clock,
+                                &mut forced_clock_rate,
+                                cached_pw_graph.as_mut(),
+                            )
+                            .await;
                         }
                     }
                     IpcCommand::SetEnrichment { enabled } => {
@@ -2325,7 +2563,12 @@ async fn run_daemon_inner(
                             if let Some((node_id, _)) = routed_stream.take() {
                                 let _ = clear_stream_route(node_id).await;
                             }
-                            maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
+                            maybe_restore_clock_rate(
+                                &mut current_clock,
+                                &mut forced_clock_rate,
+                                cached_pw_graph.as_mut(),
+                            )
+                            .await;
                             config.stream.mpris_player = mpris_player;
                             config.stream.pipewire_target = pipewire_target;
                             persist_setting(&config_path, "target", cmd_emitter.as_ref(), |c| {
@@ -2346,8 +2589,40 @@ async fn run_daemon_inner(
                             bit_exact_detail = None;
                             paused_since = None;
 
-                            if let Ok(pw_snap) = query_pipewire_snapshot().await {
-                                current_clock = pw_snap.clock;
+                            drain_pw_monitor_and_reconcile(
+                                &mut pw_monitor,
+                                &conn,
+                                active_bus.as_deref(),
+                                &config,
+                                recording_enabled,
+                                &index,
+                                emitter.as_ref(),
+                                &mut last_emitted,
+                                last_player.as_ref(),
+                                paused_since,
+                                &mut cached_pw_graph,
+                                &mut active_session,
+                                &mut active_pw,
+                                &mut current_pw_node,
+                                &mut multi_any_source_running,
+                                &mut current_clock,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
+                                &mut forced_clock_rate,
+                                &mut active_loopback,
+                                &mut active_virtual_sink,
+                                &mut routed_stream,
+                            )
+                            .await;
+                            if let Some(pw_snap) =
+                                resolve_cached_or_fetch_pw_graph(&mut cached_pw_graph).await
+                            {
+                                current_clock = resolve_effective_clock(
+                                    &pw_snap.clock,
+                                    false,
+                                    &mut forced_clock_rate,
+                                    Instant::now(),
+                                );
                                 if let Some(node) = find_matching_node(
                                     &pw_snap.nodes,
                                     &config.stream.pipewire_target,
@@ -2391,6 +2666,7 @@ async fn run_daemon_inner(
                                     &enrichment_client,
                                     &mut save_tasks,
                                     emitter.as_ref(),
+                                    &mut cached_pw_graph,
                                     &mut current_pw_node,
                                     &mut current_clock,
                                     &mut bit_exact_status,
@@ -2503,12 +2779,35 @@ async fn run_daemon_inner(
                                     });
                                 }
                             }
-                            let pipewire_nodes = list_audio_output_streams()
+                            drain_pw_monitor_and_reconcile(
+                                &mut pw_monitor,
+                                &conn,
+                                active_bus.as_deref(),
+                                &config,
+                                recording_enabled,
+                                &index,
+                                emitter.as_ref(),
+                                &mut last_emitted,
+                                last_player.as_ref(),
+                                paused_since,
+                                &mut cached_pw_graph,
+                                &mut active_session,
+                                &mut active_pw,
+                                &mut current_pw_node,
+                                &mut multi_any_source_running,
+                                &mut current_clock,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
+                                &mut forced_clock_rate,
+                                &mut active_loopback,
+                                &mut active_virtual_sink,
+                                &mut routed_stream,
+                            )
+                            .await;
+                            let pipewire_nodes = resolve_cached_or_fetch_pw_graph(&mut cached_pw_graph)
                                 .await
-                                .unwrap_or_default()
-                                .iter()
-                                .map(IpcNodeState::from)
-                                .collect();
+                                .map(|snap| snap.nodes.iter().map(IpcNodeState::from).collect())
+                                .unwrap_or_default();
                             em.emit_direct(IpcEvent::Streams {
                                 mpris_players,
                                 pipewire_nodes,
@@ -2577,6 +2876,31 @@ async fn run_daemon_inner(
                         layout,
                         title,
                     } => {
+                        drain_pw_monitor_and_reconcile(
+                            &mut pw_monitor,
+                            &conn,
+                            active_bus.as_deref(),
+                            &config,
+                            recording_enabled,
+                            &index,
+                            emitter.as_ref(),
+                            &mut last_emitted,
+                            last_player.as_ref(),
+                            paused_since,
+                            &mut cached_pw_graph,
+                            &mut active_session,
+                            &mut active_pw,
+                            &mut current_pw_node,
+                            &mut multi_any_source_running,
+                            &mut current_clock,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
+                            &mut forced_clock_rate,
+                            &mut active_loopback,
+                            &mut active_virtual_sink,
+                            &mut routed_stream,
+                        )
+                        .await;
                         start_manual_recording(
                             &conn,
                             &config,
@@ -2590,6 +2914,7 @@ async fn run_daemon_inner(
                             &mut last_player,
                             &mut active_session,
                             &mut active_pw,
+                            &mut cached_pw_graph,
                             &mut current_pw_node,
                             &mut multi_any_source_running,
                             &mut current_clock,
@@ -2611,6 +2936,7 @@ async fn run_daemon_inner(
                             &enrichment_client,
                             &mut save_tasks,
                             cmd_emitter.as_ref(),
+                            &mut cached_pw_graph,
                             &mut active_session,
                             &mut active_pw,
                             &mut current_pw_node,
@@ -2625,6 +2951,7 @@ async fn run_daemon_inner(
                     IpcCommand::CancelManualRecording => {
                         cancel_manual_recording(
                             &config,
+                            &mut cached_pw_graph,
                             &mut active_session,
                             &mut active_pw,
                             &mut current_pw_node,
@@ -2650,6 +2977,7 @@ async fn run_daemon_inner(
                                 &enrichment_client,
                                 &mut save_tasks,
                                 cmd_emitter.as_ref(),
+                                &mut cached_pw_graph,
                                 &mut active_session,
                                 &mut active_pw,
                                 &mut current_pw_node,
@@ -2661,6 +2989,31 @@ async fn run_daemon_inner(
                             )
                             .await;
                         } else {
+                            drain_pw_monitor_and_reconcile(
+                                &mut pw_monitor,
+                                &conn,
+                                active_bus.as_deref(),
+                                &config,
+                                recording_enabled,
+                                &index,
+                                emitter.as_ref(),
+                                &mut last_emitted,
+                                last_player.as_ref(),
+                                paused_since,
+                                &mut cached_pw_graph,
+                                &mut active_session,
+                                &mut active_pw,
+                                &mut current_pw_node,
+                                &mut multi_any_source_running,
+                                &mut current_clock,
+                                &mut bit_exact_status,
+                                &mut bit_exact_detail,
+                                &mut forced_clock_rate,
+                                &mut active_loopback,
+                                &mut active_virtual_sink,
+                                &mut routed_stream,
+                            )
+                            .await;
                             start_manual_recording(
                                 &conn,
                                 &config,
@@ -2674,6 +3027,7 @@ async fn run_daemon_inner(
                                 &mut last_player,
                                 &mut active_session,
                                 &mut active_pw,
+                                &mut cached_pw_graph,
                                 &mut current_pw_node,
                                 &mut multi_any_source_running,
                                 &mut current_clock,
@@ -2796,7 +3150,12 @@ async fn run_daemon_inner(
                             if let Some((pw, _)) = active_pw.take() {
                                 pw.stop().await;
                             }
-                            maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
+                            maybe_restore_clock_rate(
+                                &mut current_clock,
+                                &mut forced_clock_rate,
+                                cached_pw_graph.as_mut(),
+                            )
+                            .await;
                             emit_snapshot_if_changed(
                                 emitter.as_ref(),
                                 &mut last_emitted,
@@ -2831,6 +3190,7 @@ async fn run_daemon_inner(
                                 &enrichment_client,
                                 &mut save_tasks,
                                 emitter.as_ref(),
+                                &mut cached_pw_graph,
                                 &mut active_session,
                                 &mut active_pw,
                                 &mut current_pw_node,
@@ -2880,6 +3240,7 @@ async fn run_daemon_inner(
                                 &enrichment_client,
                                 &mut save_tasks,
                                 emitter.as_ref(),
+                                &mut cached_pw_graph,
                                 &mut active_session,
                                 &mut active_pw,
                                 &mut current_pw_node,
@@ -2970,6 +3331,31 @@ async fn run_daemon_inner(
                         }
                     }
                     Some("PropertiesChanged") => {
+                        drain_pw_monitor_and_reconcile(
+                            &mut pw_monitor,
+                            &conn,
+                            active_bus.as_deref(),
+                            &config,
+                            recording_enabled,
+                            &index,
+                            emitter.as_ref(),
+                            &mut last_emitted,
+                            last_player.as_ref(),
+                            paused_since,
+                            &mut cached_pw_graph,
+                            &mut active_session,
+                            &mut active_pw,
+                            &mut current_pw_node,
+                            &mut multi_any_source_running,
+                            &mut current_clock,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
+                            &mut forced_clock_rate,
+                            &mut active_loopback,
+                            &mut active_virtual_sink,
+                            &mut routed_stream,
+                        )
+                        .await;
                         if let Ok(snap) = query_player_snapshot(&conn, bus).await {
                             last_player = Some(snap.clone());
                             handle_snapshot(
@@ -2982,6 +3368,7 @@ async fn run_daemon_inner(
                                 &enrichment_client,
                                 &mut save_tasks,
                                 emitter.as_ref(),
+                                &mut cached_pw_graph,
                                 &mut current_pw_node,
                                 &mut current_clock,
                                 &mut bit_exact_status,
@@ -3030,6 +3417,31 @@ async fn run_daemon_inner(
                                 info!(bus_name = %name, "Target MPRIS player appeared");
                                 active_bus = Some(name.clone());
                                 active_owner = Some(new_owner);
+                                drain_pw_monitor_and_reconcile(
+                                    &mut pw_monitor,
+                                    &conn,
+                                    active_bus.as_deref(),
+                                    &config,
+                                    recording_enabled,
+                                    &index,
+                                    emitter.as_ref(),
+                                    &mut last_emitted,
+                                    last_player.as_ref(),
+                                    paused_since,
+                                    &mut cached_pw_graph,
+                                    &mut active_session,
+                                    &mut active_pw,
+                                    &mut current_pw_node,
+                                    &mut multi_any_source_running,
+                                    &mut current_clock,
+                                    &mut bit_exact_status,
+                                    &mut bit_exact_detail,
+                                    &mut forced_clock_rate,
+                                    &mut active_loopback,
+                                    &mut active_virtual_sink,
+                                    &mut routed_stream,
+                                )
+                                .await;
                                 if let Ok(snap) = query_player_snapshot(&conn, &name).await {
                                     last_player = Some(snap.clone());
                                     handle_snapshot(
@@ -3042,6 +3454,7 @@ async fn run_daemon_inner(
                                         &enrichment_client,
                                         &mut save_tasks,
                                         emitter.as_ref(),
+                                        &mut cached_pw_graph,
                                         &mut current_pw_node,
                                         &mut current_clock,
                                         &mut bit_exact_status,
@@ -3075,7 +3488,12 @@ async fn run_daemon_inner(
                                     if let Some((pw, _)) = active_pw.take() {
                                         pw.stop().await;
                                     }
-                                    maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
+                                    maybe_restore_clock_rate(
+                                        &mut current_clock,
+                                        &mut forced_clock_rate,
+                                        cached_pw_graph.as_mut(),
+                                    )
+                                    .await;
                                     current_pw_node = None;
                                     bit_exact_status = None;
                                     bit_exact_detail = None;
@@ -3105,6 +3523,74 @@ async fn run_daemon_inner(
                 }
             }
 
+            pw_event_opt = async {
+                match pw_monitor.as_mut() {
+                    Some(mon) => mon.recv_latest().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match pw_event_opt {
+                    Some(event) => {
+                        handle_pw_graph_event(
+                            &conn,
+                            active_bus.as_deref(),
+                            &config,
+                            recording_enabled,
+                            &index,
+                            emitter.as_ref(),
+                            &mut last_emitted,
+                            last_player.as_ref(),
+                            paused_since,
+                            &mut cached_pw_graph,
+                            &mut active_session,
+                            &mut active_pw,
+                            &mut current_pw_node,
+                            &mut multi_any_source_running,
+                            &mut current_clock,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
+                            &mut forced_clock_rate,
+                            &mut active_loopback,
+                            &mut active_virtual_sink,
+                            &mut routed_stream,
+                            event,
+                        )
+                        .await;
+                    }
+                    None => {
+                        warn!(
+                            "PipeWire graph monitor channel closed; clearing cached graph state and respawning monitor"
+                        );
+                        handle_pw_graph_event(
+                            &conn,
+                            active_bus.as_deref(),
+                            &config,
+                            recording_enabled,
+                            &index,
+                            emitter.as_ref(),
+                            &mut last_emitted,
+                            last_player.as_ref(),
+                            paused_since,
+                            &mut cached_pw_graph,
+                            &mut active_session,
+                            &mut active_pw,
+                            &mut current_pw_node,
+                            &mut multi_any_source_running,
+                            &mut current_clock,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
+                            &mut forced_clock_rate,
+                            &mut active_loopback,
+                            &mut active_virtual_sink,
+                            &mut routed_stream,
+                            PwGraphEvent::Disconnected,
+                        )
+                        .await;
+                        pw_monitor = Some(PipeWireGraphMonitor::spawn());
+                    }
+                }
+            }
+
             _ = tick.tick() => {
                 let rx_empty = active_pw.as_ref().is_none_or(|(_, rx)| rx.is_empty());
                 if let Some(ev) = level_meter.on_tick(rx_empty, Instant::now())
@@ -3117,6 +3603,31 @@ async fn run_daemon_inner(
                         info!(bus_name = %bus, "Discovered target MPRIS player");
                         active_owner = resolve_name_owner(&conn, &bus).await.ok();
                         active_bus = Some(bus.clone());
+                        drain_pw_monitor_and_reconcile(
+                            &mut pw_monitor,
+                            &conn,
+                            active_bus.as_deref(),
+                            &config,
+                            recording_enabled,
+                            &index,
+                            emitter.as_ref(),
+                            &mut last_emitted,
+                            last_player.as_ref(),
+                            paused_since,
+                            &mut cached_pw_graph,
+                            &mut active_session,
+                            &mut active_pw,
+                            &mut current_pw_node,
+                            &mut multi_any_source_running,
+                            &mut current_clock,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
+                            &mut forced_clock_rate,
+                            &mut active_loopback,
+                            &mut active_virtual_sink,
+                            &mut routed_stream,
+                        )
+                        .await;
                         if let Ok(snap) = query_player_snapshot(&conn, &bus).await {
                             last_player = Some(snap.clone());
                             handle_snapshot(
@@ -3129,6 +3640,7 @@ async fn run_daemon_inner(
                                 &enrichment_client,
                                 &mut save_tasks,
                                 emitter.as_ref(),
+                                &mut cached_pw_graph,
                                 &mut current_pw_node,
                                 &mut current_clock,
                                 &mut bit_exact_status,
@@ -3212,6 +3724,7 @@ async fn run_daemon_inner(
                         active_bus.as_deref(),
                         &config,
                         current_pw_node.as_ref(),
+                        cached_pw_graph.as_ref(),
                         should_capture,
                         &mut active_loopback,
                         &mut active_virtual_sink,
@@ -3220,301 +3733,42 @@ async fn run_daemon_inner(
                     .await;
                 }
 
-                // Manage PipeWire capture lifecycle, virtual-sink routing, bit-exact audit, and node volume monitoring
-                let is_active_multi = matches!(
-                    active_pw.as_ref(),
-                    Some((ActivePwCapture::Multi(_), _))
-                ) || active_session
-                    .as_ref()
-                    .is_some_and(|s| s.manual && s.sources.len() > 1);
-                if !is_active_multi {
-                    multi_any_source_running = None;
-                }
-                let should_poll_node = should_capture
-                    || (config.stream.virtual_sink.enabled && config.stream.virtual_sink.auto_route)
-                    || (emitter.as_ref().is_some_and(IpcEmitter::has_subscribers)
-                        && (active_bus.is_some()
-                            || !config.stream.pipewire_target.trim().is_empty()));
-
-                if should_poll_node {
-                    match query_pipewire_snapshot().await {
-                        Ok(pw_snap) => {
-                            current_clock = pw_snap.clock.clone();
-
-                            if is_active_multi {
-                                // Multi-stream manual capture: keep the multi-channel pw-record alive
-                                // and hot-relink any target app streams that restarted under a new node ID.
-                                if let Some((ActivePwCapture::Multi(multi_pw), _)) =
-                                    active_pw.as_mut()
-                                {
-                                    let relinked = multi_pw.relink_sources(&pw_snap).await;
-                                    if relinked > 0
-                                        && let Some(ref mut session) = active_session
-                                    {
-                                        session.sources = multi_pw.sources.clone();
-                                    }
-                                    let (refreshed_node, any_running) =
-                                        refresh_multi_stream_node_state(
-                                            &multi_pw.sources,
-                                            &pw_snap.nodes,
-                                        );
-                                    current_pw_node = refreshed_node;
-                                    multi_any_source_running = Some(any_running);
-                                } else if let Some(ref session) = active_session {
-                                    let (refreshed_node, any_running) =
-                                        refresh_multi_stream_node_state(
-                                            &session.sources,
-                                            &pw_snap.nodes,
-                                        );
-                                    current_pw_node = refreshed_node;
-                                    multi_any_source_running = Some(any_running);
-                                }
-                            } else {
-                                let poll_target: String = match active_session.as_ref() {
-                                    Some(s) if s.manual => s
-                                        .sources
-                                        .first()
-                                        .map(|src| src.target.clone())
-                                        .unwrap_or_else(|| config.stream.pipewire_target.clone()),
-                                    _ => config.stream.pipewire_target.clone(),
-                                };
-                                let is_configured_target =
-                                    poll_target.trim() == config.stream.pipewire_target.trim();
-
-                                match find_matching_node(&pw_snap.nodes, &poll_target) {
-                                    Some(node) => {
-                                        if is_configured_target
-                                            && node.is_app_stream()
-                                            && config.stream.virtual_sink.enabled
-                                            && config.stream.virtual_sink.auto_route
-                                        {
-                                            maybe_route_target_stream(
-                                                &config,
-                                                &node,
-                                                &active_virtual_sink,
-                                                &mut routed_stream,
-                                            )
-                                            .await;
-                                        }
-
-                                        let negotiated_spec = negotiate_pcm_spec(
-                                            &config,
-                                            Some(&node),
-                                            Some(&current_clock),
-                                        );
-
-                                        if should_capture {
-                                            let is_manual =
-                                                active_session.as_ref().is_some_and(|s| s.manual);
-                                            let mut volume_invalidated = false;
-                                            if !is_manual
-                                                && node.is_app_stream()
-                                                && config.stream.enforce_unity_volume
-                                                && !node.is_unity_volume()
-                                            {
-                                                if active_pw.is_some() {
-                                                    if let Some(ref mut session) = active_session {
-                                                        warn!(
-                                                            title = %session.meta.title,
-                                                            node_volume = %node.display_volume(),
-                                                            "Invalidating take: PipeWire stream volume attenuated/muted"
-                                                        );
-                                                        session.invalidate(
-                                                            InvalidationReason::VolumeAttenuated,
-                                                        );
-                                                        volume_invalidated = true;
-                                                    }
-                                                } else if let Err(err) =
-                                                    enforce_node_unity_volume(&node).await
-                                                {
-                                                    warn!(
-                                                        "Failed setting unity volume on PipeWire node: {}",
-                                                        err
-                                                    );
-                                                }
-                                            }
-
-                                            if volume_invalidated {
-                                                if let Some((pw, _)) = active_pw.take() {
-                                                    pw.stop().await;
-                                                }
-                                                maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate)
-                                                    .await;
-                                                let (st_opt, detail_opt) = audit_bit_exact(
-                                                    &config,
-                                                    Some(&node),
-                                                    &negotiated_spec,
-                                                    &current_clock,
-                                                );
-                                                bit_exact_status = st_opt;
-                                                bit_exact_detail = detail_opt;
-                                                current_pw_node = Some(node);
-                                            } else {
-                                                maybe_match_clock_rate(
-                                                    &config,
-                                                    &node,
-                                                    &mut current_clock,
-                                                    &mut forced_clock_rate,
-                                                )
-                                                .await;
-
-                                                // Lock the format once a take is well underway so raw PCM bytes stay homogeneous,
-                                                // while seamlessly adopting native rate/format transitions between or at track start.
-                                                let capture_spec = match active_session.as_ref() {
-                                                    Some(session)
-                                                        if session.manual
-                                                            && !session.pcm.is_empty() =>
-                                                    {
-                                                        session.pcm.spec.clone()
-                                                    }
-                                                    Some(session)
-                                                        if !session.manual
-                                                            && !session.pcm.is_empty()
-                                                            && !session.just_started() =>
-                                                    {
-                                                        session.pcm.spec.clone()
-                                                    }
-                                                    _ => negotiated_spec.clone(),
-                                                };
-
-                                                let (st_opt, detail_opt) = audit_bit_exact(
-                                                    &config,
-                                                    Some(&node),
-                                                    &capture_spec,
-                                                    &current_clock,
-                                                );
-                                                bit_exact_status = st_opt.clone();
-                                                bit_exact_detail = detail_opt.clone();
-
-                                                let effective_status =
-                                                    st_opt.unwrap_or(BitExactStatus::Unverified);
-                                                let mut strict_invalidated = false;
-                                                if let Some(ref mut session) = active_session {
-                                                    if !same_single_capture_spec(
-                                                        &session.pcm.spec,
-                                                        &capture_spec,
-                                                    ) {
-                                                        info!(
-                                                            title = %session.meta.title,
-                                                            old_rate = session.pcm.spec.sample_rate,
-                                                            new_rate = capture_spec.sample_rate,
-                                                            old_fmt = %session.pcm.spec.format,
-                                                            new_fmt = %capture_spec.format,
-                                                            "Detected native stream format change; updating session PcmSpec"
-                                                        );
-                                                        session.reset_spec(
-                                                            capture_spec.clone(),
-                                                            effective_status.clone(),
-                                                        );
-                                                        if session.manual {
-                                                            session.sources =
-                                                                vec![build_single_channel_source(
-                                                                    &poll_target,
-                                                                    &node,
-                                                                    &pw_snap.ports,
-                                                                    &capture_spec,
-                                                                )];
-                                                        }
-                                                    } else if !capture_spec
-                                                        .channel_positions
-                                                        .is_empty()
-                                                    {
-                                                        session.pcm.spec.channel_positions =
-                                                            capture_spec.channel_positions.clone();
-                                                    }
-
-                                                    strict_invalidated =
-                                                        update_session_bit_exact_on_poll(
-                                                            session,
-                                                            &node,
-                                                            &effective_status,
-                                                            detail_opt.as_deref(),
-                                                            &config,
-                                                            recording_enabled,
-                                                        );
-                                                }
-
-                                                if !strict_invalidated {
-                                                    let needs_respawn = active_pw
-                                                        .as_ref()
-                                                        .is_none_or(|(pw, _)| {
-                                                            !pw.matches_single(
-                                                                node.serial,
-                                                                &capture_spec,
-                                                            )
-                                                        });
-
-                                                    if needs_respawn {
-                                                        let spawned = spawn_pw_record_for_node(
-                                                            &config,
-                                                            &node,
-                                                            capture_spec,
-                                                            &effective_status,
-                                                            &mut active_pw,
-                                                            emitter.as_ref(),
-                                                            "Attached pw-record to PipeWire stream",
-                                                        )
-                                                        .await;
-                                                        if spawned {
-                                                            current_pw_node = Some(node);
-                                                        } else {
-                                                            maybe_restore_clock_rate(
-                                                                &mut current_clock,
-                                                                &mut forced_clock_rate,
-                                                            )
-                                                            .await;
-                                                        }
-                                                    } else {
-                                                        current_pw_node = Some(node);
-                                                    }
-                                                } else {
-                                                    maybe_restore_clock_rate(
-                                                        &mut current_clock,
-                                                        &mut forced_clock_rate,
-                                                    )
-                                                    .await;
-                                                    current_pw_node = Some(node);
-                                                }
-                                            }
-                                        } else {
-                                            let (st_opt, detail_opt) = audit_bit_exact(
-                                                &config,
-                                                Some(&node),
-                                                &negotiated_spec,
-                                                &current_clock,
-                                            );
-                                            bit_exact_status = st_opt;
-                                            bit_exact_detail = detail_opt;
-                                            current_pw_node = Some(node);
-                                        }
-                                    }
-                                    None => {
-                                        if let Some((pw, _)) = active_pw.take() {
-                                            debug!(
-                                                target = %poll_target,
-                                                "Stopping pw-record because target PipeWire node disappeared"
-                                            );
-                                            pw.stop().await;
-                                        }
-                                        if is_configured_target {
-                                            routed_stream = None;
-                                        }
-                                        if current_pw_node.is_some() {
-                                            debug!(
-                                                target = %poll_target,
-                                                "PipeWire output stream not currently present"
-                                            );
-                                            current_pw_node = None;
-                                        }
-                                        bit_exact_status = None;
-                                        bit_exact_detail = None;
-                                        maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            warn!("pw-dump lookup error: {}", err);
+                // In-memory retry reconciliation against cached graph (no pw-dump polling on tick):
+                // retries transient pw-record spawn, virtual-sink route, or multi-stream pw-link failures.
+                if let Some(ref pw_snap) = cached_pw_graph {
+                    let needs_capture_retry = should_capture && active_pw.is_none();
+                    let needs_route_retry = config.stream.virtual_sink.enabled
+                        && config.stream.virtual_sink.auto_route
+                        && is_configured_target(&config, active_session.as_ref())
+                        && active_virtual_sink.is_some()
+                        && routed_stream.is_none()
+                        && current_pw_node
+                            .as_ref()
+                            .is_some_and(|n| n.is_app_stream());
+                    let needs_multi_relink_retry =
+                        matches!(active_pw.as_ref(), Some((ActivePwCapture::Multi(_), _)));
+                    if needs_capture_retry || needs_route_retry || needs_multi_relink_retry {
+                        let clock_mutated = reconcile_pw_graph(
+                            &config,
+                            recording_enabled,
+                            emitter.as_ref(),
+                            pw_snap,
+                            false,
+                            should_capture,
+                            &mut active_session,
+                            &mut active_pw,
+                            &mut current_pw_node,
+                            &mut multi_any_source_running,
+                            &mut current_clock,
+                            &mut bit_exact_status,
+                            &mut bit_exact_detail,
+                            &mut forced_clock_rate,
+                            &active_virtual_sink,
+                            &mut routed_stream,
+                        )
+                        .await;
+                        if clock_mutated {
+                            sync_cached_graph_clock(&mut cached_pw_graph, &current_clock);
                         }
                     }
                 }
@@ -3534,7 +3788,12 @@ async fn run_daemon_inner(
                     if let Some((pw, _)) = active_pw.take() {
                         pw.stop().await;
                     }
-                    maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
+                    maybe_restore_clock_rate(
+                        &mut current_clock,
+                        &mut forced_clock_rate,
+                        cached_pw_graph.as_mut(),
+                    )
+                    .await;
                 }
 
                 let still_capturing = active_session.as_ref().is_some_and(|s| {
@@ -3546,7 +3805,12 @@ async fn run_daemon_inner(
                             !s.manual && !s.skip_buffering && s.invalidated.is_none()
                         });
                     if !waiting_for_pause_resume {
-                        maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
+                        maybe_restore_clock_rate(
+                            &mut current_clock,
+                            &mut forced_clock_rate,
+                            cached_pw_graph.as_mut(),
+                        )
+                        .await;
                     }
                     if let Some(since) = paused_since
                         && since.elapsed() >= Duration::from_secs(config.audio.idle_timeout_secs)
@@ -3555,7 +3819,12 @@ async fn run_daemon_inner(
                             info!("Stopping pw-record after idle timeout");
                             pw.stop().await;
                         }
-                        maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
+                        maybe_restore_clock_rate(
+                            &mut current_clock,
+                            &mut forced_clock_rate,
+                            cached_pw_graph.as_mut(),
+                        )
+                        .await;
                     }
                 }
 
@@ -3582,6 +3851,9 @@ async fn run_daemon_inner(
     }
 
     SHUTTING_DOWN.store(true, Ordering::Relaxed);
+    if let Some(mon) = pw_monitor.take() {
+        mon.stop().await;
+    }
     pause_if_routed(&conn, active_bus.as_deref(), routed_stream.is_some()).await;
     if let Some((pw, _)) = active_pw.take() {
         pw.stop().await;
@@ -3607,10 +3879,523 @@ async fn run_daemon_inner(
     if let Some(lb) = active_loopback.take() {
         lb.stop().await;
     }
-    maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate).await;
+    maybe_restore_clock_rate(&mut current_clock, &mut forced_clock_rate, None).await;
     drain_save_tasks(&mut save_tasks, Duration::from_secs(30)).await;
 
     Ok(())
+}
+
+async fn resolve_cached_or_fetch_pw_graph(
+    cached_pw_graph: &mut Option<PwGraphSnapshot>,
+) -> Option<&PwGraphSnapshot> {
+    if cached_pw_graph.is_none() {
+        match PwGraphSnapshot::fetch_once().await {
+            Ok(snap) => *cached_pw_graph = Some(snap),
+            Err(err) => {
+                warn!(error = %err, "One-shot pw-dump fallback failed");
+                return None;
+            }
+        }
+    }
+    cached_pw_graph.as_ref()
+}
+
+fn sync_virtual_sink_from_graph(
+    config: &Config,
+    pw_snap: &PwGraphSnapshot,
+    active_loopback: Option<&PwLoopbackProcess>,
+    active_virtual_sink: &mut Option<PipeWireSink>,
+    routed_stream: &mut Option<(u32, u32)>,
+) {
+    let Some(lb) = active_loopback else {
+        return;
+    };
+    let found =
+        pw_snap.find_sink_by_name_for_owner(&config.stream.virtual_sink.sink_name, lb.pid());
+    if found.is_none() && active_virtual_sink.is_some() {
+        warn!(
+            sink_name = %config.stream.virtual_sink.sink_name,
+            "Virtual capture sink disappeared from PipeWire graph"
+        );
+        *routed_stream = None;
+    }
+    *active_virtual_sink = found;
+}
+
+fn effective_single_target<'a>(
+    config: &'a Config,
+    active_session: Option<&'a RecordingSession>,
+) -> &'a str {
+    match active_session {
+        Some(s) if s.manual => s
+            .sources
+            .first()
+            .map(|src| src.target.as_str())
+            .unwrap_or(config.stream.pipewire_target.as_str()),
+        _ => config.stream.pipewire_target.as_str(),
+    }
+}
+
+fn is_configured_target(config: &Config, active_session: Option<&RecordingSession>) -> bool {
+    if active_session.is_some_and(|s| s.manual && s.sources.len() > 1) {
+        return false;
+    }
+    effective_single_target(config, active_session).trim() == config.stream.pipewire_target.trim()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_pw_graph_event(
+    conn: &Connection,
+    active_bus: Option<&str>,
+    config: &Config,
+    recording_enabled: bool,
+    index: &Arc<Mutex<RecordedIndex>>,
+    emitter: Option<&IpcEmitter>,
+    last_emitted: &mut Option<IpcEvent>,
+    last_player: Option<&PlayerSnapshot>,
+    paused_since: Option<Instant>,
+    cached_pw_graph: &mut Option<PwGraphSnapshot>,
+    active_session: &mut Option<RecordingSession>,
+    active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
+    current_pw_node: &mut Option<PipeWireNode>,
+    multi_any_source_running: &mut Option<bool>,
+    current_clock: &mut PipeWireClockInfo,
+    bit_exact_status: &mut Option<BitExactStatus>,
+    bit_exact_detail: &mut Option<String>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
+    active_loopback: &mut Option<PwLoopbackProcess>,
+    active_virtual_sink: &mut Option<PipeWireSink>,
+    routed_stream: &mut Option<(u32, u32)>,
+    event: PwGraphEvent,
+) {
+    match event {
+        PwGraphEvent::Updated(update) => {
+            let changes = update.changes;
+            let pw_snap = update.snapshot;
+
+            if config.stream.virtual_sink.enabled && (changes.sinks || changes.initial) {
+                sync_virtual_sink_from_graph(
+                    config,
+                    &pw_snap,
+                    active_loopback.as_ref(),
+                    active_virtual_sink,
+                    routed_stream,
+                );
+            }
+
+            let should_capture = active_session.as_ref().is_some_and(|s| {
+                s.manual || (recording_enabled && !s.skip_buffering && paused_since.is_none())
+            });
+
+            let clock_mutated = reconcile_pw_graph(
+                config,
+                recording_enabled,
+                emitter,
+                &pw_snap,
+                changes.clock,
+                should_capture,
+                active_session,
+                active_pw,
+                current_pw_node,
+                multi_any_source_running,
+                current_clock,
+                bit_exact_status,
+                bit_exact_detail,
+                forced_clock_rate,
+                active_virtual_sink,
+                routed_stream,
+            )
+            .await;
+
+            *cached_pw_graph = Some(pw_snap);
+            if clock_mutated {
+                sync_cached_graph_clock(cached_pw_graph, current_clock);
+            }
+
+            // Keep virtual sink in sync when target channels/positions change or the sink vanished
+            if config.stream.virtual_sink.enabled {
+                let still_capturing = active_session.as_ref().is_some_and(|s| {
+                    s.manual || (recording_enabled && !s.skip_buffering && paused_since.is_none())
+                });
+                ensure_virtual_sink_running(
+                    conn,
+                    active_bus,
+                    config,
+                    current_pw_node.as_ref(),
+                    cached_pw_graph.as_ref(),
+                    still_capturing,
+                    active_loopback,
+                    active_virtual_sink,
+                    routed_stream,
+                )
+                .await;
+
+                let is_active_multi =
+                    matches!(active_pw.as_ref(), Some((ActivePwCapture::Multi(_), _)))
+                        || active_session
+                            .as_ref()
+                            .is_some_and(|s| s.manual && s.sources.len() > 1);
+                if !is_active_multi
+                    && is_configured_target(config, active_session.as_ref())
+                    && config.stream.virtual_sink.auto_route
+                    && routed_stream.is_none()
+                    && active_virtual_sink.is_some()
+                    && let Some(ref node) = *current_pw_node
+                    && node.is_app_stream()
+                {
+                    maybe_route_target_stream(config, node, active_virtual_sink, routed_stream)
+                        .await;
+                }
+            }
+        }
+        PwGraphEvent::Disconnected => {
+            warn!(
+                "PipeWire graph monitor disconnected; clearing cached graph state while reconnecting"
+            );
+            *cached_pw_graph = None;
+            *current_pw_node = None;
+            *multi_any_source_running = None;
+            *active_virtual_sink = None;
+            *routed_stream = None;
+            *bit_exact_status = None;
+            *bit_exact_detail = None;
+            *current_clock = PipeWireClockInfo::default();
+            maybe_restore_clock_rate(current_clock, forced_clock_rate, None).await;
+        }
+    }
+
+    emit_snapshot_if_changed(
+        emitter,
+        last_emitted,
+        config,
+        recording_enabled,
+        active_pw.is_some(),
+        last_player,
+        current_pw_node.as_ref(),
+        *multi_any_source_running,
+        bit_exact_status.as_ref(),
+        bit_exact_detail.as_deref(),
+        active_virtual_sink.as_ref(),
+        *routed_stream,
+        active_session.as_ref(),
+        paused_since,
+        index,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_pw_monitor_and_reconcile(
+    pw_monitor: &mut Option<PipeWireGraphMonitor>,
+    conn: &Connection,
+    active_bus: Option<&str>,
+    config: &Config,
+    recording_enabled: bool,
+    index: &Arc<Mutex<RecordedIndex>>,
+    emitter: Option<&IpcEmitter>,
+    last_emitted: &mut Option<IpcEvent>,
+    last_player: Option<&PlayerSnapshot>,
+    paused_since: Option<Instant>,
+    cached_pw_graph: &mut Option<PwGraphSnapshot>,
+    active_session: &mut Option<RecordingSession>,
+    active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
+    current_pw_node: &mut Option<PipeWireNode>,
+    multi_any_source_running: &mut Option<bool>,
+    current_clock: &mut PipeWireClockInfo,
+    bit_exact_status: &mut Option<BitExactStatus>,
+    bit_exact_detail: &mut Option<String>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
+    active_loopback: &mut Option<PwLoopbackProcess>,
+    active_virtual_sink: &mut Option<PipeWireSink>,
+    routed_stream: &mut Option<(u32, u32)>,
+) -> bool {
+    let Some(event) = pw_monitor.as_mut().and_then(|mon| mon.try_recv_latest()) else {
+        return false;
+    };
+    handle_pw_graph_event(
+        conn,
+        active_bus,
+        config,
+        recording_enabled,
+        index,
+        emitter,
+        last_emitted,
+        last_player,
+        paused_since,
+        cached_pw_graph,
+        active_session,
+        active_pw,
+        current_pw_node,
+        multi_any_source_running,
+        current_clock,
+        bit_exact_status,
+        bit_exact_detail,
+        forced_clock_rate,
+        active_loopback,
+        active_virtual_sink,
+        routed_stream,
+        event,
+    )
+    .await;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_pw_graph(
+    config: &Config,
+    recording_enabled: bool,
+    emitter: Option<&IpcEmitter>,
+    pw_snap: &PwGraphSnapshot,
+    clock_changed: bool,
+    should_capture: bool,
+    active_session: &mut Option<RecordingSession>,
+    active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
+    current_pw_node: &mut Option<PipeWireNode>,
+    multi_any_source_running: &mut Option<bool>,
+    current_clock: &mut PipeWireClockInfo,
+    bit_exact_status: &mut Option<BitExactStatus>,
+    bit_exact_detail: &mut Option<String>,
+    forced_clock_rate: &mut Option<ForcedClockRate>,
+    active_virtual_sink: &Option<PipeWireSink>,
+    routed_stream: &mut Option<(u32, u32)>,
+) -> bool {
+    let mut clock_mutated = false;
+    *current_clock = resolve_effective_clock(
+        &pw_snap.clock,
+        clock_changed,
+        forced_clock_rate,
+        Instant::now(),
+    );
+
+    let is_active_multi = matches!(active_pw.as_ref(), Some((ActivePwCapture::Multi(_), _)))
+        || active_session
+            .as_ref()
+            .is_some_and(|s| s.manual && s.sources.len() > 1);
+    if !is_active_multi {
+        *multi_any_source_running = None;
+    }
+
+    if is_active_multi {
+        // Multi-stream manual capture: keep the multi-channel pw-record alive
+        // and hot-relink any target app streams that restarted under a new node ID.
+        if let Some((ActivePwCapture::Multi(multi_pw), _)) = active_pw.as_mut() {
+            let relinked = multi_pw.relink_sources(pw_snap).await;
+            if relinked > 0
+                && let Some(session) = active_session.as_mut()
+            {
+                session.sources = multi_pw.sources.clone();
+            }
+            let (refreshed_node, any_running) =
+                refresh_multi_stream_node_state(&multi_pw.sources, &pw_snap.nodes);
+            *current_pw_node = refreshed_node;
+            *multi_any_source_running = Some(any_running);
+        } else if let Some(session) = active_session.as_ref() {
+            let (refreshed_node, any_running) =
+                refresh_multi_stream_node_state(&session.sources, &pw_snap.nodes);
+            *current_pw_node = refreshed_node;
+            *multi_any_source_running = Some(any_running);
+        }
+        return clock_mutated;
+    }
+
+    let poll_target = effective_single_target(config, active_session.as_ref()).to_string();
+    let configured_target = is_configured_target(config, active_session.as_ref());
+
+    match find_matching_node(&pw_snap.nodes, &poll_target) {
+        Some(node) => {
+            if configured_target
+                && node.is_app_stream()
+                && config.stream.virtual_sink.enabled
+                && config.stream.virtual_sink.auto_route
+            {
+                maybe_route_target_stream(config, &node, active_virtual_sink, routed_stream).await;
+            }
+
+            let negotiated_spec = negotiate_pcm_spec(config, Some(&node), Some(current_clock));
+
+            if should_capture {
+                let is_manual = active_session.as_ref().is_some_and(|s| s.manual);
+                let mut volume_invalidated = false;
+                if !is_manual && node.is_app_stream() && config.stream.enforce_unity_volume {
+                    let shielded = active_session.as_mut().is_some_and(|session| {
+                        check_unity_volume_propagation_grace(
+                            &mut session.unity_volume_enforced,
+                            &node,
+                            Instant::now(),
+                        )
+                    });
+                    if !node.is_unity_volume() && !shielded {
+                        if active_pw.is_some() {
+                            if let Some(session) = active_session.as_mut() {
+                                warn!(
+                                    title = %session.meta.title,
+                                    node_volume = %node.display_volume(),
+                                    "Invalidating take: PipeWire stream volume attenuated/muted"
+                                );
+                                session.invalidate(InvalidationReason::VolumeAttenuated);
+                                volume_invalidated = true;
+                            }
+                        } else {
+                            match enforce_node_unity_volume(&node).await {
+                                Ok(()) => {
+                                    if let Some(session) = active_session.as_mut() {
+                                        session.unity_volume_enforced =
+                                            Some((node.id, node.serial, Instant::now()));
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!("Failed setting unity volume on PipeWire node: {}", err);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if volume_invalidated {
+                    if let Some((pw, _)) = active_pw.take() {
+                        pw.stop().await;
+                    }
+                    clock_mutated |=
+                        maybe_restore_clock_rate(current_clock, forced_clock_rate, None).await;
+                    let (st_opt, detail_opt) =
+                        audit_bit_exact(config, Some(&node), &negotiated_spec, current_clock);
+                    *bit_exact_status = st_opt;
+                    *bit_exact_detail = detail_opt;
+                    *current_pw_node = Some(node);
+                } else {
+                    clock_mutated |= maybe_match_clock_rate(
+                        config,
+                        &node,
+                        current_clock,
+                        forced_clock_rate,
+                        None,
+                    )
+                    .await;
+
+                    // Lock the format once a take is well underway so raw PCM bytes stay homogeneous,
+                    // while seamlessly adopting native rate/format transitions between or at track start.
+                    let capture_spec = match active_session.as_ref() {
+                        Some(session) if session.manual && !session.pcm.is_empty() => {
+                            session.pcm.spec.clone()
+                        }
+                        Some(session)
+                            if !session.manual
+                                && !session.pcm.is_empty()
+                                && !session.just_started() =>
+                        {
+                            session.pcm.spec.clone()
+                        }
+                        _ => negotiated_spec.clone(),
+                    };
+
+                    let (st_opt, detail_opt) =
+                        audit_bit_exact(config, Some(&node), &capture_spec, current_clock);
+                    *bit_exact_status = st_opt.clone();
+                    *bit_exact_detail = detail_opt.clone();
+
+                    let effective_status = st_opt.unwrap_or(BitExactStatus::Unverified);
+                    let mut strict_invalidated = false;
+                    if let Some(session) = active_session.as_mut() {
+                        if !same_single_capture_spec(&session.pcm.spec, &capture_spec) {
+                            info!(
+                                title = %session.meta.title,
+                                old_rate = session.pcm.spec.sample_rate,
+                                new_rate = capture_spec.sample_rate,
+                                old_fmt = %session.pcm.spec.format,
+                                new_fmt = %capture_spec.format,
+                                "Detected native stream format change; updating session PcmSpec"
+                            );
+                            session.reset_spec(capture_spec.clone(), effective_status.clone());
+                            if session.manual {
+                                session.sources = vec![build_single_channel_source(
+                                    &poll_target,
+                                    &node,
+                                    &pw_snap.ports,
+                                    &capture_spec,
+                                )];
+                            }
+                        } else if !capture_spec.channel_positions.is_empty() {
+                            session.pcm.spec.channel_positions =
+                                capture_spec.channel_positions.clone();
+                        }
+
+                        strict_invalidated = update_session_bit_exact_on_poll(
+                            session,
+                            &node,
+                            &effective_status,
+                            detail_opt.as_deref(),
+                            config,
+                            recording_enabled,
+                        );
+                    }
+
+                    if !strict_invalidated {
+                        let needs_respawn = active_pw
+                            .as_ref()
+                            .is_none_or(|(pw, _)| !pw.matches_single(node.serial, &capture_spec));
+
+                        if needs_respawn {
+                            let spawned = spawn_pw_record_for_node(
+                                config,
+                                &node,
+                                capture_spec,
+                                &effective_status,
+                                active_pw,
+                                emitter,
+                                "Attached pw-record to PipeWire stream",
+                            )
+                            .await;
+                            if spawned {
+                                *current_pw_node = Some(node);
+                            } else {
+                                clock_mutated |= maybe_restore_clock_rate(
+                                    current_clock,
+                                    forced_clock_rate,
+                                    None,
+                                )
+                                .await;
+                            }
+                        } else {
+                            *current_pw_node = Some(node);
+                        }
+                    } else {
+                        clock_mutated |=
+                            maybe_restore_clock_rate(current_clock, forced_clock_rate, None).await;
+                        *current_pw_node = Some(node);
+                    }
+                }
+            } else {
+                let (st_opt, detail_opt) =
+                    audit_bit_exact(config, Some(&node), &negotiated_spec, current_clock);
+                *bit_exact_status = st_opt;
+                *bit_exact_detail = detail_opt;
+                *current_pw_node = Some(node);
+            }
+        }
+        None => {
+            if let Some((pw, _)) = active_pw.take() {
+                debug!(
+                    target = %poll_target,
+                    "Stopping pw-record because target PipeWire node disappeared"
+                );
+                pw.stop().await;
+            }
+            if configured_target {
+                *routed_stream = None;
+            }
+            if current_pw_node.is_some() {
+                debug!(
+                    target = %poll_target,
+                    "PipeWire output stream not currently present"
+                );
+                *current_pw_node = None;
+            }
+            *bit_exact_status = None;
+            *bit_exact_detail = None;
+            clock_mutated |= maybe_restore_clock_rate(current_clock, forced_clock_rate, None).await;
+        }
+    }
+    clock_mutated
 }
 
 async fn wait_for_shutdown_signal() {
@@ -3656,6 +4441,7 @@ async fn ensure_virtual_sink_running(
     active_bus: Option<&str>,
     config: &Config,
     current_pw_node: Option<&PipeWireNode>,
+    cached_pw_graph: Option<&PwGraphSnapshot>,
     active_recording: bool,
     active_loopback: &mut Option<PwLoopbackProcess>,
     active_virtual_sink: &mut Option<PipeWireSink>,
@@ -3690,12 +4476,9 @@ async fn ensure_virtual_sink_running(
     if !needs_spawn {
         if active_virtual_sink.is_none()
             && let Some(lb) = active_loopback.as_ref()
-            && let Some(sink) = wait_for_virtual_sink(
-                &config.stream.virtual_sink.sink_name,
-                lb.pid(),
-                Duration::ZERO,
-            )
-            .await
+            && let Some(sink) = cached_pw_graph.and_then(|snap| {
+                snap.find_sink_by_name_for_owner(&config.stream.virtual_sink.sink_name, lb.pid())
+            })
         {
             *active_virtual_sink = Some(sink);
         }
@@ -3858,6 +4641,7 @@ async fn handle_snapshot(
     enrichment_client: &Arc<EnrichmentClient>,
     save_tasks: &mut JoinSet<()>,
     emitter: Option<&IpcEmitter>,
+    cached_pw_graph: &mut Option<PwGraphSnapshot>,
     current_pw_node: &mut Option<PipeWireNode>,
     current_clock: &mut PipeWireClockInfo,
     bit_exact_status: &mut Option<BitExactStatus>,
@@ -3914,9 +4698,15 @@ async fn handle_snapshot(
                             }
                             if active_pw.is_none() {
                                 if !config.stream.pipewire_target.trim().is_empty()
-                                    && let Ok(pw_snap) = query_pipewire_snapshot().await
+                                    && let Some(pw_snap) =
+                                        resolve_cached_or_fetch_pw_graph(cached_pw_graph).await
                                 {
-                                    *current_clock = pw_snap.clock;
+                                    *current_clock = resolve_effective_clock(
+                                        &pw_snap.clock,
+                                        false,
+                                        forced_clock_rate,
+                                        Instant::now(),
+                                    );
                                     *current_pw_node = find_matching_node(
                                         &pw_snap.nodes,
                                         &config.stream.pipewire_target,
@@ -3928,6 +4718,7 @@ async fn handle_snapshot(
                                         node,
                                         current_clock,
                                         forced_clock_rate,
+                                        cached_pw_graph.as_mut(),
                                     )
                                     .await;
                                     let spawned = spawn_pw_record_for_node(
@@ -3941,8 +4732,12 @@ async fn handle_snapshot(
                                     )
                                     .await;
                                     if !spawned {
-                                        maybe_restore_clock_rate(current_clock, forced_clock_rate)
-                                            .await;
+                                        maybe_restore_clock_rate(
+                                            current_clock,
+                                            forced_clock_rate,
+                                            cached_pw_graph.as_mut(),
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -3967,15 +4762,21 @@ async fn handle_snapshot(
                 }
             }
 
-            // Refresh PipeWire node & clock metadata on track start so format/rate changes are caught immediately
+            // Refresh PipeWire node & clock metadata on track start from the live graph cache
             if !config.stream.pipewire_target.trim().is_empty()
-                && let Ok(pw_snap) = query_pipewire_snapshot().await
+                && let Some(pw_snap) = resolve_cached_or_fetch_pw_graph(cached_pw_graph).await
             {
-                *current_clock = pw_snap.clock;
+                *current_clock = resolve_effective_clock(
+                    &pw_snap.clock,
+                    false,
+                    forced_clock_rate,
+                    Instant::now(),
+                );
                 *current_pw_node =
                     find_matching_node(&pw_snap.nodes, &config.stream.pipewire_target);
             }
 
+            let mut unity_volume_enforced = None;
             if recording_enabled && config.stream.enforce_unity_volume {
                 if let Some(vol) = snap.volume
                     && (vol - 1.0).abs() > 0.015
@@ -3994,6 +4795,7 @@ async fn handle_snapshot(
                         warn!("Failed resetting PipeWire node volume to 100%: {}", err);
                     } else {
                         info!(node_id = node.id, "Reset PipeWire node volume to 100%");
+                        unity_volume_enforced = Some((node.id, node.serial, Instant::now()));
                     }
                 }
             }
@@ -4042,7 +4844,14 @@ async fn handle_snapshot(
                 && early_skip_reason.is_none()
                 && let Some(ref node) = *current_pw_node
             {
-                maybe_match_clock_rate(config, node, current_clock, forced_clock_rate).await;
+                maybe_match_clock_rate(
+                    config,
+                    node,
+                    current_clock,
+                    forced_clock_rate,
+                    cached_pw_graph.as_mut(),
+                )
+                .await;
             }
 
             let (st_opt, detail_opt) =
@@ -4067,7 +4876,12 @@ async fn handle_snapshot(
             });
 
             if !recording_enabled || skip_reason.is_some() {
-                maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
+                maybe_restore_clock_rate(
+                    current_clock,
+                    forced_clock_rate,
+                    cached_pw_graph.as_mut(),
+                )
+                .await;
             }
 
             // If pw-record is running with an incompatible spec (e.g. rate/bit-depth changed between tracks),
@@ -4104,7 +4918,12 @@ async fn handle_snapshot(
                 )
                 .await;
                 if !spawned {
-                    maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
+                    maybe_restore_clock_rate(
+                        current_clock,
+                        forced_clock_rate,
+                        cached_pw_graph.as_mut(),
+                    )
+                    .await;
                 }
             }
 
@@ -4143,6 +4962,7 @@ async fn handle_snapshot(
                     .silence_detection
                     .effective_threshold_db(),
             );
+            session.unity_volume_enforced = unity_volume_enforced;
             if !recording_enabled {
                 session.skip_buffering = true;
             }
@@ -4164,7 +4984,12 @@ async fn handle_snapshot(
                 };
                 info!(title = %session.meta.title, reason = %reason, "Skipping track");
                 session.invalidate(reason);
-                maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
+                maybe_restore_clock_rate(
+                    current_clock,
+                    forced_clock_rate,
+                    cached_pw_graph.as_mut(),
+                )
+                .await;
             }
             *active_session = Some(session);
         }
@@ -4846,6 +5671,7 @@ async fn start_manual_recording(
     last_player: &mut Option<PlayerSnapshot>,
     active_session: &mut Option<RecordingSession>,
     active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
+    cached_pw_graph: &mut Option<PwGraphSnapshot>,
     current_pw_node: &mut Option<PipeWireNode>,
     multi_any_source_running: &mut Option<bool>,
     current_clock: &mut PipeWireClockInfo,
@@ -4872,18 +5698,25 @@ async fn start_manual_recording(
     let effective_layout = requested_layout.unwrap_or(config.manual.layout);
     let custom_title = normalize_custom_title(requested_title.as_deref());
 
-    let pw_snap = match query_pipewire_snapshot().await {
-        Ok(snap) => snap,
-        Err(err) => {
-            let first = &targets[0];
-            warn!(target = %first, error = %err, "pw-dump lookup failed starting manual recording");
-            if let Some(em) = emitter {
-                em.emit_error(t!("error.target_not_active", target = first));
+    let pw_snap = match cached_pw_graph.clone() {
+        Some(snap) => snap,
+        None => match PwGraphSnapshot::fetch_once().await {
+            Ok(snap) => {
+                *cached_pw_graph = Some(snap.clone());
+                snap
             }
-            return;
-        }
+            Err(err) => {
+                let first = &targets[0];
+                warn!(target = %first, error = %err, "pw-dump lookup failed starting manual recording");
+                if let Some(em) = emitter {
+                    em.emit_error(t!("error.target_not_active", target = first));
+                }
+                return;
+            }
+        },
     };
-    *current_clock = pw_snap.clock.clone();
+    *current_clock =
+        resolve_effective_clock(&pw_snap.clock, false, forced_clock_rate, Instant::now());
 
     if targets.len() > 1 {
         let resolved = match resolve_multi_targets_in_snapshot(&targets, &pw_snap) {
@@ -4947,7 +5780,8 @@ async fn start_manual_recording(
                 old_pw.stop().await;
             }
 
-            maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
+            maybe_restore_clock_rate(current_clock, forced_clock_rate, cached_pw_graph.as_mut())
+                .await;
 
             let node_refs: Vec<&PipeWireNode> = resolved.iter().map(|(_, n, _)| n).collect();
             let spec = negotiate_multi_pcm_spec(
@@ -5061,7 +5895,14 @@ async fn start_manual_recording(
         .await;
     }
 
-    maybe_match_clock_rate(config, &node, current_clock, forced_clock_rate).await;
+    maybe_match_clock_rate(
+        config,
+        &node,
+        current_clock,
+        forced_clock_rate,
+        cached_pw_graph.as_mut(),
+    )
+    .await;
     let spec = negotiate_pcm_spec(config, Some(&node), Some(current_clock));
     let sources = vec![build_single_channel_source(
         target,
@@ -5099,7 +5940,7 @@ async fn start_manual_recording(
         )
         .await
     {
-        maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
+        maybe_restore_clock_rate(current_clock, forced_clock_rate, cached_pw_graph.as_mut()).await;
         return;
     }
 
@@ -5199,6 +6040,7 @@ async fn stop_manual_recording(
     enrichment_client: &Arc<EnrichmentClient>,
     save_tasks: &mut JoinSet<()>,
     emitter: Option<&IpcEmitter>,
+    cached_pw_graph: &mut Option<PwGraphSnapshot>,
     active_session: &mut Option<RecordingSession>,
     active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
     current_pw_node: &mut Option<PipeWireNode>,
@@ -5239,12 +6081,13 @@ async fn stop_manual_recording(
     if let Some((pw, _)) = active_pw.take() {
         pw.stop().await;
     }
-    maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
+    maybe_restore_clock_rate(current_clock, forced_clock_rate, cached_pw_graph.as_mut()).await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn cancel_manual_recording(
     config: &Config,
+    cached_pw_graph: &mut Option<PwGraphSnapshot>,
     active_session: &mut Option<RecordingSession>,
     active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
     current_pw_node: &mut Option<PipeWireNode>,
@@ -5280,7 +6123,7 @@ async fn cancel_manual_recording(
     if let Some((pw, _)) = active_pw.take() {
         pw.stop().await;
     }
-    maybe_restore_clock_rate(current_clock, forced_clock_rate).await;
+    maybe_restore_clock_rate(current_clock, forced_clock_rate, cached_pw_graph.as_mut()).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5376,7 +6219,7 @@ pub async fn run_manual_record_cli(
     let custom_title = normalize_custom_title(requested_title.as_deref());
 
     restore_clock_rate_left_by_crash().await;
-    let pw_snap = query_pipewire_snapshot().await?;
+    let pw_snap = PwGraphSnapshot::fetch_once().await?;
     let mut clock = pw_snap.clock.clone();
     let mut forced_clock_rate: Option<ForcedClockRate> = None;
 
@@ -5445,7 +6288,7 @@ pub async fn run_manual_record_cli(
                 single_target_plan(&config, &target, &node, &pw_snap.ports, &clock, layout);
             check_multi_stream_plan_requirements(plan)?;
 
-            maybe_match_clock_rate(&config, &node, &mut clock, &mut forced_clock_rate).await;
+            maybe_match_clock_rate(&config, &node, &mut clock, &mut forced_clock_rate, None).await;
             let spec = negotiate_pcm_spec(&config, Some(&node), Some(&clock));
             let sources = vec![build_single_channel_source(
                 &target,
@@ -5457,7 +6300,7 @@ pub async fn run_manual_record_cli(
             let (pw, rx) = match PwRecorderProcess::spawn(&node, spec.clone()).await {
                 Ok(v) => v,
                 Err(err) => {
-                    maybe_restore_clock_rate(&mut clock, &mut forced_clock_rate).await;
+                    maybe_restore_clock_rate(&mut clock, &mut forced_clock_rate, None).await;
                     return Err(err);
                 }
             };
@@ -5536,11 +6379,12 @@ pub async fn run_manual_record_cli(
     };
     tokio::pin!(duration_sleep);
 
-    let mut relink_tick = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_secs(1),
-        Duration::from_secs(1),
-    );
+    let is_multi = matches!(capture, ActivePwCapture::Multi(_));
+    let mut pw_monitor = is_multi.then(PipeWireGraphMonitor::spawn);
+    let mut cached_pw_graph: Option<PwGraphSnapshot> = None;
+    let mut relink_tick = tokio::time::interval(Duration::from_secs(1));
     relink_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    relink_tick.reset();
 
     loop {
         tokio::select! {
@@ -5574,11 +6418,53 @@ pub async fn run_manual_record_cli(
                     }
                 }
             }
-            _ = relink_tick.tick() => {
-                if let ActivePwCapture::Multi(ref mut multi_pw) = capture
-                    && let Ok(snap) = query_pipewire_snapshot().await
+            pw_event_opt = async {
+                match pw_monitor.as_mut() {
+                    Some(mon) => mon.recv_latest().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match pw_event_opt {
+                    Some(PwGraphEvent::Updated(update)) => {
+                        let should_relink = update.changes.nodes
+                            || update.changes.ports
+                            || update.changes.links
+                            || update.changes.initial;
+                        cached_pw_graph = Some(update.snapshot);
+                        if let (ActivePwCapture::Multi(multi_pw), Some(snap)) =
+                            (&mut capture, cached_pw_graph.as_ref())
+                            && should_relink
+                        {
+                            let relinked = multi_pw.relink_sources(snap).await;
+                            if relinked > 0 {
+                                sources = multi_pw.sources.clone();
+                            }
+                        }
+                    }
+                    Some(PwGraphEvent::Disconnected) => {
+                        warn!(
+                            "PipeWire graph monitor disconnected during multi-stream capture; clearing cached graph while reconnecting"
+                        );
+                        cached_pw_graph = None;
+                    }
+                    None => {
+                        warn!("PipeWire graph monitor channel closed during multi-stream capture; respawning");
+                        cached_pw_graph = None;
+                        pw_monitor = Some(PipeWireGraphMonitor::spawn());
+                    }
+                }
+            }
+            _ = async {
+                if is_multi {
+                    relink_tick.tick().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if let (ActivePwCapture::Multi(multi_pw), Some(snap)) =
+                    (&mut capture, cached_pw_graph.as_ref())
                 {
-                    let relinked = multi_pw.relink_sources(&snap).await;
+                    let relinked = multi_pw.relink_sources(snap).await;
                     if relinked > 0 {
                         sources = multi_pw.sources.clone();
                     }
@@ -5587,8 +6473,11 @@ pub async fn run_manual_record_cli(
         }
     }
 
+    if let Some(mon) = pw_monitor.take() {
+        mon.stop().await;
+    }
     capture.stop().await;
-    maybe_restore_clock_rate(&mut clock, &mut forced_clock_rate).await;
+    maybe_restore_clock_rate(&mut clock, &mut forced_clock_rate, None).await;
 
     let captured_ms = pcm.duration_ms();
     if pcm.is_empty() || captured_ms == 0 {
@@ -7287,23 +8176,15 @@ mod tests {
             allowed_rates: vec![48_000],
             force_rate: Some(96_000),
         };
-        let mut forced = Some(ForcedClockRate {
-            applied: 96_000,
-            previous: 48_000,
-        });
+        let initial_forced = ForcedClockRate::new(96_000, 48_000);
+        let mut forced = Some(initial_forced);
 
         // Transient error must keep forced_clock_rate and clock.force_rate intact so later ticks/shutdown retry
         restore_clock_rate_with(&mut clock, &mut forced, |_rate| async {
             anyhow::bail!("pipewire busy");
         })
         .await;
-        assert_eq!(
-            forced,
-            Some(ForcedClockRate {
-                applied: 96_000,
-                previous: 48_000,
-            })
-        );
+        assert_eq!(forced, Some(initial_forced));
         assert_eq!(clock.force_rate, Some(96_000));
 
         // Retry succeeds and restores the prior 48000 Hz value (not hardcoded 0) on both PipeWire and cached clock
@@ -7319,14 +8200,197 @@ mod tests {
 
         // Restoring to previous == 0 clears cached clock.force_rate to None so future allows_rate checks stay accurate
         clock.force_rate = Some(44_100);
-        let mut forced_zero = Some(ForcedClockRate {
-            applied: 44_100,
-            previous: 0,
-        });
+        let mut forced_zero = Some(ForcedClockRate::new(44_100, 0));
         restore_clock_rate_with(&mut clock, &mut forced_zero, |_rate| async { Ok(()) }).await;
         assert_eq!(forced_zero, None);
         assert_eq!(clock.force_rate, None);
         assert!(!clock.allows_rate(44_100));
+    }
+
+    #[test]
+    fn resolve_effective_clock_shields_pre_propagation_frames_and_trusts_clock_updates() {
+        let applied_at = Instant::now();
+        let mut forced = Some(ForcedClockRate {
+            applied: 96_000,
+            previous: 0,
+            applied_at,
+            confirmed: false,
+        });
+        let stale_snap_clock = PipeWireClockInfo {
+            rate: Some(48_000),
+            allowed_rates: vec![48_000],
+            force_rate: None,
+        };
+
+        // Non-clock frame arriving within grace window preserves applied force_rate
+        let shielded = resolve_effective_clock(
+            &stale_snap_clock,
+            false,
+            &mut forced,
+            applied_at + Duration::from_millis(200),
+        );
+        assert_eq!(shielded.force_rate, Some(96_000));
+        assert!(!forced.unwrap().confirmed);
+
+        // Once grace window expires without a clock update, trust the real graph clock
+        let expired = resolve_effective_clock(
+            &stale_snap_clock,
+            false,
+            &mut forced,
+            applied_at + FORCED_CLOCK_PROPAGATION_GRACE + Duration::from_millis(1),
+        );
+        assert_eq!(expired.force_rate, None);
+
+        // When a real clock update arrives matching applied, it marks confirmed=true
+        let confirmed_snap_clock = PipeWireClockInfo {
+            rate: Some(48_000),
+            allowed_rates: vec![48_000],
+            force_rate: Some(96_000),
+        };
+        let confirmed = resolve_effective_clock(
+            &confirmed_snap_clock,
+            true,
+            &mut forced,
+            applied_at + Duration::from_millis(100),
+        );
+        assert_eq!(confirmed.force_rate, Some(96_000));
+        assert!(forced.unwrap().confirmed);
+
+        // Subsequent external clock change (even within original grace window) is trusted immediately
+        let tampered_snap_clock = PipeWireClockInfo {
+            rate: Some(48_000),
+            allowed_rates: vec![48_000],
+            force_rate: Some(44_100),
+        };
+        let tampered = resolve_effective_clock(
+            &tampered_snap_clock,
+            true,
+            &mut forced,
+            applied_at + Duration::from_millis(300),
+        );
+        assert_eq!(tampered.force_rate, Some(44_100));
+
+        // Follow-up non-clock frame after confirmation does not resurrect the old forced rate
+        let follow_up = resolve_effective_clock(
+            &tampered_snap_clock,
+            false,
+            &mut forced,
+            applied_at + Duration::from_millis(400),
+        );
+        assert_eq!(follow_up.force_rate, Some(44_100));
+    }
+
+    #[test]
+    fn is_configured_target_excludes_unrelated_manual_and_multi_stream_sessions() {
+        let mut cfg = Config::default();
+        cfg.stream.pipewire_target = "spotify".to_string();
+
+        // Idle (no session) -> configured target
+        assert!(is_configured_target(&cfg, None));
+
+        // Auto session -> configured target
+        let spec = PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16);
+        let auto_session = RecordingSession::new(
+            test_meta(120_000),
+            spec.clone(),
+            BitExactStatus::Verified,
+            0,
+            0,
+            None,
+            -60.0,
+        );
+        assert!(is_configured_target(&cfg, Some(&auto_session)));
+
+        let mk_src = |target: &str, ch: Vec<u16>| ChannelSource {
+            target: target.to_string(),
+            node_id: 1,
+            serial: 1,
+            display_name: target.to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            channel_indices: ch,
+            channel_names: vec!["FL".to_string(), "FR".to_string()],
+        };
+
+        // Single-stream manual recording of the configured target -> true
+        let manual_same = RecordingSession::new_manual_multi(
+            test_meta(0),
+            false,
+            false,
+            spec.clone(),
+            BitExactStatus::Unverified,
+            -60.0,
+            vec![mk_src("spotify", vec![0, 1])],
+            None,
+        );
+        assert!(is_configured_target(&cfg, Some(&manual_same)));
+
+        // Single-stream manual recording of an unrelated target -> false (must not hijack!)
+        let manual_other = RecordingSession::new_manual_multi(
+            test_meta(0),
+            false,
+            false,
+            spec.clone(),
+            BitExactStatus::Unverified,
+            -60.0,
+            vec![mk_src("firefox", vec![0, 1])],
+            None,
+        );
+        assert!(!is_configured_target(&cfg, Some(&manual_other)));
+
+        // Multi-stream manual recording even when first source matches configured target -> false
+        let manual_multi = RecordingSession::new_manual_multi(
+            test_meta(0),
+            false,
+            false,
+            spec,
+            BitExactStatus::Unverified,
+            -60.0,
+            vec![mk_src("spotify", vec![0, 1]), mk_src("mic", vec![2])],
+            None,
+        );
+        assert!(!is_configured_target(&cfg, Some(&manual_multi)));
+    }
+
+    #[test]
+    fn unity_volume_propagation_grace_shields_until_confirmed_or_expired() {
+        let enforced_at = Instant::now();
+        let mut node = test_pw_node(NodeState::Running);
+        node.channel_volumes = vec![0.5, 0.5];
+        let mut enforced = Some((node.id, node.serial, enforced_at));
+
+        // Pre-propagation frame within grace window is shielded
+        assert!(check_unity_volume_propagation_grace(
+            &mut enforced,
+            &node,
+            enforced_at + Duration::from_millis(200),
+        ));
+        assert!(enforced.is_some());
+
+        // Once unity volume is observed, grace clears immediately
+        let mut unity_node = node.clone();
+        unity_node.channel_volumes = vec![1.0, 1.0];
+        assert!(!check_unity_volume_propagation_grace(
+            &mut enforced,
+            &unity_node,
+            enforced_at + Duration::from_millis(300),
+        ));
+        assert!(enforced.is_none());
+
+        // Subsequent attenuation (even within original grace window) is NOT shielded
+        assert!(!check_unity_volume_propagation_grace(
+            &mut enforced,
+            &node,
+            enforced_at + Duration::from_millis(400),
+        ));
+
+        // Expired grace window stops shielding even if unity volume was never observed
+        let mut enforced_expired = Some((node.id, node.serial, enforced_at));
+        assert!(!check_unity_volume_propagation_grace(
+            &mut enforced_expired,
+            &node,
+            enforced_at + UNITY_VOLUME_PROPAGATION_GRACE + Duration::from_millis(1),
+        ));
+        assert!(enforced_expired.is_none());
     }
 
     fn test_pw_node(state: NodeState) -> PipeWireNode {
@@ -8286,6 +9350,7 @@ mod tests {
             ],
             links: Vec::new(),
             clock: PipeWireClockInfo::default(),
+            ..Default::default()
         };
 
         // Two target aliases pointing to the same node deduplicate to a single entry

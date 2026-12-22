@@ -589,6 +589,7 @@ impl IpcEmitter {
         }
     }
 
+    #[cfg(test)]
     pub fn has_subscribers(&self) -> bool {
         self.broadcast_tx.receiver_count() > 0
     }
