@@ -1106,7 +1106,9 @@ mod tests {
 
         // 2. Client writes command to stdin -> daemon receives it
         stdin_tx
-            .send(Ok("{\"cmd\":\"set_enabled\",\"enabled\":false}\n".to_string()))
+            .send(Ok(
+                "{\"cmd\":\"set_enabled\",\"enabled\":false}\n".to_string()
+            ))
             .await
             .unwrap();
         let received = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())

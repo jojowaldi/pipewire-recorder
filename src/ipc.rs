@@ -2341,7 +2341,9 @@ mod tests {
 
         // Clearing direct_tx via scoped_for_client(None) broadcasts immediately.
         let (live_tx, mut live_rx) = mpsc::unbounded_channel();
-        let cleared = emitter.scoped_for_client(Some(live_tx)).scoped_for_client(None);
+        let cleared = emitter
+            .scoped_for_client(Some(live_tx))
+            .scoped_for_client(None);
         cleared.emit_error("broadcast save failure");
         assert!(live_rx.try_recv().is_err());
         let line = broadcast_rx
