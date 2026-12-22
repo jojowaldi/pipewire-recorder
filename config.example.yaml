@@ -140,3 +140,10 @@ manual:
   default_targets: []
   # separate_channels (default), multi_track (.mka), or mix_down
   layout: "separate_channels"
+
+# Unix domain socket IPC server (used by `pipewire-recorder ctl` and desktop shell plugins)
+ipc:
+  # Listen on a Unix domain socket in addition to stdio (for both `run` and `run --ipc`)
+  enable_socket: true
+  # Custom socket path (null = $XDG_RUNTIME_DIR/pipewire-recorder.sock, fallback /tmp/pipewire-recorder-<uid>/pipewire-recorder.sock)
+  socket_path: null

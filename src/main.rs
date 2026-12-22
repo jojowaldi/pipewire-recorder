@@ -1,5 +1,6 @@
 mod audio;
 mod config;
+mod ctl_cmd;
 mod enrich_cmd;
 mod enrichment;
 mod index;
@@ -19,7 +20,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::audio::negotiate_pcm_spec;
 use crate::config::{
-    Config, ConfigFormat, MultiStreamLayout, OutputFormat, normalize_language, pick_language,
+    Config, ConfigFormat, IpcConfig, MultiStreamLayout, OutputFormat, expand_path,
+    normalize_language, pick_language,
 };
 use crate::index::RecordedIndex;
 use crate::mpris::{
@@ -27,9 +29,8 @@ use crate::mpris::{
     resolve_bus_pid,
 };
 use crate::pipewire::{
-    CAPTURE_SINK_ROLE, evaluate_bit_exact_status, find_matching_node,
-    find_matching_node_for_player, find_sink_by_name, list_audio_output_streams, list_audio_sinks,
-    list_loopback_playback_nodes, query_pipewire_snapshot,
+    CAPTURE_SINK_ROLE, PwGraphSnapshot, evaluate_bit_exact_status, find_matching_node,
+    find_matching_node_for_player,
 };
 use crate::tagger::check_format_requirements;
 
@@ -192,6 +193,20 @@ enum Commands {
         /// Start with recording paused (can be enabled later via IPC)
         #[arg(long)]
         paused: bool,
+        /// Disable the Unix domain socket IPC server for this run
+        #[arg(long, conflicts_with = "socket")]
+        no_socket: bool,
+        /// Override the Unix domain socket path for this run
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Control a running pipewire-recorder daemon via its Unix domain socket
+    Ctl {
+        /// Explicit Unix domain socket path (defaults to config ipc.socket_path or $XDG_RUNTIME_DIR/pipewire-recorder.sock)
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+        #[command(subcommand)]
+        action: ctl_cmd::CtlAction,
     },
     /// Record one or more PipeWire targets directly into a single file (Ctrl+C or --duration to stop)
     Record {
@@ -314,11 +329,14 @@ async fn main() -> Result<()> {
     };
     let cli = Cli::parse();
 
-    let is_ipc = matches!(cli.command, Some(Commands::Run { ipc: true, .. }));
+    let logs_to_stderr = matches!(
+        cli.command,
+        Some(Commands::Run { ipc: true, .. }) | Some(Commands::Ctl { .. })
+    );
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(max_level)
         .with_target(false);
-    if is_ipc {
+    if logs_to_stderr {
         subscriber.with_writer(std::io::stderr).init();
     } else {
         subscriber.init();
@@ -349,6 +367,22 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Some(Commands::ListStreams) => return cmd_list_streams().await,
+        Some(Commands::Ctl { socket, action }) => {
+            let socket_path = match socket {
+                Some(path) => expand_path(path.to_string_lossy().as_ref()),
+                None => match Config::load_existing_if_present(cli.config.as_deref())? {
+                    Some((cfg, _)) => cfg.ipc.effective_socket_path(),
+                    None => IpcConfig::default().effective_socket_path(),
+                },
+            };
+            return ctl_cmd::run_ctl_command(
+                &socket_path,
+                action.clone(),
+                cli.player.as_deref(),
+                cli.pipewire_target.as_deref(),
+            )
+            .await;
+        }
         _ => {}
     }
 
@@ -412,16 +446,30 @@ async fn main() -> Result<()> {
     match cli.command.unwrap_or(Commands::Run {
         ipc: false,
         paused: false,
+        no_socket: false,
+        socket: None,
     }) {
-        Commands::Run { ipc: true, paused } => {
+        Commands::Run {
+            ipc,
+            paused,
+            no_socket,
+            socket,
+        } => {
+            if no_socket {
+                cfg.ipc.enable_socket = false;
+            }
+            if let Some(path) = socket {
+                cfg.ipc.enable_socket = true;
+                cfg.ipc.socket_path = Some(path.to_string_lossy().into_owned());
+            }
             check_format_requirements(cfg.audio.format)?;
-            recorder::run_daemon_ipc(cfg, cfg_path, !paused).await
-        }
-        Commands::Run { ipc: false, .. } => {
-            check_format_requirements(cfg.audio.format)?;
-            // IPC mode may start without a target and receive one via `set_target` / `set_auto_follow`.
-            cfg.validate_run_target(&cfg_path)?;
-            recorder::run_daemon(cfg, cfg_path).await
+            if ipc {
+                recorder::run_daemon_ipc(cfg, cfg_path, !paused).await
+            } else {
+                // IPC mode may start without a target and receive one via `set_target` / `set_auto_follow`.
+                cfg.validate_run_target(&cfg_path)?;
+                recorder::run_daemon(cfg, cfg_path, !paused).await
+            }
         }
         Commands::Record {
             targets,
@@ -480,7 +528,9 @@ async fn main() -> Result<()> {
             split_cmd::run_split_command(&opts).map(|_| ())
         }
         Commands::Format { format, bitrate } => cmd_format(&cfg, &cfg_path, format, bitrate),
-        Commands::ListStreams | Commands::InitConfig { .. } => unreachable!(),
+        Commands::ListStreams | Commands::InitConfig { .. } | Commands::Ctl { .. } => {
+            unreachable!()
+        }
         Commands::Status => cmd_status(&cfg, &cfg_path).await,
         Commands::List => cmd_list(&cfg),
         Commands::VerifyIndex => cmd_verify_index(&cfg),
@@ -603,12 +653,12 @@ async fn cmd_list_streams() -> Result<()> {
     }
 
     println!("\n=== Active PipeWire Audio Targets (pw-dump) ===");
-    match list_audio_output_streams().await {
-        Ok(nodes) => {
-            if nodes.is_empty() {
+    match PwGraphSnapshot::fetch_once().await {
+        Ok(pw_snap) => {
+            if pw_snap.nodes.is_empty() {
                 println!("  (none active)");
             } else {
-                for node in nodes {
+                for node in &pw_snap.nodes {
                     println!(
                         "  - serial: {:<5} id: {:<4} state: {:<9} fmt: {:<22} class: {:<20} app: {:<18} binary: {:<14} node: {:<18} media: {:<16} vol: {}",
                         node.serial,
@@ -624,40 +674,38 @@ async fn cmd_list_streams() -> Result<()> {
                     );
                 }
             }
+
+            let virtual_sinks: Vec<_> = pw_snap
+                .sinks
+                .iter()
+                .filter(|s| s.recorder_role.as_deref() == Some(CAPTURE_SINK_ROLE))
+                .collect();
+            if !virtual_sinks.is_empty() || !pw_snap.loopbacks.is_empty() {
+                println!("\n=== Active PipeWire Recorder Virtual Sink / Loopback ===");
+                for sink in virtual_sinks {
+                    println!(
+                        "  - capture sink  : serial: {:<5} id: {:<4} node: {:<28} desc: \"{}\" vol: {}",
+                        sink.serial,
+                        sink.id,
+                        sink.node_name,
+                        sink.description,
+                        sink.display_volume()
+                    );
+                }
+                for lb in &pw_snap.loopbacks {
+                    println!(
+                        "  - playback mixer: serial: {:<5} id: {:<4} node: {:<28} app: \"{}\" vol: {}",
+                        lb.serial,
+                        lb.id,
+                        lb.node_name,
+                        lb.app_name,
+                        lb.display_volume()
+                    );
+                }
+            }
         }
         Err(err) => {
             println!("  (unable to query pw-dump: {err})");
-        }
-    }
-
-    let virtual_sinks: Vec<_> = list_audio_sinks()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| s.recorder_role.as_deref() == Some(CAPTURE_SINK_ROLE))
-        .collect();
-    let loopbacks = list_loopback_playback_nodes().await.unwrap_or_default();
-    if !virtual_sinks.is_empty() || !loopbacks.is_empty() {
-        println!("\n=== Active PipeWire Recorder Virtual Sink / Loopback ===");
-        for sink in virtual_sinks {
-            println!(
-                "  - capture sink  : serial: {:<5} id: {:<4} node: {:<28} desc: \"{}\" vol: {}",
-                sink.serial,
-                sink.id,
-                sink.node_name,
-                sink.description,
-                sink.display_volume()
-            );
-        }
-        for lb in loopbacks {
-            println!(
-                "  - playback mixer: serial: {:<5} id: {:<4} node: {:<28} app: \"{}\" vol: {}",
-                lb.serial,
-                lb.id,
-                lb.node_name,
-                lb.app_name,
-                lb.display_volume()
-            );
         }
     }
 
@@ -788,6 +836,14 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
     } else {
         println!("Virtual sink        : disabled");
     }
+    if cfg.ipc.enable_socket {
+        println!(
+            "IPC Unix socket     : enabled ({})",
+            cfg.ipc.effective_socket_path().display()
+        );
+    } else {
+        println!("IPC Unix socket     : disabled");
+    }
 
     let mut matched_bus: Option<String> = None;
     let mut matched_pid: Option<u32> = None;
@@ -815,7 +871,8 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
         println!("Matched MPRIS bus   : (no D-Bus session available)");
     }
 
-    if let Ok(pw_snap) = query_pipewire_snapshot().await {
+    let pw_snap = PwGraphSnapshot::fetch_once().await;
+    if let Ok(ref pw_snap) = pw_snap {
         println!("PipeWire clock      : {}", pw_snap.clock.display_summary());
         let matched_node = if cfg.stream.auto_follow.enabled {
             matched_bus.as_deref().and_then(|bus| {
@@ -862,30 +919,32 @@ async fn cmd_status(cfg: &Config, cfg_path: &Path) -> Result<()> {
     }
 
     if cfg.stream.virtual_sink.enabled {
-        match find_sink_by_name(&cfg.stream.virtual_sink.sink_name).await {
-            Ok(Some(sink)) => println!(
-                "Active virtual sink : id={} serial={} node=\"{}\" vol={}",
-                sink.id,
-                sink.serial,
-                sink.node_name,
-                sink.display_volume()
-            ),
-            Ok(None) => println!("Active virtual sink : (not currently active)"),
-            Err(_) => println!("Active virtual sink : (pw-dump unavailable)"),
-        }
-        if let Ok(playbacks) = list_loopback_playback_nodes().await {
-            let expected_node = cfg.stream.virtual_sink.playback_node_name();
-            if let Some(lb) = playbacks.into_iter().find(|n| n.node_name == expected_node) {
-                println!(
-                    "Loopback playback   : id={} serial={} mixer=\"{}\" vol={}",
-                    lb.id,
-                    lb.serial,
-                    lb.app_name,
-                    lb.display_volume()
-                );
-            } else {
-                println!("Loopback playback   : (not currently active)");
+        match pw_snap {
+            Ok(ref pw_snap) => {
+                match pw_snap.find_sink_by_name(&cfg.stream.virtual_sink.sink_name) {
+                    Some(sink) => println!(
+                        "Active virtual sink : id={} serial={} node=\"{}\" vol={}",
+                        sink.id,
+                        sink.serial,
+                        sink.node_name,
+                        sink.display_volume()
+                    ),
+                    None => println!("Active virtual sink : (not currently active)"),
+                }
+                let expected_node = cfg.stream.virtual_sink.playback_node_name();
+                if let Some(lb) = pw_snap.find_loopback_by_name(&expected_node) {
+                    println!(
+                        "Loopback playback   : id={} serial={} mixer=\"{}\" vol={}",
+                        lb.id,
+                        lb.serial,
+                        lb.app_name,
+                        lb.display_volume()
+                    );
+                } else {
+                    println!("Loopback playback   : (not currently active)");
+                }
             }
+            Err(_) => println!("Active virtual sink : (pw-dump unavailable)"),
         }
     }
 
@@ -1140,6 +1199,187 @@ mod tests {
             record_mix.command,
             Some(Commands::Record {
                 layout: Some(MultiStreamLayout::MixDown),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn cli_run_socket_and_ctl_subcommands_parse_cleanly() {
+        Cli::command().debug_assert();
+
+        let run_no_sock = Cli::try_parse_from(["pipewire-recorder", "run", "--no-socket"])
+            .expect("run --no-socket");
+        assert!(matches!(
+            run_no_sock.command,
+            Some(Commands::Run {
+                no_socket: true,
+                socket: None,
+                ..
+            })
+        ));
+
+        let run_sock = Cli::try_parse_from([
+            "pipewire-recorder",
+            "run",
+            "--ipc",
+            "--paused",
+            "--socket",
+            "/tmp/custom.sock",
+        ])
+        .expect("run --socket");
+        assert!(matches!(
+            run_sock.command,
+            Some(Commands::Run {
+                ipc: true,
+                paused: true,
+                no_socket: false,
+                socket: Some(ref p),
+            }) if p == Path::new("/tmp/custom.sock")
+        ));
+
+        // --no-socket and --socket conflict
+        assert!(
+            Cli::try_parse_from([
+                "pipewire-recorder",
+                "run",
+                "--no-socket",
+                "--socket",
+                "/tmp/a.sock"
+            ])
+            .is_err()
+        );
+
+        let ctl_status =
+            Cli::try_parse_from(["pipewire-recorder", "ctl", "status"]).expect("ctl status");
+        assert!(matches!(
+            ctl_status.command,
+            Some(Commands::Ctl {
+                socket: None,
+                action: ctl_cmd::CtlAction::Status { json: false },
+            })
+        ));
+
+        let ctl_status_json = Cli::try_parse_from([
+            "pipewire-recorder",
+            "ctl",
+            "--socket",
+            "/tmp/test.sock",
+            "status",
+            "--json",
+        ])
+        .expect("ctl --socket status --json");
+        assert!(matches!(
+            ctl_status_json.command,
+            Some(Commands::Ctl {
+                socket: Some(ref p),
+                action: ctl_cmd::CtlAction::Status { json: true },
+            }) if p == Path::new("/tmp/test.sock")
+        ));
+
+        // --socket also works after the ctl action
+        let ctl_pause = Cli::try_parse_from([
+            "pipewire-recorder",
+            "ctl",
+            "pause",
+            "--socket",
+            "/tmp/after.sock",
+        ])
+        .expect("ctl pause --socket");
+        assert!(matches!(
+            ctl_pause.command,
+            Some(Commands::Ctl {
+                socket: Some(ref p),
+                action: ctl_cmd::CtlAction::Pause,
+            }) if p == Path::new("/tmp/after.sock")
+        ));
+
+        for (subcmd, expected) in [
+            ("resume", ctl_cmd::CtlAction::Resume),
+            ("toggle", ctl_cmd::CtlAction::Toggle),
+            ("stop-manual", ctl_cmd::CtlAction::StopManual),
+            ("cancel-manual", ctl_cmd::CtlAction::CancelManual),
+            ("subscribe", ctl_cmd::CtlAction::Subscribe),
+            ("attach", ctl_cmd::CtlAction::Attach),
+        ] {
+            let parsed = Cli::try_parse_from(["pipewire-recorder", "ctl", subcmd])
+                .unwrap_or_else(|e| panic!("ctl {subcmd} failed: {e}"));
+            assert!(matches!(
+                parsed.command,
+                Some(Commands::Ctl {
+                    socket: None,
+                    ref action,
+                }) if *action == expected
+            ));
+        }
+
+        let toggle_manual = Cli::try_parse_from([
+            "pipewire-recorder",
+            "ctl",
+            "toggle-manual",
+            "--target",
+            "alsa_output.pci",
+            "--target",
+            "alsa_input.usb",
+            "--layout",
+            "multi-track",
+            "--title",
+            "Meeting",
+        ])
+        .expect("ctl toggle-manual");
+        assert!(matches!(
+            toggle_manual.command,
+            Some(Commands::Ctl {
+                action: ctl_cmd::CtlAction::ToggleManual {
+                    ref targets,
+                    layout: Some(MultiStreamLayout::MultiTrack),
+                    ref title,
+                },
+                ..
+            }) if targets == &vec!["alsa_output.pci".to_string(), "alsa_input.usb".to_string()]
+                && title.as_deref() == Some("Meeting")
+        ));
+
+        let start_manual = Cli::try_parse_from([
+            "pipewire-recorder",
+            "ctl",
+            "start-manual",
+            "--target",
+            "mic",
+            "--layout",
+            "mix-down",
+            "--title",
+            "Voice Memo",
+        ])
+        .expect("ctl start-manual");
+        assert!(matches!(
+            start_manual.command,
+            Some(Commands::Ctl {
+                action: ctl_cmd::CtlAction::StartManual {
+                    ref targets,
+                    layout: Some(MultiStreamLayout::MixDown),
+                    ref title,
+                },
+                ..
+            }) if targets == &vec!["mic".to_string()] && title.as_deref() == Some("Voice Memo")
+        ));
+
+        let set_target = Cli::try_parse_from([
+            "pipewire-recorder",
+            "ctl",
+            "set-target",
+            "--player",
+            "firefox",
+            "--pipewire-target",
+            "firefox",
+        ])
+        .expect("ctl set-target");
+        assert_eq!(set_target.player.as_deref(), Some("firefox"));
+        assert_eq!(set_target.pipewire_target.as_deref(), Some("firefox"));
+        assert!(matches!(
+            set_target.command,
+            Some(Commands::Ctl {
+                action: ctl_cmd::CtlAction::SetTarget,
                 ..
             })
         ));

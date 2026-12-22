@@ -74,5 +74,9 @@
   "manual": {
     "default_targets": [],
     "layout": "separate_channels"
+  },
+  "ipc": {
+    "enable_socket": true,
+    "socket_path": null
   }
 }
