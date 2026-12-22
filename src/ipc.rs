@@ -579,8 +579,8 @@ impl IpcEmitter {
         }
     }
 
-    /// Returns an emitter scoped to a single originating client so `emit_error` replies only to
-    /// that client instead of broadcasting to unrelated concurrent clients.
+    /// Returns an emitter scoped to a single originating client so direct replies (`emit_direct`
+    /// and `emit_error`) go only to that client instead of broadcasting to unrelated clients.
     pub fn scoped_for_client(&self, reply_tx: Option<mpsc::UnboundedSender<Arc<String>>>) -> Self {
         Self {
             broadcast_tx: self.broadcast_tx.clone(),
@@ -615,21 +615,30 @@ impl IpcEmitter {
         let _ = self.broadcast_tx.send(line);
     }
 
-    pub fn emit_error(&self, message: impl Into<String>) {
-        let event = IpcEvent::Error {
-            message: message.into(),
-        };
+    /// Emits an event directly to the scoped client when `direct_tx` is set, falling back to
+    /// broadcast if `direct_tx` is unset or the client has already disconnected.
+    pub fn emit_direct(&self, event: IpcEvent) {
         if let Some(ref tx) = self.direct_tx {
             match serde_json::to_string(&event) {
                 Ok(mut line) => {
                     line.push('\n');
-                    let _ = tx.send(Arc::new(line));
+                    if tx.send(Arc::new(line)).is_ok() {
+                        return;
+                    }
                 }
-                Err(err) => warn!(error = %err, "Failed serializing direct IPC error"),
+                Err(err) => {
+                    warn!(error = %err, "Failed serializing direct IPC event");
+                    return;
+                }
             }
-            return;
         }
         self.emit(event);
+    }
+
+    pub fn emit_error(&self, message: impl Into<String>) {
+        self.emit_direct(IpcEvent::Error {
+            message: message.into(),
+        });
     }
 
     /// Atomically retrieves the latest cached `Snapshot` (if any) and subscribes to subsequent
@@ -1172,6 +1181,7 @@ async fn spawn_ipc_server_with_capacity(
     if enable_stdio {
         let mut stdout_rx = emitter.subscribe();
         let mut stdout_shutdown_rx = shutdown_rx.clone();
+        let (stdio_reply_tx, mut stdio_reply_rx) = mpsc::unbounded_channel::<Arc<String>>();
         tokio::spawn(async move {
             let mut stdout = tokio::io::stdout();
             loop {
@@ -1179,6 +1189,16 @@ async fn spawn_ipc_server_with_capacity(
                     biased;
                     changed = stdout_shutdown_rx.changed() => {
                         if changed.is_err() || *stdout_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    Some(reply_line) = stdio_reply_rx.recv() => {
+                        if let Err(err) = stdout.write_all(reply_line.as_bytes()).await {
+                            debug!(error = %err, "IPC stdout direct write failed; stopping emitter");
+                            break;
+                        }
+                        if let Err(err) = stdout.flush().await {
+                            debug!(error = %err, "IPC stdout direct flush failed; stopping emitter");
                             break;
                         }
                     }
@@ -1205,8 +1225,8 @@ async fn spawn_ipc_server_with_capacity(
             }
         });
 
-        let err_emitter = emitter.clone();
         let stdin_cmd_tx = cmd_tx.clone();
+        let stdin_reply_tx = stdio_reply_tx.clone();
         tokio::spawn(async move {
             read_commands(
                 BufReader::new(tokio::io::stdin()),
@@ -1215,12 +1235,15 @@ async fn spawn_ipc_server_with_capacity(
                         .send(IncomingIpc::Command {
                             client_id: STDIO_CLIENT_ID,
                             cmd,
-                            reply_tx: None,
+                            reply_tx: Some(stdin_reply_tx.clone()),
                         })
                         .is_ok()
                 },
                 |msg| {
-                    err_emitter.emit_error(msg);
+                    if let Ok(mut line) = serde_json::to_string(&IpcEvent::Error { message: msg }) {
+                        line.push('\n');
+                        let _ = stdio_reply_tx.send(Arc::new(line));
+                    }
                 },
             )
             .await;
@@ -2044,12 +2067,30 @@ mod tests {
             } if client_id == client_b_id
         ));
 
-        // Scoped error goes ONLY to Client B, never to Client A
+        // Scoped error and direct query replies go ONLY to Client B, never to Client A
         let scoped_b = emitter.scoped_for_client(reply_tx_b);
         scoped_b.emit_error("only for client B");
         let err_b = read_json_line(&mut b_reader).await;
         assert_eq!(err_b["type"], "error");
         assert_eq!(err_b["message"], "only for client B");
+
+        scoped_b.emit_direct(IpcEvent::RecentTracks {
+            entries: Vec::new(),
+            total: 9,
+        });
+        let recent_b = read_json_line(&mut b_reader).await;
+        assert_eq!(recent_b["type"], "recent_tracks");
+        assert_eq!(recent_b["total"], 9);
+
+        // Emit a broadcast event and verify Client A receives it directly (not Client B's direct replies)
+        emitter.emit(IpcEvent::IndexVerified {
+            removed: 0,
+            remaining: 9,
+        });
+        let verified_a = read_json_line(&mut a_reader).await;
+        let verified_b = read_json_line(&mut b_reader).await;
+        assert_eq!(verified_a["type"], "index_verified");
+        assert_eq!(verified_a, verified_b);
 
         // Disconnect Client A -> daemon gets ClientDisconnected (NOT Shutdown) and Client B stays alive
         drop(a_reader);
@@ -2260,5 +2301,53 @@ mod tests {
             saw_final_snapshot,
             "lagged client should recover and receive subsequent events"
         );
+    }
+
+    #[test]
+    fn scoped_emit_error_falls_back_to_broadcast_when_direct_client_disconnected() {
+        let emitter = IpcEmitter::new();
+        let mut broadcast_rx = emitter.subscribe();
+        let (direct_tx, direct_rx) = mpsc::unbounded_channel();
+        let scoped = emitter.scoped_for_client(Some(direct_tx));
+
+        // While direct client is alive, error goes only to it (not broadcast).
+        scoped.emit_error("only direct");
+        assert!(broadcast_rx.try_recv().is_err());
+        drop(direct_rx);
+
+        // Once the direct client disconnects, late errors fall back to broadcast.
+        scoped.emit_error("late background failure");
+        let line = broadcast_rx
+            .try_recv()
+            .expect("error should broadcast when direct client is gone");
+        let val: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(val["type"], "error");
+        assert_eq!(val["message"], "late background failure");
+
+        // Direct query events also target only the scoped client and fall back when cleared.
+        let (direct_tx2, mut direct_rx2) = mpsc::unbounded_channel();
+        let scoped2 = emitter.scoped_for_client(Some(direct_tx2));
+        scoped2.emit_direct(IpcEvent::Streams {
+            mpris_players: Vec::new(),
+            pipewire_nodes: Vec::new(),
+        });
+        assert!(broadcast_rx.try_recv().is_err());
+        let direct_line = direct_rx2
+            .try_recv()
+            .expect("direct query reply should arrive on scoped channel");
+        let val: serde_json::Value = serde_json::from_str(&direct_line).unwrap();
+        assert_eq!(val["type"], "streams");
+
+        // Clearing direct_tx via scoped_for_client(None) broadcasts immediately.
+        let (live_tx, mut live_rx) = mpsc::unbounded_channel();
+        let cleared = emitter.scoped_for_client(Some(live_tx)).scoped_for_client(None);
+        cleared.emit_error("broadcast save failure");
+        assert!(live_rx.try_recv().is_err());
+        let line = broadcast_rx
+            .try_recv()
+            .expect("cleared emitter should broadcast");
+        let val: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(val["type"], "error");
+        assert_eq!(val["message"], "broadcast save failure");
     }
 }

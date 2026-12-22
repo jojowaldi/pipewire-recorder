@@ -1735,7 +1735,7 @@ async fn emit_recent_tracks(emitter: &IpcEmitter, index: &Arc<Mutex<RecordedInde
         .take(limit)
         .map(IpcRecordedEntry::from)
         .collect();
-    emitter.emit(IpcEvent::RecentTracks { entries, total });
+    emitter.emit_direct(IpcEvent::RecentTracks { entries, total });
 }
 
 fn refresh_multi_stream_node_state(
@@ -2473,12 +2473,12 @@ async fn run_daemon_inner(
                         );
                     }
                     IpcCommand::GetRecent { limit } => {
-                        if let Some(ref em) = emitter {
+                        if let Some(ref em) = cmd_emitter {
                             emit_recent_tracks(em, &index, limit.clamp(1, 200)).await;
                         }
                     }
                     IpcCommand::ListStreams => {
-                        if let Some(ref em) = emitter {
+                        if let Some(ref em) = cmd_emitter {
                             let mut mpris_players = Vec::new();
                             if let Ok(buses) = list_mpris_players(&conn).await {
                                 for bus in buses {
@@ -2509,7 +2509,7 @@ async fn run_daemon_inner(
                                 .iter()
                                 .map(IpcNodeState::from)
                                 .collect();
-                            em.emit(IpcEvent::Streams {
+                            em.emit_direct(IpcEvent::Streams {
                                 mpris_players,
                                 pipewire_nodes,
                             });
@@ -4508,6 +4508,9 @@ fn spawn_save_session(
     let idx_path = index_path.to_path_buf();
     let cache = Arc::clone(art_cache);
     let enricher = Arc::clone(enrichment_client);
+    // Background encoding outlives short-lived commands (e.g. `ctl stop-manual`),
+    // so save errors must broadcast to all connected clients just like `TrackSaved`.
+    let emitter = emitter.map(|em| em.scoped_for_client(None));
 
     reap_finished_save_tasks(save_tasks);
     save_tasks.spawn(async move {

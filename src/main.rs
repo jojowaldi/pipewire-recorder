@@ -363,12 +363,13 @@ async fn main() -> Result<()> {
                     None => IpcConfig::default().effective_socket_path(),
                 },
             };
-            let request = ctl_cmd::CtlRequest::from_action(
+            return ctl_cmd::run_ctl_command(
+                &socket_path,
                 action.clone(),
-                cli.player.clone(),
-                cli.pipewire_target.clone(),
-            )?;
-            return ctl_cmd::run_ctl_command(&socket_path, request).await;
+                cli.player.as_deref(),
+                cli.pipewire_target.as_deref(),
+            )
+            .await;
         }
         _ => {}
     }

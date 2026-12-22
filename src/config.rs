@@ -762,23 +762,8 @@ impl Config {
         config_dir: &Path,
         custom_path: Option<&Path>,
     ) -> Result<(Self, PathBuf)> {
-        if let Some(path) = custom_path {
-            let expanded = expand_path(path.to_string_lossy().as_ref());
-            let cfg = Self::load_from_path(&expanded)?;
-            return Ok((cfg, expanded));
-        }
-
-        let candidates = [
-            config_dir.join("config.yaml"),
-            config_dir.join("config.yml"),
-            config_dir.join("config.json"),
-        ];
-
-        for candidate in &candidates {
-            if candidate.exists() {
-                let cfg = Self::load_from_path(candidate)?;
-                return Ok((cfg, candidate.clone()));
-            }
+        if let Some(found) = Self::load_existing_if_present_in_dir(config_dir, custom_path)? {
+            return Ok(found);
         }
 
         let default_path = config_dir.join("config.yaml");

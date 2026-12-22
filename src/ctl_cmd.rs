@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
 use serde_json::Value;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
@@ -67,95 +67,26 @@ pub enum CtlAction {
     Attach,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CtlRequest {
-    Status {
-        json: bool,
-    },
-    Pause,
-    Resume,
-    Toggle,
-    ToggleManual {
-        targets: Vec<String>,
-        layout: Option<MultiStreamLayout>,
-        title: Option<String>,
-    },
-    StartManual {
-        targets: Vec<String>,
-        layout: Option<MultiStreamLayout>,
-        title: Option<String>,
-    },
-    StopManual,
-    CancelManual,
-    SetTarget {
-        mpris_player: String,
-        pipewire_target: String,
-    },
-    Subscribe,
-    Attach,
-}
-
-impl CtlRequest {
-    pub fn from_action(
-        action: CtlAction,
-        player: Option<String>,
-        pipewire_target: Option<String>,
-    ) -> Result<Self> {
-        Ok(match action {
-            CtlAction::Status { json } => Self::Status { json },
-            CtlAction::Pause => Self::Pause,
-            CtlAction::Resume => Self::Resume,
-            CtlAction::Toggle => Self::Toggle,
-            CtlAction::ToggleManual {
-                targets,
-                layout,
-                title,
-            } => Self::ToggleManual {
-                targets,
-                layout,
-                title,
-            },
-            CtlAction::StartManual {
-                targets,
-                layout,
-                title,
-            } => Self::StartManual {
-                targets,
-                layout,
-                title,
-            },
-            CtlAction::StopManual => Self::StopManual,
-            CtlAction::CancelManual => Self::CancelManual,
-            CtlAction::SetTarget => {
-                let mpris_player = player
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let pipewire_target = pipewire_target
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                match (mpris_player, pipewire_target) {
-                    (Some(mpris_player), Some(pipewire_target)) => Self::SetTarget {
-                        mpris_player,
-                        pipewire_target,
-                    },
-                    _ => bail!(
-                        "ctl set-target requires both --player <MPRIS> and --pipewire-target <PW>"
-                    ),
-                }
-            }
-            CtlAction::Subscribe => Self::Subscribe,
-            CtlAction::Attach => Self::Attach,
-        })
+fn resolve_set_target(
+    player: Option<&str>,
+    pipewire_target: Option<&str>,
+) -> Result<(String, String)> {
+    let mpris_player = player.map(str::trim).filter(|s| !s.is_empty());
+    let pipewire_target = pipewire_target.map(str::trim).filter(|s| !s.is_empty());
+    match (mpris_player, pipewire_target) {
+        (Some(mpris), Some(pw)) => Ok((mpris.to_owned(), pw.to_owned())),
+        _ => bail!("ctl set-target requires both --player <MPRIS> and --pipewire-target <PW>"),
     }
 }
 
-pub async fn run_ctl_command(socket_path: &Path, request: CtlRequest) -> Result<()> {
+pub async fn run_ctl_command(
+    socket_path: &Path,
+    action: CtlAction,
+    player: Option<&str>,
+    pipewire_target: Option<&str>,
+) -> Result<()> {
     let mut stdout = tokio::io::stdout();
-    if matches!(request, CtlRequest::Attach) {
+    if matches!(action, CtlAction::Attach) {
         let stream = connect_socket(socket_path).await?;
         let (read_half, write_half) = stream.into_split();
         // Read stdin on a detached OS thread rather than `tokio::io::stdin()` (whose
@@ -198,8 +129,9 @@ pub async fn run_ctl_command(socket_path: &Path, request: CtlRequest) -> Result<
 
     run_ctl_with_io(
         socket_path,
-        request,
-        &b""[..],
+        action,
+        player,
+        pipewire_target,
         &mut stdout,
         wait_for_termination_signal(),
     )
@@ -254,11 +186,11 @@ enum ReadEvent {
     Timeout,
 }
 
-/// Cancel-safe line reader: the caller owns `buf` so any partial line buffered before a timeout
-/// is preserved on the next call.
+/// Cancel-safe line reader: the caller owns `buf` (`Vec<u8>`) and `read_until` appends directly
+/// into it, so any partial line buffered before a timeout is preserved on the next call.
 async fn read_event_until(
     reader: &mut BufReader<OwnedReadHalf>,
-    buf: &mut String,
+    buf: &mut Vec<u8>,
     deadline: Instant,
 ) -> Result<ReadEvent> {
     loop {
@@ -267,22 +199,26 @@ async fn read_event_until(
             return Ok(ReadEvent::Timeout);
         }
         let remaining = deadline - now;
-        match tokio::time::timeout(remaining, reader.read_line(buf)).await {
+        match tokio::time::timeout(remaining, reader.read_until(b'\n', buf)).await {
             Err(_) => return Ok(ReadEvent::Timeout),
             Ok(Err(err)) => return Err(err).context("failed reading from daemon socket"),
             Ok(Ok(0)) => {
-                if buf.trim().is_empty() {
-                    buf.clear();
+                if buf.is_empty() {
                     return Ok(ReadEvent::Eof);
                 }
-                let raw = std::mem::take(buf);
+                let raw = String::from_utf8(std::mem::take(buf))
+                    .context("invalid UTF-8 event from daemon")?;
                 let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Ok(ReadEvent::Eof);
+                }
                 let val: Value = serde_json::from_str(trimmed)
                     .with_context(|| format!("invalid JSON event from daemon: {trimmed}"))?;
                 return Ok(ReadEvent::Event(trimmed.to_string(), val));
             }
             Ok(Ok(_)) => {
-                let raw = std::mem::take(buf);
+                let raw = String::from_utf8(std::mem::take(buf))
+                    .context("invalid UTF-8 event from daemon")?;
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -300,7 +236,7 @@ async fn read_event_until(
 /// (including background broadcast errors).
 async fn read_initial_snapshot(
     reader: &mut BufReader<OwnedReadHalf>,
-    buf: &mut String,
+    buf: &mut Vec<u8>,
     writer: &mut OwnedWriteHalf,
 ) -> Result<(String, Value)> {
     let total_deadline = Instant::now() + CTL_TIMEOUT;
@@ -334,7 +270,7 @@ async fn read_initial_snapshot(
 
 async fn wait_for_confirming_snapshot(
     reader: &mut BufReader<OwnedReadHalf>,
-    buf: &mut String,
+    buf: &mut Vec<u8>,
     predicate: impl Fn(&Value) -> bool,
 ) -> Result<(String, Value)> {
     let deadline = Instant::now() + CTL_TIMEOUT;
@@ -380,25 +316,44 @@ async fn write_line_allowing_broken_pipe<W: AsyncWrite + Unpin>(
     }
 }
 
-pub async fn run_ctl_with_io<R, W, F>(
+async fn send_and_confirm(
+    reader: &mut BufReader<OwnedReadHalf>,
+    buf: &mut Vec<u8>,
+    writer: &mut OwnedWriteHalf,
+    cmd: &IpcCommand,
+    predicate: impl Fn(&Value) -> bool,
+) -> Result<()> {
+    send_command(writer, cmd).await?;
+    send_command(writer, &IpcCommand::GetSnapshot).await?;
+    let _ = wait_for_confirming_snapshot(reader, buf, predicate).await?;
+    Ok(())
+}
+
+pub async fn run_ctl_with_io<W, F>(
     socket_path: &Path,
-    request: CtlRequest,
-    stdin: R,
+    action: CtlAction,
+    player: Option<&str>,
+    pipewire_target: Option<&str>,
     stdout: &mut W,
     cancel: F,
 ) -> Result<()>
 where
-    R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
     F: Future<Output = ()>,
 {
+    let validated_target = if matches!(action, CtlAction::SetTarget) {
+        Some(resolve_set_target(player, pipewire_target)?)
+    } else {
+        None
+    };
+
     let stream = connect_socket(socket_path).await?;
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let mut line_buf = String::new();
+    let mut line_buf = Vec::new();
 
-    match request {
-        CtlRequest::Status { json } => {
+    match action {
+        CtlAction::Status { json } => {
             let (raw, val) =
                 read_initial_snapshot(&mut reader, &mut line_buf, &mut write_half).await?;
             let out = if json {
@@ -409,29 +364,33 @@ where
             let _ = write_line_allowing_broken_pipe(stdout, out.as_bytes()).await?;
             Ok(())
         }
-        CtlRequest::Pause => {
+        CtlAction::Pause => {
             let _ = read_initial_snapshot(&mut reader, &mut line_buf, &mut write_half).await?;
-            send_command(&mut write_half, &IpcCommand::SetEnabled { enabled: false }).await?;
-            send_command(&mut write_half, &IpcCommand::GetSnapshot).await?;
-            let _ = wait_for_confirming_snapshot(&mut reader, &mut line_buf, |v| {
-                v.get("recording_enabled").and_then(Value::as_bool) == Some(false)
-            })
+            send_and_confirm(
+                &mut reader,
+                &mut line_buf,
+                &mut write_half,
+                &IpcCommand::SetEnabled { enabled: false },
+                |v| v.get("recording_enabled").and_then(Value::as_bool) == Some(false),
+            )
             .await?;
             let _ = write_line_allowing_broken_pipe(stdout, b"Recording paused\n").await?;
             Ok(())
         }
-        CtlRequest::Resume => {
+        CtlAction::Resume => {
             let _ = read_initial_snapshot(&mut reader, &mut line_buf, &mut write_half).await?;
-            send_command(&mut write_half, &IpcCommand::SetEnabled { enabled: true }).await?;
-            send_command(&mut write_half, &IpcCommand::GetSnapshot).await?;
-            let _ = wait_for_confirming_snapshot(&mut reader, &mut line_buf, |v| {
-                v.get("recording_enabled").and_then(Value::as_bool) == Some(true)
-            })
+            send_and_confirm(
+                &mut reader,
+                &mut line_buf,
+                &mut write_half,
+                &IpcCommand::SetEnabled { enabled: true },
+                |v| v.get("recording_enabled").and_then(Value::as_bool) == Some(true),
+            )
             .await?;
             let _ = write_line_allowing_broken_pipe(stdout, b"Recording resumed\n").await?;
             Ok(())
         }
-        CtlRequest::Toggle => {
+        CtlAction::Toggle => {
             let (_raw, initial) =
                 read_initial_snapshot(&mut reader, &mut line_buf, &mut write_half).await?;
             let current = initial
@@ -439,11 +398,13 @@ where
                 .and_then(Value::as_bool)
                 .ok_or_else(|| anyhow!("snapshot missing recording_enabled field"))?;
             let next = !current;
-            send_command(&mut write_half, &IpcCommand::SetEnabled { enabled: next }).await?;
-            send_command(&mut write_half, &IpcCommand::GetSnapshot).await?;
-            let _ = wait_for_confirming_snapshot(&mut reader, &mut line_buf, |v| {
-                v.get("recording_enabled").and_then(Value::as_bool) == Some(next)
-            })
+            send_and_confirm(
+                &mut reader,
+                &mut line_buf,
+                &mut write_half,
+                &IpcCommand::SetEnabled { enabled: next },
+                |v| v.get("recording_enabled").and_then(Value::as_bool) == Some(next),
+            )
             .await?;
             let msg = if next {
                 "Recording resumed\n"
@@ -453,41 +414,41 @@ where
             let _ = write_line_allowing_broken_pipe(stdout, msg.as_bytes()).await?;
             Ok(())
         }
-        CtlRequest::StartManual {
+        CtlAction::StartManual {
             targets,
             layout,
             title,
         } => {
             let _ = read_initial_snapshot(&mut reader, &mut line_buf, &mut write_half).await?;
-            send_command(
+            send_and_confirm(
+                &mut reader,
+                &mut line_buf,
                 &mut write_half,
                 &IpcCommand::StartManualRecording {
                     targets,
                     layout,
                     title,
                 },
+                |v| v.get("manual_recording").and_then(Value::as_bool) == Some(true),
             )
-            .await?;
-            send_command(&mut write_half, &IpcCommand::GetSnapshot).await?;
-            let _ = wait_for_confirming_snapshot(&mut reader, &mut line_buf, |v| {
-                v.get("manual_recording").and_then(Value::as_bool) == Some(true)
-            })
             .await?;
             let _ = write_line_allowing_broken_pipe(stdout, b"Manual recording started\n").await?;
             Ok(())
         }
-        CtlRequest::StopManual => {
+        CtlAction::StopManual => {
             let (_raw, initial) =
                 read_initial_snapshot(&mut reader, &mut line_buf, &mut write_half).await?;
             let was_manual = initial
                 .get("manual_recording")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            send_command(&mut write_half, &IpcCommand::StopManualRecording).await?;
-            send_command(&mut write_half, &IpcCommand::GetSnapshot).await?;
-            let _ = wait_for_confirming_snapshot(&mut reader, &mut line_buf, |v| {
-                v.get("manual_recording").and_then(Value::as_bool) == Some(false)
-            })
+            send_and_confirm(
+                &mut reader,
+                &mut line_buf,
+                &mut write_half,
+                &IpcCommand::StopManualRecording,
+                |v| v.get("manual_recording").and_then(Value::as_bool) == Some(false),
+            )
             .await?;
             let msg = if was_manual {
                 "Manual recording stopped\n"
@@ -497,18 +458,20 @@ where
             let _ = write_line_allowing_broken_pipe(stdout, msg.as_bytes()).await?;
             Ok(())
         }
-        CtlRequest::CancelManual => {
+        CtlAction::CancelManual => {
             let (_raw, initial) =
                 read_initial_snapshot(&mut reader, &mut line_buf, &mut write_half).await?;
             let was_manual = initial
                 .get("manual_recording")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            send_command(&mut write_half, &IpcCommand::CancelManualRecording).await?;
-            send_command(&mut write_half, &IpcCommand::GetSnapshot).await?;
-            let _ = wait_for_confirming_snapshot(&mut reader, &mut line_buf, |v| {
-                v.get("manual_recording").and_then(Value::as_bool) == Some(false)
-            })
+            send_and_confirm(
+                &mut reader,
+                &mut line_buf,
+                &mut write_half,
+                &IpcCommand::CancelManualRecording,
+                |v| v.get("manual_recording").and_then(Value::as_bool) == Some(false),
+            )
             .await?;
             let msg = if was_manual {
                 "Manual recording cancelled\n"
@@ -518,7 +481,7 @@ where
             let _ = write_line_allowing_broken_pipe(stdout, msg.as_bytes()).await?;
             Ok(())
         }
-        CtlRequest::ToggleManual {
+        CtlAction::ToggleManual {
             targets,
             layout,
             title,
@@ -539,9 +502,7 @@ where
                     title,
                 }
             };
-            send_command(&mut write_half, &cmd).await?;
-            send_command(&mut write_half, &IpcCommand::GetSnapshot).await?;
-            let _ = wait_for_confirming_snapshot(&mut reader, &mut line_buf, |v| {
+            send_and_confirm(&mut reader, &mut line_buf, &mut write_half, &cmd, |v| {
                 v.get("manual_recording").and_then(Value::as_bool) == Some(expected)
             })
             .await?;
@@ -553,32 +514,31 @@ where
             let _ = write_line_allowing_broken_pipe(stdout, msg.as_bytes()).await?;
             Ok(())
         }
-        CtlRequest::SetTarget {
-            mpris_player,
-            pipewire_target,
-        } => {
+        CtlAction::SetTarget => {
+            let (mpris_player, pipewire_target) =
+                validated_target.expect("validated before connect");
             let _ = read_initial_snapshot(&mut reader, &mut line_buf, &mut write_half).await?;
-            send_command(
+            send_and_confirm(
+                &mut reader,
+                &mut line_buf,
                 &mut write_half,
                 &IpcCommand::SetTarget {
                     mpris_player: mpris_player.clone(),
                     pipewire_target: pipewire_target.clone(),
                 },
+                |v| {
+                    v.get("mpris_player").and_then(Value::as_str) == Some(mpris_player.as_str())
+                        && v.get("pipewire_target").and_then(Value::as_str)
+                            == Some(pipewire_target.as_str())
+                },
             )
-            .await?;
-            send_command(&mut write_half, &IpcCommand::GetSnapshot).await?;
-            let _ = wait_for_confirming_snapshot(&mut reader, &mut line_buf, |v| {
-                v.get("mpris_player").and_then(Value::as_str) == Some(mpris_player.as_str())
-                    && v.get("pipewire_target").and_then(Value::as_str)
-                        == Some(pipewire_target.as_str())
-            })
             .await?;
             let msg = format!("Target updated: mpris={mpris_player}, pipewire={pipewire_target}\n");
             let _ = write_line_allowing_broken_pipe(stdout, msg.as_bytes()).await?;
             Ok(())
         }
-        CtlRequest::Subscribe => run_subscribe(reader, stdout, cancel).await,
-        CtlRequest::Attach => run_attach(reader, write_half, stdin, stdout, cancel).await,
+        CtlAction::Subscribe => run_subscribe(reader, stdout, cancel).await,
+        CtlAction::Attach => unreachable!("CtlAction::Attach is handled by run_ctl_command"),
     }
 }
 
@@ -671,47 +631,6 @@ where
         _ = &mut cancel => Ok(()),
         res = sock_to_stdout => res,
         res = stdin_to_sock => res,
-    }
-}
-
-async fn run_attach<R, W, F>(
-    sock_reader: BufReader<OwnedReadHalf>,
-    sock_writer: OwnedWriteHalf,
-    mut stdin: R,
-    stdout: &mut W,
-    cancel: F,
-) -> Result<()>
-where
-    R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
-    F: Future<Output = ()>,
-{
-    let (stdin_tx, stdin_rx) = mpsc::channel::<std::io::Result<String>>(32);
-    let feed = async {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match stdin.read_line(&mut line).await {
-                Ok(0) => break,
-                Ok(_) => {
-                    if stdin_tx.send(Ok(std::mem::take(&mut line))).await.is_err() {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    let _ = stdin_tx.send(Err(err)).await;
-                    break;
-                }
-            }
-        }
-        drop(stdin_tx);
-    };
-    let bridge = run_attach_channel(sock_reader, sock_writer, stdin_rx, stdout, cancel);
-    tokio::pin!(feed);
-    tokio::pin!(bridge);
-    tokio::select! {
-        res = &mut bridge => res,
-        _ = &mut feed => bridge.await,
     }
 }
 
@@ -990,8 +909,9 @@ mod tests {
         let mut out = Vec::new();
         run_ctl_with_io(
             &sock_path,
-            CtlRequest::Status { json: true },
-            &b""[..],
+            CtlAction::Status { json: true },
+            None,
+            None,
             &mut out,
             std::future::pending(),
         )
@@ -1006,8 +926,9 @@ mod tests {
         out.clear();
         run_ctl_with_io(
             &sock_path,
-            CtlRequest::Status { json: false },
-            &b""[..],
+            CtlAction::Status { json: false },
+            None,
+            None,
             &mut out,
             std::future::pending(),
         )
@@ -1021,8 +942,9 @@ mod tests {
         out.clear();
         run_ctl_with_io(
             &sock_path,
-            CtlRequest::Toggle,
-            &b""[..],
+            CtlAction::Toggle,
+            None,
+            None,
             &mut out,
             std::future::pending(),
         )
@@ -1037,8 +959,9 @@ mod tests {
         out.clear();
         run_ctl_with_io(
             &sock_path,
-            CtlRequest::Pause,
-            &b""[..],
+            CtlAction::Pause,
+            None,
+            None,
             &mut out,
             std::future::pending(),
         )
@@ -1053,8 +976,9 @@ mod tests {
         out.clear();
         run_ctl_with_io(
             &sock_path,
-            CtlRequest::Resume,
-            &b""[..],
+            CtlAction::Resume,
+            None,
+            None,
             &mut out,
             std::future::pending(),
         )
@@ -1069,12 +993,13 @@ mod tests {
         out.clear();
         let err = run_ctl_with_io(
             &sock_path,
-            CtlRequest::StartManual {
+            CtlAction::StartManual {
                 targets: vec!["missing".to_string()],
                 layout: None,
                 title: None,
             },
-            &b""[..],
+            None,
+            None,
             &mut out,
             std::future::pending(),
         )
@@ -1086,12 +1011,13 @@ mod tests {
         out.clear();
         run_ctl_with_io(
             &sock_path,
-            CtlRequest::ToggleManual {
+            CtlAction::ToggleManual {
                 targets: vec!["mic".to_string()],
                 layout: Some(MultiStreamLayout::MixDown),
                 title: Some("Note".to_string()),
             },
-            &b""[..],
+            None,
+            None,
             &mut out,
             std::future::pending(),
         )
@@ -1105,8 +1031,9 @@ mod tests {
         out.clear();
         run_ctl_with_io(
             &sock_path,
-            CtlRequest::CancelManual,
-            &b""[..],
+            CtlAction::CancelManual,
+            None,
+            None,
             &mut out,
             std::future::pending(),
         )
@@ -1121,11 +1048,9 @@ mod tests {
         out.clear();
         run_ctl_with_io(
             &sock_path,
-            CtlRequest::SetTarget {
-                mpris_player: "firefox".to_string(),
-                pipewire_target: "firefox".to_string(),
-            },
-            &b""[..],
+            CtlAction::SetTarget,
+            Some("firefox"),
+            Some("firefox"),
             &mut out,
             std::future::pending(),
         )
@@ -1148,18 +1073,18 @@ mod tests {
             .unwrap();
         emitter.emit(make_snapshot(true, false, "vlc", "vlc"));
 
-        // Use duplex pipes for stdin and stdout
-        let (mut stdin_writer, stdin_reader) = tokio::io::duplex(1024);
+        let stream = connect_socket(&sock_path).await.unwrap();
+        let (read_half, write_half) = stream.into_split();
+        let (stdin_tx, stdin_rx) = mpsc::channel::<std::io::Result<String>>(8);
         let (stdout_writer, stdout_reader) = tokio::io::duplex(4096);
         let mut stdout_lines = BufReader::new(stdout_reader);
 
-        let sock_clone = sock_path.clone();
         let attach_task = tokio::spawn(async move {
             let mut stdout_w = stdout_writer;
-            run_ctl_with_io(
-                &sock_clone,
-                CtlRequest::Attach,
-                BufReader::new(stdin_reader),
+            run_attach_channel(
+                BufReader::new(read_half),
+                write_half,
+                stdin_rx,
                 &mut stdout_w,
                 std::future::pending(),
             )
@@ -1180,11 +1105,10 @@ mod tests {
         assert_eq!(first_val["recording_enabled"], true);
 
         // 2. Client writes command to stdin -> daemon receives it
-        stdin_writer
-            .write_all(b"{\"cmd\":\"set_enabled\",\"enabled\":false}\n")
+        stdin_tx
+            .send(Ok("{\"cmd\":\"set_enabled\",\"enabled\":false}\n".to_string()))
             .await
             .unwrap();
-        stdin_writer.flush().await.unwrap();
         let received = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
             .await
             .unwrap()
@@ -1211,7 +1135,7 @@ mod tests {
         assert_eq!(second_val["recording_enabled"], false);
 
         // 4. Close stdin (EOF) -> attach exits cleanly and daemon receives ClientDisconnected (NEVER Shutdown)!
-        drop(stdin_writer);
+        drop(stdin_tx);
         tokio::time::timeout(Duration::from_secs(2), attach_task)
             .await
             .unwrap()
@@ -1298,8 +1222,9 @@ mod tests {
         let mut out = Vec::new();
         run_ctl_with_io(
             &sock_path,
-            CtlRequest::Status { json: true },
-            &b""[..],
+            CtlAction::Status { json: true },
+            None,
+            None,
             &mut out,
             std::future::pending(),
         )
@@ -1328,8 +1253,9 @@ mod tests {
             let mut stdout_w = stdout_writer;
             run_ctl_with_io(
                 &sock_clone,
-                CtlRequest::Subscribe,
-                &b""[..],
+                CtlAction::Subscribe,
+                None,
+                None,
                 &mut stdout_w,
                 async {
                     let _ = cancel_rx.await;
@@ -1369,39 +1295,73 @@ mod tests {
     async fn ctl_attach_fails_immediately_when_no_daemon_listening() {
         let dir = tempfile::tempdir().unwrap();
         let missing_sock = dir.path().join("missing.sock");
-        let mut out = Vec::new();
-        let err = run_ctl_with_io(
-            &missing_sock,
-            CtlRequest::Attach,
-            &b""[..],
-            &mut out,
-            std::future::pending(),
-        )
-        .await
-        .unwrap_err();
+        let err = run_ctl_command(&missing_sock, CtlAction::Attach, None, None)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("could not connect"));
     }
 
     #[test]
     fn ctl_set_target_requires_both_player_and_pipewire_target() {
-        assert!(CtlRequest::from_action(CtlAction::SetTarget, None, None).is_err());
-        assert!(CtlRequest::from_action(CtlAction::SetTarget, Some("vlc".into()), None).is_err());
-        assert!(CtlRequest::from_action(CtlAction::SetTarget, None, Some("vlc".into())).is_err());
-        assert!(
-            CtlRequest::from_action(CtlAction::SetTarget, Some("  ".into()), Some("vlc".into()))
-                .is_err()
-        );
+        assert!(resolve_set_target(None, None).is_err());
+        assert!(resolve_set_target(Some("vlc"), None).is_err());
+        assert!(resolve_set_target(None, Some("vlc")).is_err());
+        assert!(resolve_set_target(Some("  "), Some("vlc")).is_err());
         assert_eq!(
-            CtlRequest::from_action(
-                CtlAction::SetTarget,
-                Some("firefox".into()),
-                Some("firefox-pw".into())
-            )
-            .unwrap(),
-            CtlRequest::SetTarget {
-                mpris_player: "firefox".into(),
-                pipewire_target: "firefox-pw".into(),
-            }
+            resolve_set_target(Some(" firefox "), Some(" firefox-pw ")).unwrap(),
+            ("firefox".to_string(), "firefox-pw".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn read_event_until_preserves_partial_line_across_timeout() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let (read_half, _write_half) = client.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut buf = Vec::new();
+
+        // Send only the first half of a JSON line before the timeout fires.
+        server
+            .write_all(br#"{"type":"snapshot","recording_"#)
+            .await
+            .unwrap();
+        server.flush().await.unwrap();
+
+        let first = read_event_until(
+            &mut reader,
+            &mut buf,
+            Instant::now() + Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(first, ReadEvent::Timeout));
+        assert!(
+            !buf.is_empty(),
+            "partial line bytes must stay buffered after timeout"
+        );
+
+        // Send the remainder of the line and verify the full JSON event parses cleanly.
+        server
+            .write_all(b"enabled\":true,\"index_count\":5}\n")
+            .await
+            .unwrap();
+        server.flush().await.unwrap();
+
+        let second = read_event_until(
+            &mut reader,
+            &mut buf,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        match second {
+            ReadEvent::Event(_, val) => {
+                assert_eq!(val["type"], "snapshot");
+                assert_eq!(val["recording_enabled"], true);
+                assert_eq!(val["index_count"], 5);
+            }
+            ReadEvent::Eof => panic!("unexpected EOF"),
+            ReadEvent::Timeout => panic!("unexpected timeout"),
+        }
     }
 }
