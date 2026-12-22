@@ -668,6 +668,11 @@ pub fn format_human_status(snap: &Value) -> String {
         if capturing { "yes" } else { "no" }
     ));
 
+    let auto_follow = snap
+        .get("auto_follow_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let active_mpris = snap.get("active_mpris_player").and_then(Value::as_str);
     let player_cfg = snap
         .get("mpris_player")
         .and_then(Value::as_str)
@@ -676,15 +681,21 @@ pub fn format_human_status(snap: &Value) -> String {
         .get("pipewire_target")
         .and_then(Value::as_str)
         .unwrap_or("");
-    out.push_str(&format!(
-        "Target         : mpris={} / pipewire={}\n",
-        if player_cfg.is_empty() {
-            "(unset)"
-        } else {
-            player_cfg
-        },
-        if pw_cfg.is_empty() { "(unset)" } else { pw_cfg }
-    ));
+    if auto_follow {
+        let following = active_mpris.unwrap_or("idle");
+        out.push_str(&format!("Auto-follow    : enabled ({following})\n"));
+    }
+    if !auto_follow || !player_cfg.is_empty() || !pw_cfg.is_empty() {
+        out.push_str(&format!(
+            "Target         : mpris={} / pipewire={}\n",
+            if player_cfg.is_empty() {
+                "(unset)"
+            } else {
+                player_cfg
+            },
+            if pw_cfg.is_empty() { "(unset)" } else { pw_cfg }
+        ));
+    }
 
     let format = snap
         .get("output_format")
@@ -1368,5 +1379,36 @@ mod tests {
             ReadEvent::Eof => panic!("unexpected EOF"),
             ReadEvent::Timeout => panic!("unexpected timeout"),
         }
+    }
+
+    #[test]
+    fn format_human_status_shows_auto_follow_state_and_hides_empty_static_target() {
+        let idle = serde_json::json!({
+            "recording_enabled": true,
+            "manual_recording": false,
+            "capturing": false,
+            "mpris_player": "",
+            "pipewire_target": "",
+            "auto_follow_enabled": true,
+            "active_mpris_player": null,
+            "output_format": "flac"
+        });
+        let out_idle = format_human_status(&idle);
+        assert!(out_idle.contains("Auto-follow    : enabled (idle)\n"));
+        assert!(!out_idle.contains("Target         :"));
+
+        let following = serde_json::json!({
+            "recording_enabled": true,
+            "manual_recording": false,
+            "capturing": true,
+            "mpris_player": "vlc",
+            "pipewire_target": "vlc",
+            "auto_follow_enabled": true,
+            "active_mpris_player": "firefox.instance_1_23",
+            "output_format": "flac"
+        });
+        let out_following = format_human_status(&following);
+        assert!(out_following.contains("Auto-follow    : enabled (firefox.instance_1_23)\n"));
+        assert!(out_following.contains("Target         : mpris=vlc / pipewire=vlc\n"));
     }
 }
