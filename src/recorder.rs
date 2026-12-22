@@ -419,6 +419,7 @@ pub struct RecordingSession {
     pub custom_title: bool,
     pub sources: Vec<ChannelSource>,
     pub layout: Option<MultiStreamLayout>,
+    pub unity_volume_enforced: Option<(u32, u32, Instant)>,
 }
 
 impl RecordingSession {
@@ -450,6 +451,7 @@ impl RecordingSession {
             custom_title: false,
             sources: Vec::new(),
             layout: None,
+            unity_volume_enforced: None,
         }
     }
 
@@ -502,6 +504,7 @@ impl RecordingSession {
             custom_title,
             sources,
             layout,
+            unity_volume_enforced: None,
         }
     }
 
@@ -928,6 +931,36 @@ fn update_session_bit_exact_on_poll(
 
 /// Grace window while a `pw-metadata` `clock.force-rate` change propagates through `pw-dump --monitor`.
 const FORCED_CLOCK_PROPAGATION_GRACE: Duration = Duration::from_secs(2);
+
+/// Grace window while a `wpctl set-volume 1.0` reset propagates through `pw-dump --monitor`.
+const UNITY_VOLUME_PROPAGATION_GRACE: Duration = Duration::from_secs(2);
+
+/// Shield against pre-propagation monitor frames right after `enforce_node_unity_volume` runs.
+/// Clears once PipeWire reports unity volume (so later attenuation invalidates immediately)
+/// or once the grace window expires.
+fn check_unity_volume_propagation_grace(
+    enforced: &mut Option<(u32, u32, Instant)>,
+    node: &PipeWireNode,
+    now: Instant,
+) -> bool {
+    if node.is_unity_volume() {
+        *enforced = None;
+        return false;
+    }
+    match *enforced {
+        Some((node_id, serial, enforced_at))
+            if node_id == node.id
+                && serial == node.serial
+                && now.saturating_duration_since(enforced_at) < UNITY_VOLUME_PROPAGATION_GRACE =>
+        {
+            true
+        }
+        _ => {
+            *enforced = None;
+            false
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ForcedClockRate {
@@ -3647,11 +3680,8 @@ async fn run_daemon_inner(
                         && current_pw_node
                             .as_ref()
                             .is_some_and(|n| n.is_app_stream());
-                    let needs_multi_relink_retry = matches!(
-                        active_pw.as_ref(),
-                        Some((ActivePwCapture::Multi(multi_pw), _))
-                            if multi_stream_needs_relink(multi_pw, pw_snap)
-                    );
+                    let needs_multi_relink_retry =
+                        matches!(active_pw.as_ref(), Some((ActivePwCapture::Multi(_), _)));
                     if needs_capture_retry || needs_route_retry || needs_multi_relink_retry {
                         let clock_mutated = reconcile_pw_graph(
                             &config,
@@ -3958,9 +3988,6 @@ async fn handle_pw_graph_event(
                 "PipeWire graph monitor disconnected; clearing cached graph state while reconnecting"
             );
             *cached_pw_graph = None;
-            if let Some((pw, _)) = active_pw.take() {
-                pw.stop().await;
-            }
             *current_pw_node = None;
             *multi_any_source_running = None;
             *active_virtual_sink = None;
@@ -4048,62 +4075,6 @@ async fn drain_pw_monitor_and_reconcile(
     true
 }
 
-fn multi_stream_needs_relink(multi_pw: &PwMultiRecorderProcess, pw_snap: &PwGraphSnapshot) -> bool {
-    multi_sources_need_relink(&multi_pw.sources, &multi_pw.capture_input_port_ids, pw_snap)
-}
-
-fn multi_sources_need_relink(
-    sources: &[ChannelSource],
-    capture_input_port_ids: &[u32],
-    pw_snap: &PwGraphSnapshot,
-) -> bool {
-    let mut active_by_source: Vec<Option<u32>> = sources
-        .iter()
-        .map(|s| {
-            pw_snap
-                .nodes
-                .iter()
-                .find(|n| n.id == s.node_id && n.serial == s.serial)
-                .map(|n| n.id)
-        })
-        .collect();
-    let mut newly_claimed: HashSet<u32> = HashSet::new();
-
-    for (idx, source) in sources.iter().enumerate() {
-        let mut claimed_by_others: HashSet<u32> = newly_claimed.clone();
-        for (other_idx, other_id) in active_by_source.iter().enumerate() {
-            if other_idx != idx
-                && let Some(id) = *other_id
-            {
-                claimed_by_others.insert(id);
-            }
-        }
-
-        let Some(node) =
-            crate::pipewire::select_relink_node(source, &pw_snap.nodes, &claimed_by_others)
-        else {
-            continue;
-        };
-        newly_claimed.insert(node.id);
-        active_by_source[idx] = Some(node.id);
-
-        let src_ports = resolve_source_ports(&node, &pw_snap.ports);
-        for (src_port, &ch_idx) in src_ports.iter().zip(source.channel_indices.iter()) {
-            let Some(&dst_port_id) = capture_input_port_ids.get(ch_idx as usize) else {
-                continue;
-            };
-            let linked = pw_snap
-                .links
-                .iter()
-                .any(|l| l.output_port_id == src_port.id && l.input_port_id == dst_port_id);
-            if !linked {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_pw_graph(
     config: &Config,
@@ -4180,23 +4151,38 @@ async fn reconcile_pw_graph(
             if should_capture {
                 let is_manual = active_session.as_ref().is_some_and(|s| s.manual);
                 let mut volume_invalidated = false;
-                if !is_manual
-                    && node.is_app_stream()
-                    && config.stream.enforce_unity_volume
-                    && !node.is_unity_volume()
-                {
-                    if active_pw.is_some() {
-                        if let Some(session) = active_session.as_mut() {
-                            warn!(
-                                title = %session.meta.title,
-                                node_volume = %node.display_volume(),
-                                "Invalidating take: PipeWire stream volume attenuated/muted"
-                            );
-                            session.invalidate(InvalidationReason::VolumeAttenuated);
-                            volume_invalidated = true;
+                if !is_manual && node.is_app_stream() && config.stream.enforce_unity_volume {
+                    let shielded = active_session.as_mut().is_some_and(|session| {
+                        check_unity_volume_propagation_grace(
+                            &mut session.unity_volume_enforced,
+                            &node,
+                            Instant::now(),
+                        )
+                    });
+                    if !node.is_unity_volume() && !shielded {
+                        if active_pw.is_some() {
+                            if let Some(session) = active_session.as_mut() {
+                                warn!(
+                                    title = %session.meta.title,
+                                    node_volume = %node.display_volume(),
+                                    "Invalidating take: PipeWire stream volume attenuated/muted"
+                                );
+                                session.invalidate(InvalidationReason::VolumeAttenuated);
+                                volume_invalidated = true;
+                            }
+                        } else {
+                            match enforce_node_unity_volume(&node).await {
+                                Ok(()) => {
+                                    if let Some(session) = active_session.as_mut() {
+                                        session.unity_volume_enforced =
+                                            Some((node.id, node.serial, Instant::now()));
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!("Failed setting unity volume on PipeWire node: {}", err);
+                                }
+                            }
                         }
-                    } else if let Err(err) = enforce_node_unity_volume(&node).await {
-                        warn!("Failed setting unity volume on PipeWire node: {}", err);
                     }
                 }
 
@@ -4725,6 +4711,7 @@ async fn handle_snapshot(
                     find_matching_node(&pw_snap.nodes, &config.stream.pipewire_target);
             }
 
+            let mut unity_volume_enforced = None;
             if recording_enabled && config.stream.enforce_unity_volume {
                 if let Some(vol) = snap.volume
                     && (vol - 1.0).abs() > 0.015
@@ -4743,6 +4730,7 @@ async fn handle_snapshot(
                         warn!("Failed resetting PipeWire node volume to 100%: {}", err);
                     } else {
                         info!(node_id = node.id, "Reset PipeWire node volume to 100%");
+                        unity_volume_enforced = Some((node.id, node.serial, Instant::now()));
                     }
                 }
             }
@@ -4909,6 +4897,7 @@ async fn handle_snapshot(
                     .silence_detection
                     .effective_threshold_db(),
             );
+            session.unity_volume_enforced = unity_volume_enforced;
             if !recording_enabled {
                 session.skip_buffering = true;
             }
@@ -6406,7 +6395,6 @@ pub async fn run_manual_record_cli(
             } => {
                 if let (ActivePwCapture::Multi(multi_pw), Some(snap)) =
                     (&mut capture, cached_pw_graph.as_ref())
-                    && multi_stream_needs_relink(multi_pw, snap)
                 {
                     let relinked = multi_pw.relink_sources(snap).await;
                     if relinked > 0 {
@@ -8296,70 +8284,45 @@ mod tests {
     }
 
     #[test]
-    fn multi_sources_need_relink_uses_index_not_node_id_when_node_ids_are_recycled() {
-        // Source 0 ("browser") disappeared; its old node_id (10) was recycled by Source 1 ("browser" second stream)
-        let sources = vec![
-            ChannelSource {
-                target: "browser".to_string(),
-                node_id: 10,
-                serial: 100, // old serial, no longer present
-                display_name: "Browser".to_string(),
-                media_class: "Stream/Output/Audio".to_string(),
-                channel_indices: vec![0],
-                channel_names: vec!["FL".to_string()],
-            },
-            ChannelSource {
-                target: "browser".to_string(),
-                node_id: 10, // recycled node_id!
-                serial: 200, // active serial
-                display_name: "Browser".to_string(),
-                media_class: "Stream/Output/Audio".to_string(),
-                channel_indices: vec![1],
-                channel_names: vec!["FL".to_string()],
-            },
-        ];
-        let capture_input_port_ids = vec![900, 901];
-        let mut node_active = test_pw_node(NodeState::Running);
-        node_active.id = 10;
-        node_active.serial = 200;
-        node_active.app_name = "browser".to_string();
-        node_active.node_name = "browser".to_string();
+    fn unity_volume_propagation_grace_shields_until_confirmed_or_expired() {
+        let enforced_at = Instant::now();
+        let mut node = test_pw_node(NodeState::Running);
+        node.channel_volumes = vec![0.5, 0.5];
+        let mut enforced = Some((node.id, node.serial, enforced_at));
 
-        let snap = PwGraphSnapshot {
-            nodes: vec![node_active],
-            ports: vec![PipeWirePort {
-                id: 500,
-                node_id: 10,
-                direction: "out".to_string(),
-                is_monitor: false,
-                channel: "FL".to_string(),
-                port_name: "output_FL".to_string(),
-            }],
-            links: vec![crate::pipewire::PipeWireLink {
-                id: 800,
-                output_node_id: 10,
-                output_port_id: 500,
-                input_node_id: 999,
-                input_port_id: 901, // Source 1 is already linked to its AUX1 port
-            }],
-            ..Default::default()
-        };
+        // Pre-propagation frame within grace window is shielded
+        assert!(check_unity_volume_propagation_grace(
+            &mut enforced,
+            &node,
+            enforced_at + Duration::from_millis(200),
+        ));
+        assert!(enforced.is_some());
 
-        // Source 1 owns node 10 (serial 200) and is already linked; Source 0 must NOT claim node 10
-        assert!(!multi_sources_need_relink(
-            &sources,
-            &capture_input_port_ids,
-            &snap
+        // Once unity volume is observed, grace clears immediately
+        let mut unity_node = node.clone();
+        unity_node.channel_volumes = vec![1.0, 1.0];
+        assert!(!check_unity_volume_propagation_grace(
+            &mut enforced,
+            &unity_node,
+            enforced_at + Duration::from_millis(300),
+        ));
+        assert!(enforced.is_none());
+
+        // Subsequent attenuation (even within original grace window) is NOT shielded
+        assert!(!check_unity_volume_propagation_grace(
+            &mut enforced,
+            &node,
+            enforced_at + Duration::from_millis(400),
         ));
 
-        // If Source 1's actual link is missing, relink IS needed
-        let mut snap_unlinked = snap;
-        snap_unlinked.links.clear();
-        assert!(multi_sources_need_relink(
-            &sources,
-            &capture_input_port_ids,
-            &snap_unlinked
+        // Expired grace window stops shielding even if unity volume was never observed
+        let mut enforced_expired = Some((node.id, node.serial, enforced_at));
+        assert!(!check_unity_volume_propagation_grace(
+            &mut enforced_expired,
+            &node,
+            enforced_at + UNITY_VOLUME_PROPAGATION_GRACE + Duration::from_millis(1),
         ));
+        assert!(enforced_expired.is_none());
     }
 
     fn test_pw_node(state: NodeState) -> PipeWireNode {

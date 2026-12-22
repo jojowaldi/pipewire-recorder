@@ -781,18 +781,7 @@ fn parse_clock_from_objects<T: Borrow<RawPwObject>>(objects: &[T]) -> PipeWireCl
         let obj = item.borrow();
         match obj.obj_type.as_deref() {
             Some("PipeWire:Interface:Metadata") => {
-                let name_top = obj
-                    .props
-                    .as_ref()
-                    .and_then(|p| p.get("metadata.name"))
-                    .and_then(|v| v.as_str());
-                let name_info = obj
-                    .info
-                    .as_ref()
-                    .and_then(|i| i.props.as_ref())
-                    .and_then(|p| p.get("metadata.name"))
-                    .and_then(|v| v.as_str());
-                if name_top != Some("settings") && name_info != Some("settings") {
+                if !is_settings_metadata(obj) {
                     continue;
                 }
                 if let Some(ref entries) = obj.metadata {
@@ -1504,7 +1493,10 @@ impl PwGraphCache {
             .context("failed to parse one-shot pw-dump metadata refresh")?;
         let fresh_meta: HashMap<u32, RawPwObject> = objects
             .into_iter()
-            .filter(|obj| obj.obj_type.as_deref() == Some("PipeWire:Interface:Metadata"))
+            .filter(|obj| {
+                obj.obj_type.as_deref() == Some("PipeWire:Interface:Metadata")
+                    && is_settings_metadata(obj)
+            })
             .map(|obj| (obj.id, obj))
             .collect();
 
@@ -1566,9 +1558,7 @@ impl PwGraphCache {
                             // pw-dump --monitor emits `"metadata": []` without a tombstone on
                             // `pw-metadata -d`; preserve current entries and request an
                             // authoritative one-shot refresh so deleted keys don't linger.
-                            if !existing_entries.is_empty()
-                                && (is_settings_metadata(&obj) || is_settings_metadata(prev))
-                            {
+                            if !existing_entries.is_empty() {
                                 needs_metadata_refresh = true;
                             }
                             obj.metadata = prev.metadata.clone();
@@ -1581,7 +1571,10 @@ impl PwGraphCache {
                         }
                     }
                 }
-            } else if !is_relevant_object_type(obj.obj_type.as_deref()) {
+            } else if !is_relevant_object_type(obj.obj_type.as_deref())
+                // Only the "settings" metadata (clock) is read; "default" holds every stream route.
+                || (incoming_is_metadata && !is_settings_metadata(&obj))
+            {
                 if self.objects.remove(&obj.id).is_some() {
                     mutated = true;
                 }
@@ -1820,8 +1813,12 @@ impl PipeWireGraphMonitor {
 
     pub async fn stop(mut self) {
         self.rx.take();
-        if let Some(task) = self.task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(Duration::from_secs(1), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
         }
     }
 }
@@ -2880,17 +2877,8 @@ impl PwMultiRecorderProcess {
                 continue;
             }
 
-            if src_ports.len() != source.channel_indices.len() {
-                warn!(
-                    target = %source.target,
-                    node_id = node.id,
-                    expected_channels = source.channel_indices.len(),
-                    actual_channels = src_ports.len(),
-                    "Restarted PipeWire source exposed a different channel count than reserved AUX slots"
-                );
-            }
-
             let mut node_relinked = false;
+            let mut warned_channel_mismatch = false;
             for (src_port, &ch_idx) in src_ports.iter().zip(source.channel_indices.iter()) {
                 let Some(&dst_port_id) = self.capture_input_port_ids.get(ch_idx as usize) else {
                     continue;
@@ -2901,6 +2889,16 @@ impl PwMultiRecorderProcess {
                     .any(|l| l.output_port_id == src_port.id && l.input_port_id == dst_port_id);
                 if already_linked {
                     continue;
+                }
+                if !warned_channel_mismatch && src_ports.len() != source.channel_indices.len() {
+                    warned_channel_mismatch = true;
+                    warn!(
+                        target = %source.target,
+                        node_id = node.id,
+                        expected_channels = source.channel_indices.len(),
+                        actual_channels = src_ports.len(),
+                        "Restarted PipeWire source exposed a different channel count than reserved AUX slots"
+                    );
                 }
                 match pw_link_ports(src_port.id, dst_port_id).await {
                     Ok(()) => {
