@@ -20,15 +20,27 @@ language: null
 
 # Target media player & PipeWire output stream
 stream:
-  # REQUIRED: MPRIS2 player name on the session D-Bus (e.g. "firefox", "vlc", "amberol", "mpd")
+  # MPRIS2 player name on the session D-Bus (e.g. "firefox", "vlc", "amberol", "mpd")
   # Also matches instance suffixes such as org.mpris.MediaPlayer2.firefox.instance_1_23
+  # Required for `run` unless `stream.auto_follow.enabled` is true.
   # Run `pipewire-recorder list-streams` to see the players and streams currently available.
   mpris_player: ""
 
   # PipeWire stream matcher checked against application.name, application.process.binary,
   # node.name, media.name, or numeric object.serial / node.id (see `pipewire-recorder list-streams`)
-  # REQUIRED, usually the same name as mpris_player
+  # Required for `run` unless `stream.auto_follow.enabled` is true; usually the same name as mpris_player
   pipewire_target: ""
+
+  # Optional: automatically follow whichever allowed MPRIS2 player starts playing and resolve
+  # its PipeWire stream via D-Bus PID / process-tree / name matching
+  auto_follow:
+    enabled: false
+    # Empty = allow any non-denylisted player; otherwise match short name, base name, or bus prefix
+    allowlist: []
+    # Players to never follow (always excluded even when allowlist is empty)
+    denylist:
+      - "playerctld"
+      - "kdeconnect"
 
   # Capture PCM format ("auto" follows the source stream's native rate/channels/bit depth)
   sample_rate: "auto"
@@ -501,11 +513,30 @@ impl Default for BitExactConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AutoFollowConfig {
+    pub enabled: bool,
+    pub allowlist: Vec<String>,
+    pub denylist: Vec<String>,
+}
+
+impl Default for AutoFollowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowlist: Vec::new(),
+            denylist: vec!["playerctld".to_string(), "kdeconnect".to_string()],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct StreamConfig {
     pub mpris_player: String,
     pub pipewire_target: String,
+    pub auto_follow: AutoFollowConfig,
     pub sample_rate: AutoOr<u32>,
     pub channels: AutoOr<u16>,
     pub bit_depth: BitDepthConfig,
@@ -660,6 +691,7 @@ impl Default for StreamConfig {
         Self {
             mpris_player: String::new(),
             pipewire_target: String::new(),
+            auto_follow: AutoFollowConfig::default(),
             sample_rate: AutoOr::Auto,
             channels: AutoOr::Auto,
             bit_depth: BitDepthConfig::Auto,
@@ -919,6 +951,37 @@ impl Config {
         })
     }
 
+    /// Persist `stream.auto_follow.enabled` and (when `Some`) `stream.auto_follow.allowlist`
+    /// without overwriting unrelated fields on disk.
+    pub fn persist_auto_follow(
+        path: &Path,
+        enabled: bool,
+        allowlist: Option<&[String]>,
+    ) -> Result<AutoFollowConfig> {
+        let cleaned_allowlist = allowlist.map(normalize_auto_follow_list);
+        Self::update_on_disk(path, |disk_cfg| {
+            disk_cfg.stream.auto_follow.enabled = enabled;
+            if let Some(list) = cleaned_allowlist {
+                disk_cfg.stream.auto_follow.allowlist = list;
+            }
+            disk_cfg.stream.auto_follow.clone()
+        })
+    }
+
+    /// Validate that non-IPC `run` has either auto-follow enabled or an explicit MPRIS + PipeWire target.
+    pub fn validate_run_target(&self, cfg_path: &Path) -> Result<()> {
+        if !self.stream.auto_follow.enabled
+            && (self.stream.mpris_player.trim().is_empty()
+                || self.stream.pipewire_target.trim().is_empty())
+        {
+            anyhow::bail!(
+                "no target player configured: set stream.mpris_player and stream.pipewire_target in {} (or enable stream.auto_follow.enabled, or pass --player / --pipewire-target); run `pipewire-recorder list-streams` to see available players",
+                cfg_path.display()
+            );
+        }
+        Ok(())
+    }
+
     pub fn resolved_output_dir(&self) -> PathBuf {
         expand_path(&self.output_dir)
     }
@@ -937,6 +1000,21 @@ impl Config {
     pub fn resolved_index_path(&self) -> PathBuf {
         expand_path(&self.index_path)
     }
+}
+
+pub fn normalize_auto_follow_list(entries: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in entries {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 pub fn normalize_manual_targets(targets: &[String]) -> Vec<String> {
@@ -1576,6 +1654,74 @@ mod tests {
         .unwrap();
         assert_eq!(saved2.default_targets, vec!["mic"]);
         assert_eq!(saved2.layout, MultiStreamLayout::MixDown);
+    }
+
+    #[test]
+    fn auto_follow_config_defaults_validation_and_persistence() {
+        let mut cfg = Config::default();
+        assert!(!cfg.stream.auto_follow.enabled);
+        assert!(cfg.stream.auto_follow.allowlist.is_empty());
+        assert_eq!(
+            cfg.stream.auto_follow.denylist,
+            vec!["playerctld", "kdeconnect"]
+        );
+
+        let dummy_path = Path::new("/tmp/config.yaml");
+        // Empty targets fail when auto_follow is disabled
+        assert!(cfg.validate_run_target(dummy_path).is_err());
+
+        // Empty targets succeed when auto_follow is enabled
+        cfg.stream.auto_follow.enabled = true;
+        assert!(cfg.validate_run_target(dummy_path).is_ok());
+
+        // Partial YAML populates default denylist & allowlist
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "output_dir: \"/kept/music\"\nstream:\n  auto_follow:\n    enabled: true\n",
+        )
+        .unwrap();
+        let loaded = Config::load_from_path(&path).unwrap();
+        assert!(loaded.stream.auto_follow.enabled);
+        assert!(loaded.stream.auto_follow.allowlist.is_empty());
+        assert_eq!(
+            loaded.stream.auto_follow.denylist,
+            vec!["playerctld", "kdeconnect"]
+        );
+
+        // Persist with allowlist normalizes, deduplicates, and preserves other disk fields
+        let saved = Config::persist_auto_follow(
+            &path,
+            true,
+            Some(&[
+                " firefox ".to_string(),
+                "".to_string(),
+                "vlc".to_string(),
+                "Firefox".to_string(),
+            ]),
+        )
+        .unwrap();
+        assert!(saved.enabled);
+        assert_eq!(saved.allowlist, vec!["firefox", "vlc"]);
+        assert_eq!(saved.denylist, vec!["playerctld", "kdeconnect"]);
+
+        // Persist with allowlist=None toggles enabled while keeping allowlist intact
+        let saved2 = Config::persist_auto_follow(&path, false, None).unwrap();
+        assert!(!saved2.enabled);
+        assert_eq!(saved2.allowlist, vec!["firefox", "vlc"]);
+
+        let reloaded = Config::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.output_dir, "/kept/music");
+        assert!(!reloaded.stream.auto_follow.enabled);
+        assert_eq!(
+            reloaded.stream.auto_follow.allowlist,
+            vec!["firefox", "vlc"]
+        );
+        assert_eq!(
+            reloaded.stream.auto_follow.denylist,
+            vec!["playerctld", "kdeconnect"]
+        );
     }
 
     #[test]

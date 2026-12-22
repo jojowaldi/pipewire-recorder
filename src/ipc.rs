@@ -25,6 +25,7 @@ pub const IPC_CAPABILITIES: &[&str] = &[
     "split_recording",
     "level_meter",
     "disk_spool",
+    "auto_follow",
     "unix_socket",
 ];
 
@@ -87,6 +88,12 @@ pub enum IpcCommand {
     SetTarget {
         mpris_player: String,
         pipewire_target: String,
+    },
+    /// Omitting `allowlist` keeps the currently configured allowlist unchanged.
+    SetAutoFollow {
+        enabled: bool,
+        #[serde(default)]
+        allowlist: Option<Vec<String>>,
     },
     SetTrackEndGrace {
         track_end_grace_ms: u64,
@@ -419,6 +426,9 @@ pub enum IpcEvent {
         bitrate_kbps: u32,
         mpris_player: String,
         pipewire_target: String,
+        auto_follow_enabled: bool,
+        auto_follow_allowlist: Vec<String>,
+        active_mpris_player: Option<String>,
         enforce_unity_volume: bool,
         bit_exact_strict: bool,
         bit_exact_status: Option<BitExactStatus>,
@@ -1550,6 +1560,39 @@ mod tests {
                 .expect("parse set_silence_detection false");
         assert_eq!(cmd, IpcCommand::SetSilenceDetection { enabled: false });
 
+        let cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"set_auto_follow","enabled":true}"#)
+            .expect("parse set_auto_follow without allowlist");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetAutoFollow {
+                enabled: true,
+                allowlist: None,
+            }
+        );
+
+        let cmd: IpcCommand = serde_json::from_str(
+            r#"{"cmd":"set_auto_follow","enabled":true,"allowlist":["firefox","vlc"]}"#,
+        )
+        .expect("parse set_auto_follow with allowlist");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetAutoFollow {
+                enabled: true,
+                allowlist: Some(vec!["firefox".to_string(), "vlc".to_string()]),
+            }
+        );
+
+        let cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"set_auto_follow","enabled":false,"allowlist":[]}"#)
+                .expect("parse set_auto_follow clearing allowlist");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetAutoFollow {
+                enabled: false,
+                allowlist: Some(Vec::new()),
+            }
+        );
+
         let cmd: IpcCommand =
             serde_json::from_str(r#"{"cmd":"get_snapshot"}"#).expect("parse get_snapshot");
         assert_eq!(cmd, IpcCommand::GetSnapshot);
@@ -1674,6 +1717,9 @@ mod tests {
             bitrate_kbps: 320,
             mpris_player: "vlc".to_string(),
             pipewire_target: "vlc".to_string(),
+            auto_follow_enabled: true,
+            auto_follow_allowlist: vec!["firefox".to_string(), "vlc".to_string()],
+            active_mpris_player: Some("firefox.instance_1_23".to_string()),
             enforce_unity_volume: true,
             bit_exact_strict: true,
             bit_exact_status: Some(BitExactStatus::ClockResampled {
@@ -1715,9 +1761,16 @@ mod tests {
                 "split_recording",
                 "level_meter",
                 "disk_spool",
+                "auto_follow",
                 "unix_socket"
             ])
         );
+        assert_eq!(val["auto_follow_enabled"], true);
+        assert_eq!(
+            val["auto_follow_allowlist"],
+            serde_json::json!(["firefox", "vlc"])
+        );
+        assert_eq!(val["active_mpris_player"], "firefox.instance_1_23");
         assert_eq!(
             val["manual_targets"],
             serde_json::json!(["alsa_output.pci", "alsa_input.usb"])
@@ -1748,6 +1801,7 @@ mod tests {
             binary_name: "amberol".to_string(),
             media_name: "Amberol".to_string(),
             media_class: "Stream/Output/Audio".to_string(),
+            pid: None,
             state: crate::pipewire::NodeState::Running,
             native_rate: Some(96_000),
             native_channels: Some(2),
@@ -1917,6 +1971,9 @@ mod tests {
             bitrate_kbps: 320,
             mpris_player: "vlc".to_string(),
             pipewire_target: "vlc".to_string(),
+            auto_follow_enabled: false,
+            auto_follow_allowlist: Vec::new(),
+            active_mpris_player: None,
             enforce_unity_volume: true,
             bit_exact_strict: false,
             bit_exact_status: None,

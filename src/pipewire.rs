@@ -70,6 +70,7 @@ pub struct PipeWireNode {
     pub binary_name: String,
     pub media_name: String,
     pub media_class: String,
+    pub pid: Option<u32>,
     pub state: NodeState,
     pub native_rate: Option<u32>,
     pub native_channels: Option<u16>,
@@ -852,7 +853,12 @@ fn node_objects<'a, T: Borrow<RawPwObject> + 'a>(
     })
 }
 
-fn build_node(id: u32, info: &RawPwInfo, props: &serde_json::Value) -> PipeWireNode {
+fn build_node(
+    id: u32,
+    info: &RawPwInfo,
+    props: &serde_json::Value,
+    clients: &HashMap<u32, u32>,
+) -> PipeWireNode {
     let media_class = json_str(props, "media.class");
     let serial = json_u32(props, "object.serial").unwrap_or(id);
     let node_name = json_str(props, "node.name");
@@ -870,6 +876,7 @@ fn build_node(id: u32, info: &RawPwInfo, props: &serde_json::Value) -> PipeWireN
     }
     let binary_name = json_str(props, "application.process.binary");
     let media_name = json_str(props, "media.name");
+    let pid = node_owner_pid(props, clients).filter(|&p| p > 0);
     let state = info
         .state
         .as_deref()
@@ -886,6 +893,7 @@ fn build_node(id: u32, info: &RawPwInfo, props: &serde_json::Value) -> PipeWireN
         binary_name,
         media_name,
         media_class,
+        pid,
         state,
         native_rate: extracted.rate,
         native_channels: extracted.channels,
@@ -897,6 +905,7 @@ fn build_node(id: u32, info: &RawPwInfo, props: &serde_json::Value) -> PipeWireN
 }
 
 fn parse_nodes_from_objects<T: Borrow<RawPwObject>>(objects: &[T]) -> Vec<PipeWireNode> {
+    let clients = client_pids(objects);
     node_objects(objects)
         .filter(|(_, _, props)| {
             let role = json_str(props, RECORDER_ROLE_PROP);
@@ -909,7 +918,7 @@ fn parse_nodes_from_objects<T: Borrow<RawPwObject>>(objects: &[T]) -> Vec<PipeWi
                 _ => false,
             }
         })
-        .map(|(id, info, props)| build_node(id, info, props))
+        .map(|(id, info, props)| build_node(id, info, props, &clients))
         .collect()
 }
 
@@ -1173,7 +1182,8 @@ fn client_pids<T: Borrow<RawPwObject>>(objects: &[T]) -> HashMap<u32, u32> {
         .filter_map(|obj| {
             let props = obj.info.as_ref()?.props.as_ref()?;
             let pid = json_u32(props, "application.process.id")
-                .or_else(|| json_u32(props, "pipewire.sec.pid"))?;
+                .filter(|&p| p > 0)
+                .or_else(|| json_u32(props, "pipewire.sec.pid").filter(|&p| p > 0))?;
             Some((obj.id, pid))
         })
         .collect()
@@ -1181,7 +1191,12 @@ fn client_pids<T: Borrow<RawPwObject>>(objects: &[T]) -> HashMap<u32, u32> {
 
 fn node_owner_pid(props: &serde_json::Value, clients: &HashMap<u32, u32>) -> Option<u32> {
     json_u32(props, "application.process.id")
-        .or_else(|| json_u32(props, "client.id").and_then(|cid| clients.get(&cid).copied()))
+        .filter(|&p| p > 0)
+        .or_else(|| {
+            json_u32(props, "client.id")
+                .and_then(|cid| clients.get(&cid).copied())
+                .filter(|&p| p > 0)
+        })
 }
 
 /// Audio sinks with the PID of the process that owns them.
@@ -1209,12 +1224,13 @@ fn parse_sinks_with_pid<T: Borrow<RawPwObject>>(objects: &[T]) -> Vec<(PipeWireS
 fn parse_loopback_playbacks_from_objects<T: Borrow<RawPwObject>>(
     objects: &[T],
 ) -> Vec<PipeWireNode> {
+    let clients = client_pids(objects);
     node_objects(objects)
         .filter(|(_, _, props)| {
             json_str(props, "media.class") == "Stream/Output/Audio"
                 && json_str(props, RECORDER_ROLE_PROP) == LOOPBACK_PLAYBACK_ROLE
         })
-        .map(|(id, info, props)| build_node(id, info, props))
+        .map(|(id, info, props)| build_node(id, info, props, &clients))
         .collect()
 }
 
@@ -1899,6 +1915,126 @@ pub fn find_matching_node(nodes: &[PipeWireNode], target: &str) -> Option<PipeWi
         .cloned()
 }
 
+const MAX_PID_ANCESTOR_DEPTH: usize = 8;
+
+/// Returns `true` if `candidate_ancestor` appears in `descendant`'s parent chain within
+/// `MAX_PID_ANCESTOR_DEPTH` hops (stopping before PID 1 / init).
+fn is_pid_ancestor(
+    candidate_ancestor: u32,
+    descendant: u32,
+    parent_pid: &impl Fn(u32) -> Option<u32>,
+) -> bool {
+    if candidate_ancestor <= 1 || descendant <= 1 || candidate_ancestor == descendant {
+        return false;
+    }
+    let mut current = descendant;
+    for _ in 0..MAX_PID_ANCESTOR_DEPTH {
+        let Some(ppid) = parent_pid(current) else {
+            return false;
+        };
+        if ppid <= 1 || ppid == current {
+            return false;
+        }
+        if ppid == candidate_ancestor {
+            return true;
+        }
+        current = ppid;
+    }
+    false
+}
+
+/// Match an MPRIS2 player (`mpris_short_name`, optional D-Bus `pid`) to its `Stream/Output/Audio`
+/// PipeWire node using an injected parent-PID resolver (for deterministic unit tests).
+///
+/// Priority:
+/// 1. Exact PID match (`node.pid == Some(pid)`) in `Running` state.
+/// 2. Ancestor/descendant PID match (e.g. browser audio utility child process, up to 8 hops,
+///    stopping before PID 1) in `Running` state.
+/// 3. Exact PID match in any state.
+/// 4. Ancestor/descendant PID match in any state.
+/// 5. Exact case-insensitive binary/app/node name match derived from the MPRIS base name (preferring `Running`).
+/// 6. Substring case-insensitive match across app/binary/node/media name (preferring `Running`).
+pub fn find_matching_node_for_player_with_parent<'a, F>(
+    nodes: &'a [PipeWireNode],
+    mpris_short_name: &str,
+    pid: Option<u32>,
+    parent_pid: F,
+) -> Option<&'a PipeWireNode>
+where
+    F: Fn(u32) -> Option<u32>,
+{
+    let app_streams = || nodes.iter().filter(|n| n.is_app_stream());
+
+    if let Some(target_pid) = pid.filter(|&p| p > 0) {
+        let is_exact_pid = |n: &&PipeWireNode| n.pid == Some(target_pid);
+        let is_related_pid = |n: &&PipeWireNode| {
+            n.pid.is_some_and(|node_pid| {
+                is_pid_ancestor(target_pid, node_pid, &parent_pid)
+                    || is_pid_ancestor(node_pid, target_pid, &parent_pid)
+            })
+        };
+
+        if let Some(node) = app_streams()
+            .find(|n| n.state == NodeState::Running && is_exact_pid(n))
+            .or_else(|| app_streams().find(|n| n.state == NodeState::Running && is_related_pid(n)))
+            .or_else(|| app_streams().find(is_exact_pid))
+            .or_else(|| app_streams().find(is_related_pid))
+        {
+            return Some(node);
+        }
+    }
+
+    let base = crate::mpris::mpris_base_name(mpris_short_name)
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return None;
+    }
+
+    let mut needles = vec![base.as_str()];
+    if let Some((_, tail)) = base.rsplit_once('.')
+        && !tail.is_empty()
+        && tail != base
+    {
+        needles.push(tail);
+    }
+
+    for needle in &needles {
+        let is_exact = |n: &&PipeWireNode| {
+            n.binary_name.to_ascii_lowercase() == *needle
+                || n.app_name.to_ascii_lowercase() == *needle
+                || n.node_name.to_ascii_lowercase() == *needle
+        };
+        if let Some(matched) = prefer_running(app_streams().filter(is_exact)) {
+            return Some(matched);
+        }
+    }
+
+    for needle in &needles {
+        let is_substring = |n: &&PipeWireNode| {
+            n.app_name.to_ascii_lowercase().contains(needle)
+                || n.binary_name.to_ascii_lowercase().contains(needle)
+                || n.node_name.to_ascii_lowercase().contains(needle)
+                || n.media_name.to_ascii_lowercase().contains(needle)
+        };
+        if let Some(matched) = prefer_running(app_streams().filter(is_substring)) {
+            return Some(matched);
+        }
+    }
+
+    None
+}
+
+/// Match an MPRIS2 player to its `Stream/Output/Audio` PipeWire node, resolving process-tree
+/// parent PIDs via `/proc/<pid>/stat`.
+pub fn find_matching_node_for_player<'a>(
+    nodes: &'a [PipeWireNode],
+    mpris_short_name: &str,
+    pid: Option<u32>,
+) -> Option<&'a PipeWireNode> {
+    find_matching_node_for_player_with_parent(nodes, mpris_short_name, pid, proc_parent_pid)
+}
+
 async fn run_pw_dump() -> Result<String> {
     let output = Command::new("pw-dump")
         .arg("--no-colors")
@@ -1965,8 +2101,7 @@ pub(crate) fn proc_comm(pid: u32) -> Option<String> {
         .map(|s| s.trim_end().to_string())
 }
 
-fn proc_parent_pid(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
     // comm may contain spaces/parens; fields after the last ')' are "state ppid ..."
     stat.rsplit_once(')')?
         .1
@@ -1974,6 +2109,11 @@ fn proc_parent_pid(pid: u32) -> Option<u32> {
         .nth(1)?
         .parse()
         .ok()
+}
+
+fn proc_parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_ppid(&stat)
 }
 
 /// Owner pids of nodes with our capture-sink role or named `sink_name` (sink and its playback).
@@ -3183,6 +3323,7 @@ mod tests {
                 binary_name: String::new(),
                 media_name: String::new(),
                 media_class: "Audio/Sink".to_string(),
+                pid: None,
                 state: NodeState::Running,
                 native_rate: None,
                 native_channels: None,
@@ -3199,6 +3340,7 @@ mod tests {
                 binary_name: "studio".to_string(),
                 media_name: String::new(),
                 media_class: "Stream/Output/Audio".to_string(),
+                pid: None,
                 state: NodeState::Running,
                 native_rate: None,
                 native_channels: None,
@@ -3224,6 +3366,7 @@ mod tests {
             binary_name: "player".to_string(),
             media_name: String::new(),
             media_class: "Stream/Output/Audio".to_string(),
+            pid: None,
             state,
             native_rate: None,
             native_channels: None,
@@ -3611,6 +3754,7 @@ mod tests {
             binary_name: "player".to_string(),
             media_name: "Music".to_string(),
             media_class: "Stream/Output/Audio".to_string(),
+            pid: None,
             state: NodeState::Running,
             native_rate: Some(96_000),
             native_channels: Some(2),
@@ -4054,6 +4198,7 @@ mod tests {
             binary_name: name.to_ascii_lowercase(),
             media_name: name.to_string(),
             media_class: "Stream/Output/Audio".to_string(),
+            pid: None,
             state: NodeState::Running,
             native_rate: Some(48_000),
             native_channels: Some(2),
@@ -4132,6 +4277,7 @@ mod tests {
             binary_name: "pipewire".to_string(),
             media_name: "Surround".to_string(),
             media_class: "Audio/Sink".to_string(),
+            pid: None,
             state: NodeState::Running,
             native_rate: Some(48_000),
             native_channels: Some(6),
@@ -4213,6 +4359,7 @@ mod tests {
             binary_name: "player".to_string(),
             media_name: "3.1 Audio".to_string(),
             media_class: "Stream/Output/Audio".to_string(),
+            pid: None,
             state: NodeState::Running,
             native_rate: Some(48_000),
             native_channels: Some(4),
@@ -4339,6 +4486,424 @@ mod tests {
         let node = snap.nodes.iter().find(|n| n.id == 310).unwrap();
         assert_eq!(node.native_channels, Some(4));
         assert_eq!(node.channel_positions, vec!["FL", "FR", "FC", "LFE"]);
+    }
+
+    #[test]
+    fn parses_application_process_id_numeric_string_and_client_fallback() {
+        let fixture = r#"[
+          {
+            "id": 40,
+            "type": "PipeWire:Interface:Client",
+            "info": {
+              "props": {
+                "application.process.id": "7777"
+              }
+            }
+          },
+          {
+            "id": 401,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "object.serial": 1001,
+                "application.name": "Firefox",
+                "application.process.binary": "firefox",
+                "application.process.id": 12345
+              }
+            }
+          },
+          {
+            "id": 402,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "object.serial": 1002,
+                "application.name": "Chromium",
+                "application.process.binary": "chrome",
+                "application.process.id": "54321"
+              }
+            }
+          },
+          {
+            "id": 403,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "idle",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "object.serial": 1003,
+                "application.name": "ViaClient",
+                "client.id": 40
+              }
+            }
+          },
+          {
+            "id": 41,
+            "type": "PipeWire:Interface:Client",
+            "info": {
+              "props": {
+                "application.process.id": 0,
+                "pipewire.sec.pid": 8888
+              }
+            }
+          },
+          {
+            "id": 404,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "idle",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "object.serial": 1004,
+                "application.name": "NoPid",
+                "application.process.id": 0
+              }
+            }
+          },
+          {
+            "id": 405,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "object.serial": 1005,
+                "application.name": "ZeroPidFallbackToClient",
+                "application.process.id": 0,
+                "client.id": 41
+              }
+            }
+          }
+        ]"#;
+
+        let nodes = parse_pw_dump_output(fixture).unwrap();
+        assert_eq!(nodes.iter().find(|n| n.id == 401).unwrap().pid, Some(12345));
+        assert_eq!(nodes.iter().find(|n| n.id == 402).unwrap().pid, Some(54321));
+        assert_eq!(nodes.iter().find(|n| n.id == 403).unwrap().pid, Some(7777));
+        assert_eq!(nodes.iter().find(|n| n.id == 404).unwrap().pid, None);
+        assert_eq!(nodes.iter().find(|n| n.id == 405).unwrap().pid, Some(8888));
+    }
+
+    #[test]
+    fn parse_proc_stat_ppid_handles_spaces_and_nested_parens() {
+        assert_eq!(
+            parse_proc_stat_ppid("42 (Web Content (1)) S 10 42 42 0 -1 4194304"),
+            Some(10)
+        );
+        assert_eq!(parse_proc_stat_ppid("100 (firefox) R 1 100 100"), Some(1));
+        assert_eq!(parse_proc_stat_ppid("malformed without parens"), None);
+        assert_eq!(parse_proc_stat_ppid("42 (only_state) S"), None);
+    }
+
+    #[test]
+    fn find_matching_node_for_player_prioritizes_pid_then_tree_then_name_then_substring() {
+        let mk_node = |id: u32,
+                       app: &str,
+                       bin: &str,
+                       node_name: &str,
+                       media: &str,
+                       pid: Option<u32>,
+                       state: NodeState| PipeWireNode {
+            id,
+            serial: id * 10,
+            node_name: node_name.to_string(),
+            app_name: app.to_string(),
+            binary_name: bin.to_string(),
+            media_name: media.to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            pid,
+            state,
+            native_rate: Some(48_000),
+            native_channels: Some(2),
+            native_format: Some("F32P".to_string()),
+            channel_positions: vec!["FL".into(), "FR".into()],
+            channel_volumes: vec![1.0, 1.0],
+            mute: false,
+        };
+
+        // Process tree:
+        // 1 (init) -> 100 (systemd --user)
+        //   -> 1000 (firefox main / MPRIS) -> 1010 (audio utility child) -> 1011 (grandchild)
+        //   -> 2000 (second firefox main / MPRIS) -> 2010 (audio child)
+        //   -> 3000 (vlc main / PipeWire) -> 3010 (vlc mpris helper child)
+        let parents: HashMap<u32, u32> = HashMap::from([
+            (100, 1),
+            (1000, 100),
+            (1010, 1000),
+            (1011, 1010),
+            (2000, 100),
+            (2010, 2000),
+            (3000, 100),
+            (3010, 3000),
+        ]);
+        let lookup_parent = |pid: u32| parents.get(&pid).copied();
+
+        // 1. Multi-process browser PID priority:
+        //    Running exact PID > Running descendant PID > Idle exact PID > Idle descendant PID > unrelated Running name match
+        let nodes = vec![
+            mk_node(
+                1,
+                "Firefox",
+                "firefox",
+                "Firefox",
+                "Tab A (other instance)",
+                Some(2000),
+                NodeState::Running,
+            ),
+            mk_node(
+                2,
+                "Firefox",
+                "firefox",
+                "Firefox",
+                "Tab B (main pid idle)",
+                Some(1000),
+                NodeState::Idle,
+            ),
+            mk_node(
+                3,
+                "Firefox",
+                "firefox",
+                "Firefox",
+                "Tab C (audio child running)",
+                Some(1010),
+                NodeState::Running,
+            ),
+        ];
+        // Running descendant PID (1010 -> node 3) beats Idle exact PID (1000 -> node 2) and unrelated Running (node 1).
+        let running_descendant = find_matching_node_for_player_with_parent(
+            &nodes,
+            "firefox.instance_1_23",
+            Some(1000),
+            lookup_parent,
+        )
+        .unwrap();
+        assert_eq!(running_descendant.id, 3);
+
+        // When exact PID also has a Running node, exact PID Running (node 4) beats descendant PID Running (node 3).
+        let mut nodes_with_exact_running = nodes.clone();
+        nodes_with_exact_running.push(mk_node(
+            4,
+            "Firefox",
+            "firefox",
+            "Firefox",
+            "Tab B active",
+            Some(1000),
+            NodeState::Running,
+        ));
+        let exact_running = find_matching_node_for_player_with_parent(
+            &nodes_with_exact_running,
+            "firefox.instance_1_23",
+            Some(1000),
+            lookup_parent,
+        )
+        .unwrap();
+        assert_eq!(exact_running.id, 4);
+
+        // When neither exact nor descendant is Running, Idle exact PID (node 2) beats Idle descendant PID and unrelated Running (node 1).
+        let nodes_both_idle = vec![
+            nodes[0].clone(),
+            nodes[1].clone(),
+            mk_node(
+                5,
+                "Firefox",
+                "firefox",
+                "Firefox",
+                "Tab C idle",
+                Some(1010),
+                NodeState::Idle,
+            ),
+        ];
+        let idle_exact = find_matching_node_for_player_with_parent(
+            &nodes_both_idle,
+            "firefox.instance_1_23",
+            Some(1000),
+            lookup_parent,
+        )
+        .unwrap();
+        assert_eq!(idle_exact.id, 2);
+
+        // 2. Descendant PID match: MPRIS PID 1000 matches child audio process 1011 (not sibling 2010).
+        let child_nodes = vec![
+            mk_node(
+                10,
+                "Firefox",
+                "firefox",
+                "Firefox",
+                "Other instance",
+                Some(2010),
+                NodeState::Running,
+            ),
+            mk_node(
+                11,
+                "AudioUtility",
+                "firefox-audio",
+                "audio",
+                "AudioStream",
+                Some(1011),
+                NodeState::Running,
+            ),
+        ];
+        let descendant_match = find_matching_node_for_player_with_parent(
+            &child_nodes,
+            "firefox.instance_1_23",
+            Some(1000),
+            lookup_parent,
+        )
+        .unwrap();
+        assert_eq!(descendant_match.id, 11);
+
+        // 3. Ancestor PID match: MPRIS child helper PID 3010 matches parent PipeWire stream PID 3000.
+        let ancestor_nodes = vec![
+            mk_node(
+                20,
+                "Other",
+                "other",
+                "other",
+                "Audio",
+                Some(2000),
+                NodeState::Running,
+            ),
+            mk_node(
+                21,
+                "VLC",
+                "vlc",
+                "VLC",
+                "Playback",
+                Some(3000),
+                NodeState::Running,
+            ),
+        ];
+        let ancestor_match = find_matching_node_for_player_with_parent(
+            &ancestor_nodes,
+            "vlc",
+            Some(3010),
+            lookup_parent,
+        )
+        .unwrap();
+        assert_eq!(ancestor_match.id, 21);
+
+        // Sibling under systemd --user (100) must NOT falsely match by PID!
+        let sibling_only = vec![mk_node(
+            30,
+            "Unrelated",
+            "unrelated",
+            "unrelated",
+            "Audio",
+            Some(2000),
+            NodeState::Running,
+        )];
+        assert!(
+            find_matching_node_for_player_with_parent(
+                &sibling_only,
+                "firefox.instance_1_23",
+                Some(1000),
+                lookup_parent,
+            )
+            .is_none()
+        );
+
+        // 4. Exact name match (stripping .instance...) beats substring match, and reverse-DNS works.
+        let name_nodes = vec![
+            mk_node(
+                40,
+                "My Firefox Wrapper",
+                "wrapper",
+                "firefox-helper",
+                "Music",
+                Some(9999),
+                NodeState::Running,
+            ),
+            mk_node(
+                41,
+                "Firefox",
+                "firefox-bin",
+                "Firefox",
+                "Music",
+                Some(8888),
+                NodeState::Idle,
+            ),
+            mk_node(
+                42,
+                "Amberol",
+                "amberol",
+                "Amberol",
+                "Music",
+                Some(7777),
+                NodeState::Running,
+            ),
+        ];
+        let exact_name = find_matching_node_for_player_with_parent(
+            &name_nodes,
+            "firefox.instance_1_23",
+            None,
+            lookup_parent,
+        )
+        .unwrap();
+        assert_eq!(exact_name.id, 41);
+
+        let rdns_name = find_matching_node_for_player_with_parent(
+            &name_nodes,
+            "io.bassi.Amberol.instance_1",
+            None,
+            lookup_parent,
+        )
+        .unwrap();
+        assert_eq!(rdns_name.id, 42);
+
+        // 5. Substring match fallback when no exact name or PID match exists.
+        let sub_nodes = vec![
+            mk_node(
+                50,
+                "Chromium Music Tab",
+                "chrome",
+                "chromium-browser",
+                "Stream",
+                Some(9999),
+                NodeState::Idle,
+            ),
+            mk_node(
+                51,
+                "Chromium Video Tab",
+                "chrome",
+                "chromium-browser",
+                "Stream",
+                Some(9998),
+                NodeState::Running,
+            ),
+        ];
+        let sub = find_matching_node_for_player_with_parent(
+            &sub_nodes,
+            "chromium.instance1234",
+            None,
+            lookup_parent,
+        )
+        .unwrap();
+        assert_eq!(sub.id, 51);
+
+        // Non-app-stream nodes (Audio/Sink) must never match.
+        let mut sink_node = mk_node(
+            60,
+            "Firefox",
+            "firefox",
+            "firefox",
+            "Sink",
+            Some(1000),
+            NodeState::Running,
+        );
+        sink_node.media_class = "Audio/Sink".to_string();
+        assert!(
+            find_matching_node_for_player_with_parent(
+                &[sink_node],
+                "firefox",
+                Some(1000),
+                lookup_parent,
+            )
+            .is_none()
+        );
     }
 
     const FULL_GRAPH_FIXTURE: &str = r#"[
