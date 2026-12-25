@@ -1878,12 +1878,6 @@ pub fn find_matching_node(nodes: &[PipeWireNode], target: &str) -> Option<PipeWi
 
     let needle_lc = needle.to_ascii_lowercase();
 
-    let is_exact = |n: &&PipeWireNode| {
-        n.binary_name.to_ascii_lowercase() == needle_lc
-            || n.app_name.to_ascii_lowercase() == needle_lc
-            || n.node_name.to_ascii_lowercase() == needle_lc
-    };
-
     let is_substring = |n: &&PipeWireNode| {
         n.app_name.to_ascii_lowercase().contains(&needle_lc)
             || n.binary_name.to_ascii_lowercase().contains(&needle_lc)
@@ -1893,9 +1887,9 @@ pub fn find_matching_node(nodes: &[PipeWireNode], target: &str) -> Option<PipeWi
 
     // 1. Exact case-insensitive match on binary_name, app_name, or node_name (app streams first)
     // 2. Substring case-insensitive match across identifying fields (app streams first)
+    // 3. Reverse-DNS fallback, see below
     // Within each tier a Running node beats an idle one.
-    prefer_running(nodes.iter().filter(|n| n.is_app_stream()).filter(is_exact))
-        .or_else(|| prefer_running(nodes.iter().filter(|n| !n.is_app_stream()).filter(is_exact)))
+    find_exact(nodes, &needle_lc)
         .or_else(|| {
             prefer_running(
                 nodes
@@ -1912,7 +1906,27 @@ pub fn find_matching_node(nodes: &[PipeWireNode], target: &str) -> Option<PipeWi
                     .filter(is_substring),
             )
         })
+        // Flatpak MPRIS IDs (io.github.lullabyX.sone) name a stream `sone`: exact match on segments, last first
+        .or_else(|| {
+            needle_lc
+                .contains('.')
+                .then(|| needle_lc.rsplit('.').find_map(|seg| find_exact(nodes, seg)))
+                .flatten()
+        })
         .cloned()
+}
+
+fn find_exact<'a>(nodes: &'a [PipeWireNode], needle_lc: &str) -> Option<&'a PipeWireNode> {
+    if needle_lc.is_empty() {
+        return None;
+    }
+    let is_exact = |n: &&PipeWireNode| {
+        n.binary_name.eq_ignore_ascii_case(needle_lc)
+            || n.app_name.eq_ignore_ascii_case(needle_lc)
+            || n.node_name.eq_ignore_ascii_case(needle_lc)
+    };
+    prefer_running(nodes.iter().filter(|n| n.is_app_stream()).filter(is_exact))
+        .or_else(|| prefer_running(nodes.iter().filter(|n| !n.is_app_stream()).filter(is_exact)))
 }
 
 const MAX_PID_ANCESTOR_DEPTH: usize = 8;
@@ -3312,6 +3326,16 @@ mod tests {
         );
         assert_eq!(find_matching_node(&nodes, "Blue Yeti").unwrap().id, 130);
         assert!(find_matching_node(&nodes, "vlc").is_none());
+        assert_eq!(
+            find_matching_node(&nodes, "io.github.example.Amberol.Sandboxed")
+                .unwrap()
+                .serial,
+            188
+        );
+        assert!(find_matching_node(&nodes, "io.github.example.vlc").is_none());
+        assert_eq!(find_matching_node(&nodes, "amberol.").unwrap().serial, 188);
+        assert!(find_matching_node(&nodes, "..").is_none());
+        assert!(find_matching_node(&nodes, "io.github..vlc").is_none());
 
         // Ambiguous name: Stream/Output/Audio wins over Audio/Sink
         let ambiguous = vec![
