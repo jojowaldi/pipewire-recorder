@@ -2251,8 +2251,8 @@ pub async fn read_flac_info(path: &Path) -> Result<ExistingFlacInfo> {
     Ok(info)
 }
 
-/// Read `(channels, bits_per_sample)` directly from a FLAC file's STREAMINFO block (RFC 9639).
-fn read_flac_stream_channels_bps(path: &Path) -> Option<(u16, u16)> {
+/// Read `(sample_rate, channels, bits_per_sample)` directly from a FLAC file's STREAMINFO block (RFC 9639).
+pub fn read_flac_stream_params(path: &Path) -> Option<(u32, u16, u16)> {
     use std::io::Read;
 
     let mut file = open_flac_at_blocks(path).ok().flatten()?;
@@ -2268,9 +2268,10 @@ fn read_flac_stream_channels_bps(path: &Path) -> Option<(u16, u16)> {
     let mut streaminfo = [0u8; 18];
     file.read_exact(&mut streaminfo).ok()?;
     let packed = u64::from_be_bytes(streaminfo[10..18].try_into().ok()?);
+    let sample_rate = (packed >> 44) as u32;
     let channels = (((packed >> 41) & 0x7) as u16) + 1;
     let bps = (((packed >> 36) & 0x1F) as u16) + 1;
-    Some((channels, bps))
+    Some((sample_rate, channels, bps))
 }
 
 pub async fn retag_flac_in_place(
@@ -2384,7 +2385,7 @@ pub async fn retag_flac_in_place(
 
     if add_replay_gain {
         let unsupported_rg =
-            read_flac_stream_channels_bps(path).is_some_and(|(ch, bps)| ch > 2 || bps > 24);
+            read_flac_stream_params(path).is_some_and(|(_, ch, bps)| ch > 2 || bps > 24);
         if unsupported_rg {
             debug!(
                 path = %path.display(),
@@ -3148,8 +3149,14 @@ mod tests {
 
         // Regression: retag_flac_in_place with add_replay_gain=true must gracefully skip unsupported
         // layouts (32-bit and >2ch) instead of failing.
-        assert_eq!(read_flac_stream_channels_bps(&out32), Some((2, 32)));
-        assert_eq!(read_flac_stream_channels_bps(&out51), Some((6, 24)));
+        assert_eq!(
+            read_flac_stream_params(&out32).map(|(_, ch, bps)| (ch, bps)),
+            Some((2, 32))
+        );
+        assert_eq!(
+            read_flac_stream_params(&out51).map(|(_, ch, bps)| (ch, bps)),
+            Some((6, 24))
+        );
         retag_flac_in_place(
             &out32,
             &[("COMMENT".to_string(), "32-bit retag".to_string())],
@@ -3184,7 +3191,10 @@ mod tests {
         encode_and_tag_audio(&raw_f32, &spec_f32, &meta, &cfg, &out_f32_flac, None, None)
             .await
             .unwrap();
-        assert_eq!(read_flac_stream_channels_bps(&out_f32_flac), Some((2, 24)));
+        assert_eq!(
+            read_flac_stream_params(&out_f32_flac).map(|(_, ch, bps)| (ch, bps)),
+            Some((2, 24))
+        );
         let dec_f32 = std::process::Command::new("flac")
             .args([
                 "--silent",
@@ -3842,7 +3852,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(plan, MultiStreamEncodingPlan::MixDown(OutputFormat::Flac));
-        assert_eq!(read_flac_stream_channels_bps(&out), Some((2, 16)));
+        assert_eq!(
+            read_flac_stream_params(&out).map(|(_, ch, bps)| (ch, bps)),
+            Some((2, 16))
+        );
     }
 
     #[tokio::test]

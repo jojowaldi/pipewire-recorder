@@ -7,8 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::audio::PcmSpec;
+use crate::config::{Config, OutputFormat};
 use crate::mpris::TrackMetadata;
+use crate::tagger::read_flac_stream_params;
 
 const MAX_COMPONENT_BYTES: usize = 200;
 
@@ -83,6 +85,9 @@ pub struct RecordedEntry {
     /// Source names in channel order for a multi-stream take (`split` applies); empty otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// Manual takes are never replaced by a better automatic recording.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -123,24 +128,55 @@ impl RecordedIndex {
         atomic_write(path, content.as_bytes())
     }
 
-    pub fn find_duplicate(&self, config: &Config, meta: &TrackMetadata) -> Option<PathBuf> {
+    /// First existing copy a new take must not replace. With `spec` (the verified format of the
+    /// new take), copies of lower quality do not count.
+    pub fn find_duplicate(
+        &self,
+        config: &Config,
+        meta: &TrackMetadata,
+        spec: Option<&PcmSpec>,
+    ) -> Option<PathBuf> {
+        self.existing_copies(config, meta)
+            .into_iter()
+            .find(|(path, manual)| *manual || !spec.is_some_and(|s| is_upgrade(config, s, path)))
+            .map(|(path, _)| path)
+    }
+
+    /// Copies of lower quality than `spec`, to be removed once the better take is saved.
+    pub fn superseded_copies(
+        &self,
+        config: &Config,
+        meta: &TrackMetadata,
+        spec: &PcmSpec,
+    ) -> Vec<PathBuf> {
+        self.existing_copies(config, meta)
+            .into_iter()
+            .filter(|(path, manual)| !manual && is_upgrade(config, spec, path))
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    /// `(path, is_manual)` of every copy of the track on disk.
+    fn existing_copies(&self, config: &Config, meta: &TrackMetadata) -> Vec<(PathBuf, bool)> {
         let track_id = meta.track_identity_key();
         let canonical = meta.canonical_key();
-
-        for entry in &self.entries {
-            let id_match = !track_id.starts_with("canonical:") && entry.track_id == track_id;
-            let key_match = entry.canonical_key == canonical;
-            if (id_match || key_match) && file_exists_non_empty(&entry.file_path) {
-                return Some(entry.file_path.clone());
-            }
-        }
-
         let target_path = render_track_path(config, meta);
-        if file_exists_non_empty(&target_path) {
-            return Some(target_path);
-        }
 
-        None
+        let mut copies: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                (!track_id.starts_with("canonical:") && e.track_id == track_id)
+                    || e.canonical_key == canonical
+                    || e.file_path == target_path
+            })
+            .map(|e| (e.file_path.clone(), e.manual || !e.sources.is_empty()))
+            .collect();
+        if copies.iter().all(|(path, _)| *path != target_path) {
+            copies.push((target_path, false));
+        }
+        copies.retain(|(path, _)| file_exists_non_empty(path));
+        copies
     }
 
     pub fn record_entry(
@@ -200,6 +236,7 @@ impl RecordedIndex {
             duration_ms,
             enrichment,
             sources,
+            manual: !evict_same_track,
         });
     }
 
@@ -253,6 +290,36 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Err(err) = res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).with_context(|| format!("failed to write {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Whether a take in `spec` beats the FLAC at `existing`: no worse in rate and bit depth, better
+/// in at least one. Other formats never count as an upgrade.
+pub fn is_upgrade(config: &Config, spec: &PcmSpec, existing: &Path) -> bool {
+    if config.audio.format != OutputFormat::Flac {
+        return false;
+    }
+    let (Some(bps), Some((old_rate, old_channels, old_bps))) =
+        (spec.format.flac_bps(), read_flac_stream_params(existing))
+    else {
+        return false;
+    };
+    spec.channels == old_channels
+        && spec.sample_rate >= old_rate
+        && bps >= old_bps
+        && (spec.sample_rate > old_rate || bps > old_bps)
+}
+
+/// Delete a replaced recording, its `.lrc` sidecar and the folders this leaves empty.
+pub fn remove_recording(output_dir: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)?;
+    let _ = std::fs::remove_file(path.with_extension("lrc"));
+    for dir in path.ancestors().skip(1) {
+        // remove_dir fails on non-empty folders, which ends the walk
+        if dir == output_dir || !dir.starts_with(output_dir) || std::fs::remove_dir(dir).is_err() {
+            break;
+        }
     }
     Ok(())
 }
@@ -514,11 +581,14 @@ mod tests {
 
         let mut index = RecordedIndex::default();
         index.record_entry(&meta, target.clone(), 413_000, None);
-        assert_eq!(index.find_duplicate(&cfg, &meta), Some(target.clone()));
+        assert_eq!(
+            index.find_duplicate(&cfg, &meta, None),
+            Some(target.clone())
+        );
 
         // Delete the file from disk -> should no longer count as duplicate
         std::fs::remove_file(&target).unwrap();
-        assert_eq!(index.find_duplicate(&cfg, &meta), None);
+        assert_eq!(index.find_duplicate(&cfg, &meta, None), None);
     }
 
     #[test]
@@ -757,5 +827,99 @@ mod tests {
                 "/music/out/{album}/The Dark Side of the Moon/04 - {track_number} {title}.flac"
             )
         );
+    }
+
+    fn write_stub_flac(path: &Path, sample_rate: u32, channels: u16, bps: u16) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = Vec::with_capacity(42);
+        bytes.extend_from_slice(b"fLaC");
+        bytes.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+        let mut streaminfo = [0u8; 34];
+        let packed: u64 = ((sample_rate as u64) << 44)
+            | ((((channels - 1) as u64) & 0x7) << 41)
+            | ((((bps - 1) as u64) & 0x1F) << 36);
+        streaminfo[10..18].copy_from_slice(&packed.to_be_bytes());
+        bytes.extend_from_slice(&streaminfo);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn is_upgrade_checks_rate_bit_depth_channels_and_format() {
+        use crate::audio::SampleFormat;
+
+        let dir = tempfile::tempdir().unwrap();
+        let flac_path = dir.path().join("track.flac");
+        write_stub_flac(&flac_path, 48_000, 2, 24);
+
+        let mut cfg = Config::default();
+        cfg.audio.format = OutputFormat::Flac;
+
+        // Higher rate or bit depth (with neither lower) counts as an upgrade
+        assert!(is_upgrade(
+            &cfg,
+            &PcmSpec::new(96_000, 2, SampleFormat::S24),
+            &flac_path
+        ));
+        assert!(is_upgrade(
+            &cfg,
+            &PcmSpec::new(48_000, 2, SampleFormat::S32),
+            &flac_path
+        ));
+
+        // Equal quality, mixed trade-offs, channel mismatch, or non-FLAC config do not upgrade
+        assert!(!is_upgrade(
+            &cfg,
+            &PcmSpec::new(48_000, 2, SampleFormat::S24),
+            &flac_path
+        ));
+        assert!(!is_upgrade(
+            &cfg,
+            &PcmSpec::new(96_000, 2, SampleFormat::S16),
+            &flac_path
+        ));
+        assert!(!is_upgrade(
+            &cfg,
+            &PcmSpec::new(44_100, 2, SampleFormat::S32),
+            &flac_path
+        ));
+        assert!(!is_upgrade(
+            &cfg,
+            &PcmSpec::new(96_000, 6, SampleFormat::S24),
+            &flac_path
+        ));
+
+        cfg.audio.format = OutputFormat::Mp3;
+        assert!(!is_upgrade(
+            &cfg,
+            &PcmSpec::new(96_000, 2, SampleFormat::S24),
+            &flac_path
+        ));
+    }
+
+    #[test]
+    fn remove_recording_deletes_sidecar_and_empty_dirs_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path();
+        let audio = out_dir.join("Artist/Album/01 - Track.flac");
+        let lrc = audio.with_extension("lrc");
+        let sibling_dir = out_dir.join("Artist/OtherAlbum");
+        let sibling_file = sibling_dir.join("02 - Keep.flac");
+
+        std::fs::create_dir_all(audio.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::write(&audio, b"flac").unwrap();
+        std::fs::write(&lrc, b"[00:00.00] hi").unwrap();
+        std::fs::write(&sibling_file, b"keep").unwrap();
+
+        remove_recording(out_dir, &audio).unwrap();
+        assert!(!audio.exists());
+        assert!(!lrc.exists());
+        assert!(!out_dir.join("Artist/Album").exists());
+        assert!(sibling_file.exists());
+
+        // Removing the last file cleans up Artist/ too, but never out_dir itself
+        remove_recording(out_dir, &sibling_file).unwrap();
+        assert!(!out_dir.join("Artist").exists());
+        assert!(out_dir.exists());
     }
 }

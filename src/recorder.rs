@@ -24,8 +24,8 @@ use crate::enrichment::{EnrichmentClient, PROVIDER_LRCLIB, TrackLookupQuery, wri
 #[cfg(test)]
 use crate::index::render_track_path;
 use crate::index::{
-    EnrichmentRecord, RecordedIndex, file_exists_non_empty, now_unix, render_track_path_with_ext,
-    unique_track_path_with_ext,
+    EnrichmentRecord, RecordedIndex, file_exists_non_empty, now_unix, remove_recording,
+    render_track_path_with_ext, unique_track_path_with_ext,
 };
 use rust_i18n::t;
 
@@ -3176,6 +3176,8 @@ async fn run_daemon_inner(
                                     active_bus.as_deref(),
                                     active_bus_pid,
                                     recording_enabled,
+                                    paused_since.is_some(),
+                                    &index,
                                     emitter.as_ref(),
                                     pw_snap,
                                     false,
@@ -5217,6 +5219,8 @@ async fn run_daemon_inner(
                             active_bus.as_deref(),
                             active_bus_pid,
                             recording_enabled,
+                            paused_since.is_some(),
+                            &index,
                             emitter.as_ref(),
                             pw_snap,
                             false,
@@ -5465,6 +5469,8 @@ async fn handle_pw_graph_event(
                 active_bus,
                 active_bus_pid,
                 recording_enabled,
+                paused_since.is_some(),
+                index,
                 emitter,
                 &pw_snap,
                 changes.clock,
@@ -5624,10 +5630,12 @@ async fn reconcile_pw_graph(
     active_bus: Option<&str>,
     active_bus_pid: Option<u32>,
     recording_enabled: bool,
+    paused: bool,
+    index: &Arc<Mutex<RecordedIndex>>,
     emitter: Option<&IpcEmitter>,
     pw_snap: &PwGraphSnapshot,
     clock_changed: bool,
-    should_capture: bool,
+    mut should_capture: bool,
     active_session: &mut Option<RecordingSession>,
     active_pw: &mut Option<(ActivePwCapture, tokio::sync::mpsc::Receiver<PwStreamEvent>)>,
     current_pw_node: &mut Option<PipeWireNode>,
@@ -5708,6 +5716,39 @@ async fn reconcile_pw_graph(
             }
 
             let negotiated_spec = negotiate_pcm_spec(config, Some(&node), Some(current_clock));
+
+            // The initial duplicate check may have used the previous track's format before
+            // PipeWire switched streams; revive the session if the real format is an upgrade.
+            if !should_capture
+                && recording_enabled
+                && !paused
+                && let Some(session) = active_session.as_mut()
+                && matches!(session.invalidated, Some(InvalidationReason::Duplicate(_)))
+                && !same_single_capture_spec(&session.pcm.spec, &negotiated_spec)
+            {
+                let elapsed_ms = session.started_at.elapsed().as_millis() as u64;
+                let new_offset_ms = session.started_at_offset_ms.saturating_add(elapsed_ms);
+                if new_offset_ms <= config.completeness.max_start_offset_ms
+                    && index
+                        .lock()
+                        .await
+                        .find_duplicate(config, &session.meta, Some(&negotiated_spec))
+                        .is_none()
+                {
+                    info!(
+                        title = %session.meta.title,
+                        old_rate = session.pcm.spec.sample_rate,
+                        new_rate = negotiated_spec.sample_rate,
+                        old_fmt = %session.pcm.spec.format,
+                        new_fmt = %negotiated_spec.format,
+                        "Detected higher-quality native stream format; reviving duplicate session for upgrade"
+                    );
+                    session.invalidated = None;
+                    session.skip_buffering = false;
+                    session.started_at_offset_ms = new_offset_ms;
+                    should_capture = true;
+                }
+            }
 
             if should_capture {
                 let is_manual = active_session.as_ref().is_some_and(|s| s.manual);
@@ -6332,7 +6373,12 @@ async fn handle_snapshot(
             } else if !snap.is_unity_rate() {
                 let rate_milli = (snap.rate.unwrap_or(1.0).max(0.0) * 1000.0).round() as u32;
                 Some(InvalidationReason::PlaybackRateChanged { rate_milli })
-            } else if let Some(existing) = index.lock().await.find_duplicate(config, &meta) {
+            } else if let Some(existing) =
+                index
+                    .lock()
+                    .await
+                    .find_duplicate(config, &meta, Some(&spec))
+            {
                 Some(InvalidationReason::Duplicate(existing))
             } else if offset_ms.saturating_sub(late_start_coverage_ms)
                 > config.completeness.max_start_offset_ms
@@ -6676,7 +6722,12 @@ async fn maybe_finalize_session(
     }
 
     // Re-check duplicates right before encoding
-    if let Some(existing) = index.lock().await.find_duplicate(config, &session.meta) {
+    let verified_spec = session.bit_exact.is_verified().then_some(&session.pcm.spec);
+    if let Some(existing) = index
+        .lock()
+        .await
+        .find_duplicate(config, &session.meta, verified_spec)
+    {
         info!(
             title = %session.meta.title,
             existing = %existing.display(),
@@ -6924,6 +6975,11 @@ fn spawn_save_session(
                 let (saved_entry, index_count) = {
                     let mut guard = idx.lock().await;
                     reload_index_if_present(&mut guard, &idx_path);
+                    let superseded = if session.manual || !session.bit_exact.is_verified() {
+                        Vec::new()
+                    } else {
+                        guard.superseded_copies(&cfg, &session.meta, &session.pcm.spec)
+                    };
                     if session.manual {
                         guard.record_manual_entry(
                             &session.meta,
@@ -6942,6 +6998,18 @@ fn spawn_save_session(
                     }
                     if let Err(err) = guard.save(&idx_path) {
                         error!("Failed saving recorded index: {}", err);
+                    }
+                    for old in superseded.iter().filter(|p| **p != output_path) {
+                        match remove_recording(&cfg.resolved_output_dir(), old) {
+                            Ok(()) => {
+                                info!(path = %old.display(), "Removed lower-quality copy")
+                            }
+                            Err(err) => warn!(
+                                path = %old.display(),
+                                error = %err,
+                                "Failed removing lower-quality copy"
+                            ),
+                        }
                     }
                     let entry = guard.entries.last().map(IpcRecordedEntry::from);
                     (entry, guard.entries.len())
@@ -11314,6 +11382,220 @@ mod tests {
                 no_audio_stream: true,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn better_take_replaces_worse_copy_but_never_a_manual_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            output_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        cfg.enrichment.enabled = false;
+        let index = Arc::new(Mutex::new(RecordedIndex::default()));
+        let index_path = dir.path().join("recorded_index.json");
+        let art_cache = Arc::new(Mutex::new(CoverArtCache::default()));
+        let enricher = Arc::new(EnrichmentClient::new());
+        let old_meta = test_meta(1_000);
+        let mut new_meta = test_meta(1_000);
+        // same track from another player: other id, other track number, so another path
+        new_meta.track_id = "/org/mpris/MediaPlayer2/Track/other".to_string();
+        new_meta.track_number = Some(2);
+        let old_path = render_track_path(&cfg, &old_meta);
+        let new_path = render_track_path(&cfg, &new_meta);
+
+        let take = async |meta: &TrackMetadata, rate: u32, status: BitExactStatus| {
+            let mut save_tasks = JoinSet::new();
+            let mut session = RecordingSession::new(
+                meta.clone(),
+                PcmSpec::new(rate, 2, crate::audio::SampleFormat::S16),
+                status,
+                0,
+                0,
+                None,
+                cfg.completeness.silence_detection.effective_threshold_db(),
+            );
+            session.push_bytes(&s16_bytes(rate, 1_000, 8_000));
+            maybe_finalize_session(
+                session,
+                &cfg,
+                &index,
+                &index_path,
+                &art_cache,
+                &enricher,
+                &mut save_tasks,
+                None,
+            )
+            .await;
+            drain_save_tasks(&mut save_tasks, Duration::from_secs(10)).await;
+        };
+
+        take(&old_meta, 48_000, BitExactStatus::Verified).await;
+        assert!(old_path.exists());
+
+        // equal quality, worse quality and unverified takes change nothing
+        take(&new_meta, 48_000, BitExactStatus::Verified).await;
+        take(&new_meta, 44_100, BitExactStatus::Verified).await;
+        take(&new_meta, 96_000, BitExactStatus::Unverified).await;
+        assert!(old_path.exists() && !new_path.exists());
+
+        index.lock().await.entries[0].manual = true;
+        take(&new_meta, 96_000, BitExactStatus::Verified).await;
+        assert!(old_path.exists() && !new_path.exists());
+
+        index.lock().await.entries[0].manual = false;
+        take(&new_meta, 96_000, BitExactStatus::Verified).await;
+        assert!(!old_path.exists() && new_path.exists());
+        let guard = index.lock().await;
+        assert_eq!(guard.entries.len(), 1);
+        assert_eq!(guard.entries[0].file_path, new_path);
+    }
+
+    #[tokio::test]
+    async fn reconcile_pw_graph_revives_duplicate_only_for_eligible_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            output_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        cfg.stream.pipewire_target = "spotify".to_string();
+        cfg.stream.enforce_unity_volume = false;
+        cfg.stream.bit_exact.match_clock_rate = false;
+
+        let meta = test_meta(180_000);
+        let old_path = render_track_path(&cfg, &meta);
+        std::fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        // Minimal valid 48 kHz / 2ch / 16-bit FLAC STREAMINFO header
+        let mut flac_hdr = Vec::with_capacity(42);
+        flac_hdr.extend_from_slice(b"fLaC");
+        flac_hdr.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+        let mut streaminfo = [0u8; 34];
+        let packed: u64 = (48_000u64 << 44) | ((2u64 - 1) << 41) | ((16u64 - 1) << 36);
+        streaminfo[10..18].copy_from_slice(&packed.to_be_bytes());
+        flac_hdr.extend_from_slice(&streaminfo);
+        std::fs::write(&old_path, &flac_hdr).unwrap();
+
+        let index = Arc::new(Mutex::new(RecordedIndex::default()));
+        index
+            .lock()
+            .await
+            .record_entry(&meta, old_path.clone(), 180_000, None);
+
+        let node = PipeWireNode {
+            id: 42,
+            serial: 100,
+            node_name: "spotify".to_string(),
+            app_name: "Spotify".to_string(),
+            binary_name: "spotify".to_string(),
+            media_name: "Audio".to_string(),
+            media_class: "Stream/Output/Audio".to_string(),
+            pid: Some(1234),
+            state: NodeState::Running,
+            native_rate: Some(96_000),
+            native_channels: Some(2),
+            native_format: Some("S24LE".to_string()),
+            channel_positions: vec!["FL".to_string(), "FR".to_string()],
+            channel_volumes: vec![1.0, 1.0],
+            mute: false,
+        };
+        let pw_snap = PwGraphSnapshot {
+            nodes: vec![node],
+            sinks: Vec::new(),
+            sink_owner_pids: std::collections::HashMap::new(),
+            loopbacks: Vec::new(),
+            ports: Vec::new(),
+            links: Vec::new(),
+            clock: PipeWireClockInfo {
+                rate: Some(96_000),
+                allowed_rates: vec![48_000, 96_000],
+                force_rate: None,
+            },
+        };
+
+        let run_case = |start_offset_ms: u64, paused: bool| {
+            let cfg = cfg.clone();
+            let meta = meta.clone();
+            let old_path = old_path.clone();
+            let index = Arc::clone(&index);
+            let pw_snap = pw_snap.clone();
+            async move {
+                let mut active_session = Some(RecordingSession::new(
+                    meta,
+                    PcmSpec::new(48_000, 2, crate::audio::SampleFormat::S16),
+                    BitExactStatus::Verified,
+                    start_offset_ms,
+                    (start_offset_ms * 1000) as i64,
+                    Some(InvalidationReason::Duplicate(old_path)),
+                    cfg.completeness.silence_detection.effective_threshold_db(),
+                ));
+                let mut active_pw = None;
+                let mut current_pw_node = None;
+                let mut multi_any_source_running = None;
+                let mut current_clock = PipeWireClockInfo::default();
+                let mut bit_exact_status = None;
+                let mut bit_exact_detail = None;
+                let mut forced_clock_rate = None;
+                let mut routed_stream = None;
+
+                reconcile_pw_graph(
+                    &cfg,
+                    None,
+                    None,
+                    true,
+                    paused,
+                    &index,
+                    None,
+                    &pw_snap,
+                    false,
+                    false,
+                    &mut active_session,
+                    &mut active_pw,
+                    &mut current_pw_node,
+                    &mut multi_any_source_running,
+                    &mut current_clock,
+                    &mut bit_exact_status,
+                    &mut bit_exact_detail,
+                    &mut forced_clock_rate,
+                    &None,
+                    &mut routed_stream,
+                )
+                .await;
+                active_session.unwrap()
+            }
+        };
+
+        // Paused playback must not revive the skipped duplicate
+        let paused_sess = run_case(0, true).await;
+        assert!(matches!(
+            paused_sess.invalidated,
+            Some(InvalidationReason::Duplicate(_))
+        ));
+        assert!(paused_sess.skip_buffering);
+
+        // Late start past max_start_offset_ms must not revive
+        let late_sess = run_case(cfg.completeness.max_start_offset_ms + 500, false).await;
+        assert!(matches!(
+            late_sess.invalidated,
+            Some(InvalidationReason::Duplicate(_))
+        ));
+        assert!(late_sess.skip_buffering);
+
+        // Manual existing copy must not revive even when native format is higher quality
+        index.lock().await.entries[0].manual = true;
+        let manual_sess = run_case(0, false).await;
+        assert!(matches!(
+            manual_sess.invalidated,
+            Some(InvalidationReason::Duplicate(_))
+        ));
+        assert!(manual_sess.skip_buffering);
+
+        // Auto lower-quality copy revives and updates spec when PipeWire switches to 96k/24-bit
+        index.lock().await.entries[0].manual = false;
+        let revived = run_case(0, false).await;
+        assert_eq!(revived.invalidated, None);
+        assert!(!revived.skip_buffering);
+        assert_eq!(revived.pcm.spec.sample_rate, 96_000);
+        assert_eq!(revived.pcm.spec.format, crate::audio::SampleFormat::S24);
     }
 
     #[tokio::test]

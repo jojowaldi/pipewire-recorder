@@ -355,6 +355,38 @@ fn value_as_f64(val: &Value<'_>) -> Option<f64> {
     }
 }
 
+/// Some players (e.g. SONE) join all artists into one `"A, B"` string. Split it only when the
+/// album artist is one of the parts, so names like "Dream, Ivory" stay whole.
+fn split_joined_artists(artists: Vec<String>, album_artists: &[String]) -> Vec<String> {
+    let ([joined], [main]) = (artists.as_slice(), album_artists) else {
+        return artists;
+    };
+    let (joined, main) = (joined.trim(), main.trim());
+    let parts = |s: &str| -> Vec<String> {
+        s.split(", ")
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+    if let Some((head, tail)) = joined.split_at_checked(main.len())
+        && !main.is_empty()
+        && head.eq_ignore_ascii_case(main)
+    {
+        return match tail.trim_start().strip_prefix(", ") {
+            Some(rest) => std::iter::once(head.to_string())
+                .chain(parts(rest))
+                .collect(),
+            None => artists,
+        };
+    }
+    let split = parts(joined);
+    if split.iter().any(|p| p.eq_ignore_ascii_case(main)) {
+        split
+    } else {
+        artists
+    }
+}
+
 pub fn parse_metadata_map(map: &HashMap<String, OwnedValue>) -> Option<TrackMetadata> {
     let track_id = map
         .get("mpris:trackid")
@@ -376,6 +408,7 @@ pub fn parse_metadata_map(map: &HashMap<String, OwnedValue>) -> Option<TrackMeta
         .get("xesam:albumArtist")
         .map(|v| value_as_string_list(v))
         .unwrap_or_default();
+    let artists = split_joined_artists(artists, &album_artists);
     let track_number = map.get("xesam:trackNumber").and_then(|v| value_as_u32(v));
     let disc_number = map.get("xesam:discNumber").and_then(|v| value_as_u32(v));
     let content_created = map
@@ -699,6 +732,33 @@ mod tests {
             pick_prefix_match(Vec::new(), |_| async { true }).await,
             None
         );
+    }
+
+    #[test]
+    fn splits_joined_artists_only_around_the_album_artist() {
+        let split = |artist: &str, album_artist: &str| {
+            split_joined_artists(vec![artist.to_string()], &[album_artist.to_string()])
+        };
+        assert_eq!(split("Chetta, Scrim", "Chetta"), ["Chetta", "Scrim"]);
+        assert_eq!(
+            split("Kamiyada+ , Dutchman", "Kamiyada+"),
+            ["Kamiyada+", "Dutchman"]
+        );
+        assert_eq!(split("Dream, Ivory", "Dream, Ivory"), ["Dream, Ivory"]);
+        assert_eq!(
+            split("Dream, Ivory, X", "Dream, Ivory"),
+            ["Dream, Ivory", "X"]
+        );
+        assert_eq!(
+            split("9TAIL$, NineLives", "NineLives"),
+            ["9TAIL$", "NineLives"]
+        );
+        assert_eq!(
+            split("Tyler, The Creator", "Kali Uchis"),
+            ["Tyler, The Creator"]
+        );
+        assert_eq!(split("Bones & Co", "Bones"), ["Bones & Co"]);
+        assert_eq!(split("pøøk, A", "pø"), ["pøøk, A"]);
     }
 
     #[test]

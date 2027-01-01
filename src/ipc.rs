@@ -1865,6 +1865,7 @@ mod tests {
             duration_ms: 2,
             enrichment: None,
             sources: Vec::new(),
+            manual: false,
         };
         let single = serde_json::to_value(IpcRecordedEntry::from(&entry)).unwrap();
         assert!(single.get("sources").is_none());
